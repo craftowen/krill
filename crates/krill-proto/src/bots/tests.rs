@@ -5083,6 +5083,16 @@ fn bot_workroom_rpc_roundtrip_tags_and_waiting_meta() {
             123u8,
             false,
         ),
+        (
+            BotRpcRequest::RerouteBotItem {
+                item_id: "bot-workroom#7".to_owned(),
+                mode: BotItemRerouteMode::MergeInto,
+                target_item_id: Some("bot-workroom#6".to_owned()),
+                request_id: Some("req-3".to_owned()),
+            },
+            124u8,
+            false,
+        ),
     ];
     for (req, expected_tag, expected_ro) in &reqs {
         assert_eq!(req.is_read_only(), *expected_ro);
@@ -5178,10 +5188,18 @@ fn bot_workroom_rpc_roundtrip_tags_and_waiting_meta() {
         reason: None,
     }));
 
+    let rerouted_resp = BotRpcResponse::BotItemRerouted(Box::new(BotItemRerouteResult {
+        item: item.clone(),
+        rerouted: true,
+        target_item_id: Some("bot-workroom#6".to_owned()),
+        reason: None,
+    }));
+
     for (resp, expected_tag) in [
         (workroom_resp, 54u8),
         (followup_resp, 55u8),
         (stopped_resp, 56u8),
+        (rerouted_resp, 57u8),
     ] {
         let frame = resp.encode().unwrap();
         let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
@@ -5212,6 +5230,10 @@ fn bot_workroom_rpc_roundtrip_tags_and_waiting_meta() {
                 assert_eq!(s.item.status, BotItemStatus::Working);
                 assert_eq!(s.item.waiting_reason, None);
             }
+            BotRpcResponse::BotItemRerouted(r) => {
+                assert_eq!(r.item.status, BotItemStatus::Working);
+                assert_eq!(r.item.waiting_reason, None);
+            }
             other => panic!("unexpected variant: {other:?}"),
         }
     }
@@ -5232,6 +5254,39 @@ fn bot_workroom_rpc_roundtrip_tags_and_waiting_meta() {
         .unwrap()
         .unwrap();
     assert_eq!(BotRpcResponse::decode(kind, &body).unwrap(), bare_resp);
+}
+
+/// The reroute request is a new trailing variant, so its bytes are fixed here and every earlier
+/// variant keeps its tag. Optional fields may be left out of JSON sent by the phone or CLI.
+#[test]
+fn reroute_bot_item_wire_layout_is_fixed_and_optional_json_fields_default() {
+    let req = BotRpcRequest::RerouteBotItem {
+        item_id: "i1".to_owned(),
+        mode: BotItemRerouteMode::SplitParallel,
+        target_item_id: None,
+        request_id: Some("r".to_owned()),
+    };
+    let body = req.encode_wire_body().unwrap();
+    assert_eq!(body, [124, 2, b'i', b'1', 1, 0, 1, 1, b'r']);
+
+    for (json, mode) in [
+        ("merge_into", BotItemRerouteMode::MergeInto),
+        ("split_parallel", BotItemRerouteMode::SplitParallel),
+    ] {
+        let parsed: BotRpcRequest = serde_json::from_value(serde_json::json!({
+            "RerouteBotItem": { "item_id": "i1", "mode": json }
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            BotRpcRequest::RerouteBotItem {
+                item_id: "i1".to_owned(),
+                mode,
+                target_item_id: None,
+                request_id: None,
+            }
+        );
+    }
 }
 
 /// Workroom fields added after v0.6.0 must not move a single byte an N-1 decoder reads, and JSON

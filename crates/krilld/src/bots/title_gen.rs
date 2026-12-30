@@ -501,7 +501,7 @@ fn collapse_newlines_to_single_spaces(text: &str) -> String {
 /// Builds CLI arguments and whether `prompt` should be piped via stdin (`true`) or passed via
 /// argv (`false`). `agy` requires `-p=<prompt>` (Go flag parsing rejects bare `-p` with stdin),
 /// and Windows `.cmd`/`.bat` shims reject `\r`/`\n` in argv (CVE-2024-24576).
-fn build_cli_invocation(cli: &str, program: &Path, prompt: &str) -> (Vec<String>, bool) {
+pub(crate) fn build_cli_invocation(cli: &str, program: &Path, prompt: &str) -> (Vec<String>, bool) {
     match cli {
         "agy" => {
             let prompt_arg = if is_batch_script(program) {

@@ -1414,7 +1414,8 @@ impl StructuredEngine {
         {
             let mut st = lock(&self.state);
             if let Some(entry) = st.sessions.get_mut(&session_id) {
-                if !steer {
+                // A message that joins a running turn leaves that turn's preview alone.
+                if !steer && driver.is_idle() {
                     entry.active_stream.clear();
                 }
                 entry.last_activity = Instant::now();

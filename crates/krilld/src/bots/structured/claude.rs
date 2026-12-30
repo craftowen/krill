@@ -275,6 +275,9 @@ struct SharedState {
     turn_active: AtomicBool,
     turn_finished_emitted: AtomicBool,
     turn_finished_was_error: AtomicBool,
+    /// A message sent into a running turn that the CLI has not read yet. Until it echoes that
+    /// message, a `result` frame only closes the request the message cut off.
+    steer_unread: AtomicBool,
     active_turn_id: Mutex<String>,
     auto_approve: AtomicBool,
     closed: AtomicBool,
@@ -536,6 +539,7 @@ impl ClaudeStreamDriver {
             turn_active: AtomicBool::new(false),
             turn_finished_emitted: AtomicBool::new(false),
             turn_finished_was_error: AtomicBool::new(false),
+            steer_unread: AtomicBool::new(false),
             active_turn_id: Mutex::new(String::new()),
             auto_approve: AtomicBool::new(auto_approve),
             closed: AtomicBool::new(false),
@@ -681,7 +685,8 @@ impl StructuredDriver for ClaudeStreamDriver {
         });
 
         self.shared.idle.store(false, Ordering::Release);
-        self.shared.turn_active.store(true, Ordering::Release);
+        let mid_turn = self.shared.turn_active.swap(true, Ordering::AcqRel);
+        self.shared.steer_unread.store(mid_turn, Ordering::Release);
         self.shared
             .turn_finished_emitted
             .store(false, Ordering::Release);
@@ -813,6 +818,8 @@ impl StructuredDriver for ClaudeStreamDriver {
     }
 
     fn interrupt(&self) -> io::Result<()> {
+        // `cancel_queued` also drops an unread message, so the next `result` ends the turn.
+        self.shared.steer_unread.store(false, Ordering::Release);
         match self.shared.send_control_request(
             &json!({ "subtype": "interrupt", "cancel_queued": true }),
             self.control_timeout,
@@ -1350,6 +1357,9 @@ fn handle_user_frame(shared: &SharedState, v: &Value) {
     }
 
     if !msg_uuid.is_empty() && !has_tool_result {
+        if msg_uuid == turn_id {
+            shared.steer_unread.store(false, Ordering::Release);
+        }
         (shared.sink)(StructuredEvent::PromptEchoObserved {
             session_id: shared.session_id,
             submission_id: msg_uuid.to_owned(),
@@ -1422,11 +1432,17 @@ fn handle_result_frame(shared: &SharedState, tracker: &mut StreamTracker, v: &Va
         None
     };
 
-    let turn_id = v
+    let active_turn_id = lock(&shared.active_turn_id).clone();
+    let answered = v
         .get("user_message_uuid")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| lock(&shared.active_turn_id).clone(), str::to_owned);
+        .filter(|s| !s.is_empty());
+    if shared.steer_unread.load(Ordering::Acquire)
+        && answered.is_some_and(|id| id != active_turn_id)
+    {
+        return;
+    }
+    let turn_id = answered.map_or(active_turn_id, str::to_owned);
     let leaf_uuid = v
         .get("uuid")
         .or_else(|| v.get("leaf_uuid"))
@@ -1873,6 +1889,7 @@ mod tests {
             turn_active: AtomicBool::new(true),
             turn_finished_emitted: AtomicBool::new(false),
             turn_finished_was_error: AtomicBool::new(false),
+            steer_unread: AtomicBool::new(false),
             active_turn_id: Mutex::new("turn-1".to_owned()),
             auto_approve: AtomicBool::new(false),
             closed: AtomicBool::new(false),

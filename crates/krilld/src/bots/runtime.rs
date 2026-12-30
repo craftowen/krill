@@ -264,15 +264,45 @@ impl fmt::Debug for BotSessionBinding {
 }
 
 #[derive(Debug, Clone)]
-struct QueuedBotTurn {
-    prompt: String,
-    turn_seq: u64,
-    link_id: Option<String>,
-    mail_hop: u32,
+pub(crate) struct QueuedBotTurn {
+    pub prompt: String,
+    /// Model-only context (which item a reply is about). Kept in memory: after a restart the
+    /// message still runs, without it.
+    pub context: Option<String>,
+    pub turn_seq: u64,
+    pub link_id: Option<String>,
+    pub mail_hop: u32,
+}
+
+/// Ties a `Chat` session to the one item it works on beside Home (`bots::parallel`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ParallelLane {
+    pub item_uid: String,
+    /// May change files, so another writer of the same folder has to wait.
+    pub writes: bool,
+    /// Model-only context for the first turn, dropped once that turn was accepted.
+    #[serde(default)]
+    pub seed: Option<String>,
+    /// Newest message the router put here on its own, so a wrong guess can be split off.
+    #[serde(default)]
+    pub last_routed: Option<String>,
+}
+
+/// One [`ParallelLane`] with what its session is doing.
+#[derive(Debug, Clone)]
+pub(crate) struct LaneState {
+    pub session_id: SessionId,
+    pub lane: ParallelLane,
+    pub running: bool,
+    pub queued: bool,
+    pub cwd: String,
 }
 
 #[derive(Debug, Default, Clone)]
 struct SessionTurnMeta {
+    lane: Option<ParallelLane>,
+    /// Messages the running structured turn took in after the prompt that opened it.
+    joined_prompts: Vec<String>,
     group_key: Option<(String, String)>,
     turn_seq: u64,
     active_turn_seq: Option<u64>,
@@ -337,6 +367,8 @@ struct PersistedBotBinding {
     last_activity_at_ms: u64,
     #[serde(default)]
     last_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lane: Option<ParallelLane>,
 }
 
 /// Structured error from starting a bot session (`b10792b6`, `e1779f39`).
@@ -813,7 +845,15 @@ impl BotRuntime {
                     }
                     rec.owner_turn_pending = false;
                     rec.active_turn_seq = None;
-                    rec.pending_turns.clear();
+                    // Queued messages of a structured owner chat were never sent, so they still run
+                    // after a restart. "[Krill" notices (mail, triggers) are not the owner's.
+                    let keeps_queue = rec.link_id.is_none()
+                        && rec.group_key.is_none()
+                        && journal_rows
+                            .get(&rec.session_id)
+                            .is_some_and(|row| row.engine_mode == BotEngineMode::Structured);
+                    rec.pending_turns
+                        .retain(|prompt| keeps_queue && !prompt.starts_with("[Krill"));
                     pty_pid
                 };
                 let memory = store.get_memory(&rec.bot_id).unwrap_or_default();
@@ -921,6 +961,7 @@ impl BotRuntime {
                     turn_seq = turn_seq.saturating_add(1);
                     pending_turns.push_back(QueuedBotTurn {
                         prompt,
+                        context: None,
                         turn_seq,
                         link_id: rec.link_id.clone(),
                         mail_hop: 0,
@@ -971,6 +1012,7 @@ impl BotRuntime {
                 meta_map
                     .entry(rec.session_id)
                     .or_insert_with(|| SessionTurnMeta {
+                        lane: rec.lane,
                         group_key: rec.group_key,
                         turn_seq,
                         active_turn_seq: rec.active_turn_seq,
@@ -2223,6 +2265,27 @@ impl BotRuntime {
             .and_then(|m| m.cwd.clone())
     }
 
+    /// What `session_id` still has to do: the prompt of its running turn, what joined that turn, and
+    /// what waits behind it.
+    pub(crate) fn prompts_in_progress(&self, session_id: SessionId) -> Vec<String> {
+        // Canonical lock order: sessions -> turn_meta (MB-01).
+        let sessions = lock(&self.inner.sessions);
+        let running = sessions
+            .get(&session_id)
+            .filter(|binding| binding.owner_turn_pending);
+        let mut prompts: Vec<String> = running
+            .and_then(|binding| binding.last_prompt.clone())
+            .into_iter()
+            .collect();
+        if let Some(meta) = lock(&self.inner.turn_meta).get(&session_id) {
+            if running.is_some() {
+                prompts.extend(meta.joined_prompts.iter().cloned());
+            }
+            prompts.extend(meta.pending_turns.iter().map(|turn| turn.prompt.clone()));
+        }
+        prompts
+    }
+
     /// Returns `true` once `session_id` has taken a prompt since it started or was last cleared.
     pub(crate) fn has_last_prompt(&self, session_id: SessionId) -> bool {
         lock(&self.inner.sessions)
@@ -2329,7 +2392,12 @@ impl BotRuntime {
     }
 
     /// Resets transient turn state after `/clear` (`ClearBotChat`) while keeping the session bound.
-    pub(crate) fn clear_session_turn_state_for_clear(&self, session_id: SessionId) {
+    /// A rollover keeps `pending_turns`: those messages arrived while it was running.
+    pub(crate) fn clear_session_turn_state_for_clear(
+        &self,
+        session_id: SessionId,
+        keep_queue: bool,
+    ) {
         {
             let mut sessions = lock(&self.inner.sessions);
             let mut meta_map = lock(&self.inner.turn_meta);
@@ -2345,7 +2413,9 @@ impl BotRuntime {
                 meta.lifecycle = BotSessionLifecycle::AtRest;
                 meta.active_turn_seq = None;
                 meta.active_submission_id = None;
-                meta.pending_turns.clear();
+                if !keep_queue {
+                    meta.pending_turns.clear();
+                }
                 meta.failed_turn = None;
                 meta.last_recent_chats_key = None;
             }
@@ -2452,6 +2522,7 @@ impl BotRuntime {
         &self,
         session_id: SessionId,
         prompt: String,
+        context: Option<&str>,
         link_id: Option<String>,
         mail_hop: u32,
     ) -> u64 {
@@ -2462,6 +2533,7 @@ impl BotRuntime {
             let seq = meta.turn_seq;
             meta.pending_turns.push_back(QueuedBotTurn {
                 prompt,
+                context: context.map(str::to_owned),
                 turn_seq: seq,
                 link_id,
                 mail_hop,
@@ -2470,6 +2542,87 @@ impl BotRuntime {
         };
         self.inner.persist_bindings();
         seq
+    }
+
+    /// Removes the queued messages `matches(turn_seq, prompt)` accepts and returns them in order.
+    pub(crate) fn take_queued_turns(
+        &self,
+        session_id: SessionId,
+        matches: impl Fn(u64, &str) -> bool,
+    ) -> Vec<String> {
+        let mut taken = Vec::new();
+        if let Some(meta) = lock(&self.inner.turn_meta).get_mut(&session_id) {
+            meta.pending_turns.retain(|turn| {
+                let hit = matches(turn.turn_seq, &turn.prompt);
+                if hit {
+                    taken.push(turn.prompt.clone());
+                }
+                !hit
+            });
+        }
+        if !taken.is_empty() {
+            self.inner.persist_bindings();
+        }
+        taken
+    }
+
+    /// The item `session_id` works on beside Home, when the router opened it for one.
+    pub(crate) fn parallel_lane(&self, session_id: SessionId) -> Option<ParallelLane> {
+        lock(&self.inner.turn_meta).get(&session_id)?.lane.clone()
+    }
+
+    /// Creates, changes or removes the lane of `session_id`.
+    pub(crate) fn edit_parallel_lane(
+        &self,
+        session_id: SessionId,
+        edit: impl FnOnce(&mut Option<ParallelLane>),
+    ) {
+        if let Some(meta) = lock(&self.inner.turn_meta).get_mut(&session_id) {
+            edit(&mut meta.lane);
+        }
+        self.inner.persist_bindings();
+    }
+
+    /// Every lane of `bot_id`, finished ones included, oldest first.
+    pub(crate) fn parallel_lanes(&self, bot_id: &BotId) -> Vec<LaneState> {
+        // Canonical lock order: sessions -> turn_meta (MB-01).
+        let sessions = lock(&self.inner.sessions);
+        let meta_map = lock(&self.inner.turn_meta);
+        let mut lanes: Vec<LaneState> = sessions
+            .iter()
+            .filter(|(_, binding)| &binding.bot_id == bot_id)
+            .filter_map(|(&session_id, binding)| {
+                let meta = meta_map.get(&session_id)?;
+                Some(LaneState {
+                    session_id,
+                    lane: meta.lane.clone()?,
+                    running: binding.owner_turn_pending,
+                    queued: !meta.pending_turns.is_empty(),
+                    cwd: meta.cwd.clone().unwrap_or_default(),
+                })
+            })
+            .collect();
+        lanes.sort_by_key(|lane| lane.session_id.0);
+        lanes
+    }
+
+    /// The bot's own chat with its owner.
+    pub(crate) fn home_session(&self, bot_id: &BotId) -> Option<SessionId> {
+        // Canonical lock order: sessions -> turn_meta (MB-01).
+        let sessions = lock(&self.inner.sessions);
+        let meta_map = lock(&self.inner.turn_meta);
+        sessions
+            .iter()
+            .filter(|(sid, binding)| {
+                &binding.bot_id == bot_id
+                    && binding.kind == BotSessionKind::Home
+                    && binding.link_id.is_none()
+                    && meta_map
+                        .get(sid)
+                        .is_none_or(|meta| meta.group_key.is_none())
+            })
+            .max_by_key(|(sid, binding)| (binding.created_at_ms, sid.0))
+            .map(|(&sid, _)| sid)
     }
 
     /// Returns the per-link mutex serializing external link session lookup and lazy creation.
@@ -2538,9 +2691,15 @@ impl BotRuntime {
                 active_submission_id: meta.active_submission_id.clone(),
                 active_mail_hop: meta.active_mail_hop,
                 failed_turn: meta.failed_turn.take(),
+                joined_prompts: meta.joined_prompts.clone(),
             };
             let was_pending = binding.owner_turn_pending;
             binding.owner_turn_pending = true;
+            if was_pending {
+                meta.joined_prompts.push(prompt.to_owned());
+            } else {
+                meta.joined_prompts.clear();
+            }
             if !was_pending {
                 binding.explicit_reply_posted = false;
                 binding.last_prompt = Some(prompt.to_owned());
@@ -2589,38 +2748,26 @@ impl BotRuntime {
                 meta.active_submission_id = prev.active_submission_id;
                 meta.active_mail_hop = prev.active_mail_hop;
                 meta.failed_turn = prev.failed_turn;
+                meta.joined_prompts = prev.joined_prompts;
             }
         }
         self.inner.persist_bindings();
     }
 
     /// Pops the next queued follow-up turn for `session_id` if no turn is active.
-    pub(crate) fn pop_next_queued_turn(
-        &self,
-        session_id: SessionId,
-    ) -> Option<(BotId, String, u64, Option<String>, u32)> {
+    pub(crate) fn pop_next_queued_turn(&self, session_id: SessionId) -> Option<QueuedBotTurn> {
         let popped = {
             let sessions = lock(&self.inner.sessions);
-            let binding = sessions.get(&session_id)?;
-            if binding.owner_turn_pending {
+            if sessions.get(&session_id)?.owner_turn_pending {
                 return None;
             }
-            let mut meta_map = lock(&self.inner.turn_meta);
-            let queued = meta_map
-                .get_mut(&session_id)
-                .and_then(|meta| meta.pending_turns.pop_front())?;
-            Some((
-                binding.bot_id.clone(),
-                queued.prompt,
-                queued.turn_seq,
-                queued.link_id,
-                queued.mail_hop,
-            ))
+            lock(&self.inner.turn_meta)
+                .get_mut(&session_id)?
+                .pending_turns
+                .pop_front()?
         };
-        if popped.is_some() {
-            self.inner.persist_bindings();
-        }
-        popped
+        self.inner.persist_bindings();
+        Some(popped)
     }
 
     /// Instant turn completion handler for [`crate::bots::structured::StructuredEvent::TurnFinished`].
@@ -2848,7 +2995,12 @@ impl BotRuntime {
         }
 
         if let Some(ref reply_text) = cleaned_reply {
-            notify_bot_reply_push(registry, store, &binding.bot_id, session_id, reply_text, ts);
+            // A parallel work answers in Home, so its notification opens Home.
+            let shown_in = self
+                .parallel_lane(session_id)
+                .and_then(|_| self.home_session(&binding.bot_id))
+                .unwrap_or(session_id);
+            notify_bot_reply_push(registry, store, &binding.bot_id, shown_in, reply_text, ts);
         }
         let final_reply = if explicit_posted { None } else { cleaned_reply };
         if let Some(g) = groups {
@@ -3502,6 +3654,8 @@ impl BotRuntime {
                     provider: Some(krill_proto::agent::canonical_id(&bot.agent_id).to_owned()),
                     cwd: Some(launch_cwd.to_string_lossy().into_owned()),
                     active_submission_id: None,
+                    lane: None,
+                    joined_prompts: Vec::new(),
                 },
             );
         }
@@ -4245,6 +4399,7 @@ impl BotRuntime {
                 let seq = meta.turn_seq;
                 meta.pending_turns.push_back(QueuedBotTurn {
                     prompt: trimmed.to_owned(),
+                    context: None,
                     turn_seq: seq,
                     link_id: None,
                     mail_hop: 0,
@@ -4733,6 +4888,7 @@ impl BotRuntime {
             if binding.owner_turn_pending {
                 meta.pending_turns.push_back(QueuedBotTurn {
                     prompt: prompt.to_owned(),
+                    context: None,
                     turn_seq: seq,
                     link_id,
                     mail_hop,
@@ -5870,8 +6026,14 @@ impl BotRuntime {
             let was_pending = entry.owner_turn_pending;
             let pid_changed = entry.pid != 0;
             entry.pid = 0;
+            // Messages queued behind a crashed turn of a structured owner chat still run next.
             let queued_turns = meta_map
                 .get_mut(&session_id)
+                .filter(|m| {
+                    m.engine_mode != BotEngineMode::Structured
+                        || m.group_key.is_some()
+                        || !is_owner_private_chat_session(entry.kind, entry.link_id.as_deref())
+                })
                 .map(|m| std::mem::take(&mut m.pending_turns))
                 .unwrap_or_default();
             if !was_pending && queued_turns.is_empty() {
@@ -6977,6 +7139,7 @@ impl BotRuntime {
                     let qseq = meta.turn_seq;
                     meta.pending_turns.push_back(QueuedBotTurn {
                         prompt: queued_prompt,
+                        context: None,
                         turn_seq: qseq,
                         link_id: Some(link.id.clone()),
                         mail_hop: 0,
@@ -8159,6 +8322,7 @@ impl RuntimeInner {
                             .filter(|&ts| ts > 0)
                             .unwrap_or(b.created_at_ms),
                         last_reply: meta.and_then(|m| m.last_reply.clone()),
+                        lane: meta.and_then(|m| m.lane.clone()),
                     }
                 })
                 .collect()
@@ -9007,6 +9171,16 @@ pub(crate) struct StructuredTurnRollback {
     active_submission_id: Option<String>,
     active_mail_hop: u32,
     failed_turn: Option<FailedTurnState>,
+    joined_prompts: Vec<String>,
+}
+
+impl StructuredTurnRollback {
+    /// Submission whose turn was still running when the new message joined it.
+    pub(crate) fn joined_submission(&self) -> Option<&str> {
+        self.active_submission_id
+            .as_deref()
+            .filter(|_| self.owner_turn_pending)
+    }
 }
 
 fn extract_final_reply_from_journal(
@@ -9040,6 +9214,9 @@ fn last_assistant_text(items: &[krill_proto::agent_history::ChatItem]) -> Option
         .find(|item| {
             item.kind == ChatItemKind::Assistant
                 && !item.tool_name.starts_with(DIVIDER_TOOL_PREFIX)
+                && !item
+                    .tool_name
+                    .starts_with(krill_proto::bots::CHAT_ITEM_ROW_PREFIX)
                 && !item.text.trim().is_empty()
         })
         .map(|item| item.text.trim().to_owned())
@@ -9527,14 +9704,19 @@ fn extract_rate_limit_reset_secs(payload: &[u8], now_secs: u64) -> Option<u64> {
 /// Returns `true` if `session_id` currently coordinates at least one active helper worker dispatch.
 #[must_use]
 pub fn has_running_helper_workers(registry: &Registry, session_id: SessionId) -> bool {
+    !running_helper_dispatches(registry, session_id).is_empty()
+}
+
+/// Ids of the active helper worker dispatches `session_id` coordinates.
+pub(crate) fn running_helper_dispatches(registry: &Registry, session_id: SessionId) -> Vec<String> {
     let Some(dir) = registry.state_dir() else {
-        return false;
+        return Vec::new();
     };
     if !dir.join(ORCH_FILE).exists() {
-        return false;
+        return Vec::new();
     }
     let Ok(store) = OrchestrationStore::load(&dir) else {
-        return false;
+        return Vec::new();
     };
     let mut coordinated_runs: Vec<&str> = store
         .runs
@@ -9548,15 +9730,17 @@ pub fn has_running_helper_workers(registry: &Registry, session_id: SessionId) ->
     {
         coordinated_runs.push(run_id.as_str());
     }
-    if coordinated_runs.is_empty() {
-        return false;
-    }
-    store.dispatches.iter().any(|d| {
-        d.status == DispatchStatus::Active
-            && d.release_state == DispatchReleaseState::Active
-            && d.session_id != Some(session_id.0)
-            && coordinated_runs.contains(&d.run_id.as_str())
-    })
+    store
+        .dispatches
+        .iter()
+        .filter(|d| {
+            d.status == DispatchStatus::Active
+                && d.release_state == DispatchReleaseState::Active
+                && d.session_id != Some(session_id.0)
+                && coordinated_runs.contains(&d.run_id.as_str())
+        })
+        .map(|d| d.id.clone())
+        .collect()
 }
 
 /// Polls agent readiness in short slices so immediate agent process exit, raw login-shell
@@ -10312,6 +10496,7 @@ mod tests {
                 active_turn_seq: None,
                 pending_turns: VecDeque::from([QueuedBotTurn {
                     prompt: "Turn 2".to_owned(),
+                    context: None,
                     turn_seq: 2,
                     link_id: None,
                     mail_hop: 0,
@@ -11790,6 +11975,7 @@ mod tests {
             };
             m.pending_turns.push_back(QueuedBotTurn {
                 prompt: "Follow up after CI".to_owned(),
+                context: None,
                 turn_seq: 5,
                 link_id: Some(slack_link.id.clone()),
                 mail_hop: 0,
@@ -12702,6 +12888,7 @@ mod tests {
             meta.active_turn_seq = Some(2);
             meta.pending_turns.push_back(QueuedBotTurn {
                 prompt: "queued follow-up".to_owned(),
+                context: None,
                 turn_seq: 3,
                 link_id: None,
                 mail_hop: 0,
@@ -14375,6 +14562,7 @@ mod tests {
             let mut meta = SessionTurnMeta::default();
             meta.pending_turns.push_back(QueuedBotTurn {
                 prompt: "queued after restart".to_owned(),
+                context: None,
                 turn_seq: 2,
                 link_id: None,
                 mail_hop: 0,
@@ -15025,6 +15213,7 @@ mod tests {
                 .pending_turns
                 .push_back(QueuedBotTurn {
                     prompt: "queued follow-up".to_owned(),
+                    context: None,
                     turn_seq: 2,
                     link_id: None,
                     mail_hop: 0,

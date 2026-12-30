@@ -1,0 +1,500 @@
+//! Puts an owner message where it belongs, and moves it when that was wrong.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use krill_proto::SessionId;
+use krill_proto::bots::{
+    BotConfig, BotEngineMode, BotId, BotItem, BotItemActor, BotItemRerouteMode,
+    BotItemRerouteResult, BotSessionKind,
+};
+
+use super::turns::TurnClaim;
+use super::{NewWork, STOPPED, owner};
+use crate::bots::journal::{JournalItemKind, JournalSessionRecord};
+use crate::bots::router::{self, ActiveWork, RouteRequest, TurnRoute, TurnRouter as _};
+use crate::bots::runtime::BotStartError;
+use crate::bots::{BotsManager, MidTurn, PromptOrigin, now_ms, workroom};
+use crate::registry::Registry;
+use crate::session::lock;
+
+impl BotsManager {
+    /// Takes an owner message for a structured session. A free session runs it at once. In a busy
+    /// Home [`router`] decides, so a message never waits for a turn it has nothing to do with.
+    pub(crate) fn take_owner_message(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session: &JournalSessionRecord,
+        message: &str,
+    ) -> Result<(), BotStartError> {
+        let sid = session.session_id;
+        if message.starts_with('/') {
+            return self.run_owner_message(registry, bot, sid, message, MidTurn::Queue, None);
+        }
+        if self.runtime.parallel_lane(sid).is_some() {
+            self.send_to_lane(registry, bot, sid, message, None, false);
+            self.start_waiting_lanes(registry, &bot.id);
+            return Ok(());
+        }
+        let routed = session.kind == BotSessionKind::Home
+            && session.link_id.is_none()
+            && !is_notice(message);
+        if !(routed && self.has_open_lane(&bot.id))
+            && let Some(claim) = self.claim_free_session(sid, message)
+        {
+            return self.run_claimed_message(registry, bot, claim, message);
+        }
+
+        let mut unclear = None;
+        if routed {
+            let request = self.route_request(session, message);
+            let route = router::RuleRouter.route(&request);
+            unclear = route.is_none().then_some(request);
+            if route.is_some_and(|route| self.follow_route(registry, bot, session, message, route))
+            {
+                return Ok(());
+            }
+            if let Some(claim) = self.claim_free_session(sid, message) {
+                return self.run_claimed_message(registry, bot, claim, message);
+            }
+        }
+        self.journal
+            .set_last_owner_message_at_ms(sid, now_ms())
+            .ok();
+        let seq = self.queue_message(sid, message, None);
+        if let Some(request) = unclear {
+            self.judge_in_background(bot, session, seq, request);
+        }
+        self.resume_queue(sid);
+        Ok(())
+    }
+
+    fn run_claimed_message(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        claim: TurnClaim,
+        message: &str,
+    ) -> Result<(), BotStartError> {
+        let sid = claim.session_id;
+        let mut claim = Some(claim);
+        let sent = self.run_owner_message(
+            registry,
+            bot,
+            sid,
+            message,
+            MidTurn::Queue,
+            Some(&mut |_, _| claim = None),
+        );
+        if sent.is_err() {
+            drop(claim);
+            self.resume_queue(sid);
+        }
+        sent
+    }
+
+    fn run_owner_message(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session_id: SessionId,
+        message: &str,
+        mid_turn: MidTurn,
+        on_started: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<(), BotStartError> {
+        self.deliver_prompt_structured_with_context_and_hooks(
+            registry,
+            bot,
+            session_id,
+            message,
+            None,
+            mid_turn,
+            None,
+            0,
+            PromptOrigin::Owner,
+            on_started,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    fn has_open_lane(&self, bot_id: &BotId) -> bool {
+        self.runtime
+            .parallel_lanes(bot_id)
+            .iter()
+            .any(|state| self.has_work(state.session_id))
+    }
+
+    fn route_request(&self, home: &JournalSessionRecord, message: &str) -> RouteRequest {
+        let sid = home.session_id;
+        let starting = lock(&self.starting_turns).get(&sid).cloned();
+        let mut recent = self.recent_home_messages(home);
+        if let Some(prompt) = starting.as_ref()
+            && !recent.iter().any(|(owner, text)| *owner && text == prompt)
+        {
+            recent.push((true, prompt.clone()));
+        }
+        let mut active = Vec::new();
+        if starting.is_some() || self.runtime.turn_running(sid) {
+            let mut told: Vec<String> = starting.into_iter().collect();
+            told.extend(self.runtime.prompts_in_progress(sid));
+            active.push(ActiveWork {
+                item_id: None,
+                number: 0,
+                writes: told.first().is_some_and(|opened| router::may_write(opened))
+                    || told.iter().any(|message| router::orders_write(message)),
+                about: told.join("\n"),
+                cwd: home.cwd.clone(),
+            });
+        }
+        for state in self.runtime.parallel_lanes(&home.bot_id) {
+            if let Some(item) = self.lane_item(&state.lane)
+                && (self.has_work(state.session_id)
+                    || router::is_addressed_to(message, item.number))
+            {
+                active.push(ActiveWork {
+                    number: item.number,
+                    about: format!("{}\n{}", item.title, item.description.unwrap_or_default()),
+                    item_id: Some(item.uid),
+                    writes: state.lane.writes,
+                    cwd: state.cwd,
+                });
+            }
+        }
+        RouteRequest {
+            message: message.to_owned(),
+            cwd: home.cwd.clone(),
+            active,
+            recent,
+        }
+    }
+
+    /// Latest Home messages, oldest first; `true` marks the owner's. Daemon notices are left out.
+    pub(super) fn recent_home_messages(&self, home: &JournalSessionRecord) -> Vec<(bool, String)> {
+        self.journal
+            .recent_conversation_excerpt(home.session_id, home.context_boundary_seq, None, 12)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| !is_notice(&row.text) && !row.text.trim().is_empty())
+            .map(|row| (row.kind == JournalItemKind::User, row.text))
+            .collect()
+    }
+
+    /// Puts `message` where `route` says, or behind a work that writes the same folder. `false`
+    /// leaves it to Home.
+    fn follow_route(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        home: &JournalSessionRecord,
+        message: &str,
+        route: TurnRoute,
+    ) -> bool {
+        // One at a time, against what runs right now: two writers must not both find the folder free.
+        let _order = lock(&self.route_order);
+        let route = router::serialize_writes(route, &self.route_request(home, message));
+        let sid = home.session_id;
+        let show = |path: &str, item_uid: &str| {
+            self.journal
+                .set_last_owner_message_at_ms(sid, now_ms())
+                .ok();
+            self.show_owner_message(sid, path, item_uid, message);
+        };
+        let (item_id, join, stop) = match route {
+            TurnRoute::SteerActive { item_id, stop } => (item_id, true, stop),
+            TurnRoute::QueueAfter { item_id } => (item_id, false, false),
+            TurnRoute::SpawnParallel {
+                title,
+                resolved_brief,
+                write_intent,
+            } if self.is_busy(sid) => {
+                let work = NewWork {
+                    message,
+                    title: &title,
+                    brief: &resolved_brief,
+                    writes: write_intent,
+                };
+                let Ok(item) = self.open_lane(registry, bot, home, None, &work) else {
+                    tracing::warn!(
+                        session = sid.0,
+                        "no parallel work was opened; Home takes it"
+                    );
+                    return false;
+                };
+                show("parallel", &item.uid);
+                self.start_waiting_lanes(registry, &bot.id);
+                return true;
+            }
+            TurnRoute::SpawnParallel { .. } | TurnRoute::DirectHomeQueue => return false,
+        };
+        let Some(uid) = item_id else {
+            let mid_turn = if stop {
+                MidTurn::Interrupt
+            } else {
+                MidTurn::Join
+            };
+            return join
+                && self.runtime.turn_running(sid)
+                && self
+                    .run_owner_message(registry, bot, sid, message, mid_turn, None)
+                    .is_ok();
+        };
+        let Some(lane_sid) = self.lane_of(&bot.id, &uid) else {
+            return false;
+        };
+        if stop && self.has_work(lane_sid) {
+            if self
+                .stop_lane(registry, lane_sid, &owner(), STOPPED)
+                .is_err()
+            {
+                return false;
+            }
+            show("steer", &uid);
+        } else {
+            show(if join { "steer" } else { "queue" }, &uid);
+            self.send_to_lane(registry, bot, lane_sid, message, None, join);
+            self.runtime.edit_parallel_lane(lane_sid, |lane| {
+                if let Some(lane) = lane {
+                    lane.last_routed = Some(message.to_owned());
+                }
+            });
+            self.start_waiting_lanes(registry, &bot.id);
+        }
+        true
+    }
+
+    /// Gives a message the rules could not place a second look while it waits on the Home queue.
+    fn judge_in_background(
+        &self,
+        bot: &BotConfig,
+        home: &JournalSessionRecord,
+        seq: u64,
+        request: RouteRequest,
+    ) {
+        let router = self.model_router(&home.provider);
+        let (bot, home) = (bot.clone(), home.clone());
+        self.in_background("bot-route", move |mgr, reg| {
+            let asked = Instant::now();
+            let Some(route) = router
+                .route(&request)
+                .filter(|_| asked.elapsed() <= router::JUDGE_TIMEOUT)
+            else {
+                return;
+            };
+            // Both mean the Home queue, where the message already has its place.
+            if matches!(
+                route,
+                TurnRoute::DirectHomeQueue | TurnRoute::QueueAfter { item_id: None }
+            ) {
+                return;
+            }
+            let sid = home.session_id;
+            // Empty once Home got to the message first.
+            for message in mgr
+                .runtime
+                .take_queued_turns(sid, |queued, _| queued == seq)
+            {
+                if !mgr.follow_route(reg, &bot, &home, &message, route.clone()) {
+                    mgr.queue_message(sid, &message, None);
+                    mgr.resume_queue(sid);
+                }
+            }
+        });
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests swap in a scripted router")
+    )]
+    fn model_router(&self, provider: &str) -> Arc<dyn router::TurnRouter> {
+        #[cfg(test)]
+        if let Some(scripted) = lock(&self.turn_router_override).clone() {
+            return scripted;
+        }
+        Arc::new(router::CliRouter {
+            agent_id: provider.to_owned(),
+        })
+    }
+
+    // ---------- one-tap corrections ----------
+
+    /// Moves a wrongly routed message: a work back into another one or Home, or out into its own.
+    pub(crate) fn reroute_item(
+        &self,
+        registry: &Registry,
+        item: BotItem,
+        mode: BotItemRerouteMode,
+        target_item_id: Option<&str>,
+        actor: &BotItemActor,
+    ) -> Result<BotItemRerouteResult, String> {
+        let bot = self
+            .store
+            .get_bot(&item.owner_bot_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("bot not found: {}", item.owner_bot_id.as_str()))?;
+        if bot.paused {
+            return Ok(refused(item, "bot is paused"));
+        }
+        let home = self
+            .runtime
+            .home_session(&bot.id)
+            .and_then(|sid| self.journal.get_session(sid).ok().flatten())
+            .filter(|rec| rec.engine_mode == BotEngineMode::Structured);
+        let Some(home) = home else {
+            let reason = "the bot's Home chat does not support parallel works";
+            return Ok(refused(item, reason));
+        };
+        match (mode, self.lane_of(&bot.id, &item.uid)) {
+            (BotItemRerouteMode::MergeInto, None) => {
+                Ok(refused(item, "item has no parallel work to merge"))
+            }
+            (BotItemRerouteMode::MergeInto, Some(lane_sid)) => {
+                let target = target_item_id
+                    .map(|id| workroom::load_item_by_id(&self.items, id))
+                    .transpose()?;
+                self.merge_lane(registry, &bot, &home, lane_sid, target, actor)
+            }
+            (BotItemRerouteMode::SplitParallel, lane_sid) => {
+                self.split_item(registry, &bot, &home, item, lane_sid)
+            }
+        }
+    }
+
+    fn merge_lane(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        home: &JournalSessionRecord,
+        lane_sid: SessionId,
+        target: Option<BotItem>,
+        actor: &BotItemActor,
+    ) -> Result<BotItemRerouteResult, String> {
+        let target_lane = target
+            .as_ref()
+            .map(|t| {
+                self.lane_of(&bot.id, &t.uid)
+                    .filter(|sid| *sid != lane_sid)
+                    .ok_or_else(|| format!("item #{} has no parallel work to merge into", t.number))
+            })
+            .transpose()?;
+        let note = target.as_ref().map_or_else(
+            || "Merged into the main chat".to_owned(),
+            |t| format!("Merged into #{}", t.number),
+        );
+        // Everything the owner told this work, sent or still waiting.
+        let mut messages: Vec<String> = self
+            .journal
+            .recent_conversation_excerpt(lane_sid, 0, None, usize::MAX)
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .filter(|row| row.kind == JournalItemKind::User && !is_notice(&row.text))
+            .map(|row| row.text)
+            .collect();
+        let (item, unsent) = self
+            .stop_lane(registry, lane_sid, actor, &note)
+            .map_err(|err| err.to_string())?;
+        messages.extend(unsent);
+        let message = messages.join("\n\n");
+        let home_sid = home.session_id;
+        if let Some(target_sid) = target_lane {
+            self.send_to_lane(registry, bot, target_sid, &message, None, true);
+            self.start_waiting_lanes(registry, &bot.id);
+        } else if !self.runtime.turn_running(home_sid)
+            || self
+                .run_owner_message(registry, bot, home_sid, &message, MidTurn::Join, None)
+                .is_err()
+        {
+            self.queue_message(home_sid, &message, None);
+            self.resume_queue(home_sid);
+        }
+        Ok(BotItemRerouteResult {
+            item,
+            rerouted: true,
+            target_item_id: target.map(|t| t.uid),
+            reason: None,
+        })
+    }
+
+    fn split_item(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        home: &JournalSessionRecord,
+        item: BotItem,
+        lane_sid: Option<SessionId>,
+    ) -> Result<BotItemRerouteResult, String> {
+        let opened = if let Some(lane_sid) = lane_sid {
+            // The message the router added last leaves; the one the work was opened for stays.
+            let lane = self.runtime.parallel_lane(lane_sid);
+            let Some(message) = lane.and_then(|lane| lane.last_routed) else {
+                return Ok(refused(item, "item already has its own parallel work"));
+            };
+            let conversation = RouteRequest {
+                recent: self.recent_home_messages(home),
+                ..RouteRequest::default()
+            };
+            let (title, brief) = router::resolve_brief(&message, conversation.topic().as_deref());
+            let work = NewWork {
+                message: &message,
+                title: &title,
+                brief: &brief,
+                writes: router::may_write(&message),
+            };
+            let opened = self
+                .open_lane(registry, bot, home, None, &work)
+                .map_err(|err| err.message())?;
+            self.runtime.edit_parallel_lane(lane_sid, |lane| {
+                if let Some(lane) = lane {
+                    lane.last_routed = None;
+                }
+            });
+            let unsent = self
+                .runtime
+                .take_queued_turns(lane_sid, |_, queued| queued == message);
+            if unsent.is_empty() && self.runtime.turn_running(lane_sid) {
+                let note = format!(
+                    "[Krill: the owner moved this message to its own work. Leave it out here.]\n{message}"
+                );
+                self.send_to_lane(registry, bot, lane_sid, &note, None, true);
+            }
+            opened
+        } else {
+            let brief = item.description.as_deref().unwrap_or(&item.title);
+            let work = NewWork {
+                message: brief,
+                title: &item.title,
+                brief,
+                writes: router::may_write(brief),
+            };
+            self.open_lane(registry, bot, home, Some(item.clone()), &work)
+                .map_err(|err| err.message())?
+        };
+        self.start_waiting_lanes(registry, &bot.id);
+        Ok(BotItemRerouteResult {
+            item: self
+                .items
+                .get_item(&item.uid)
+                .ok()
+                .flatten()
+                .unwrap_or(item),
+            rerouted: true,
+            target_item_id: Some(opened.uid),
+            reason: None,
+        })
+    }
+}
+
+fn refused(item: BotItem, reason: &str) -> BotItemRerouteResult {
+    BotItemRerouteResult {
+        item,
+        rerouted: false,
+        target_item_id: None,
+        reason: Some(reason.to_owned()),
+    }
+}
+
+/// Prompts the daemon wrote itself, which no person said in the chat.
+fn is_notice(text: &str) -> bool {
+    text.starts_with("[Krill") || text.starts_with("[Owner answered item")
+}

@@ -3904,3 +3904,100 @@ fn latest_driver_ids_cleaned_on_stop_evict_and_shutdown() {
     engine.shutdown_all(Duration::from_millis(50));
     assert_eq!(engine.latest_driver_id_count(), 0);
 }
+
+/// Frames recorded from claude 2.1.358: a `now` message aborts the running request, whose own
+/// `result` arrives before the CLI echoes the message; a `next` message joins the turn instead.
+#[test]
+fn claude_message_sent_into_a_running_turn_finishes_once_after_it_is_read() {
+    let (to_mock_read, to_mock_write) = io::pipe().unwrap();
+    let (from_mock_read, mut from_mock_write) = io::pipe().unwrap();
+    let peer = thread::spawn(move || {
+        let mut reader = BufReader::new(to_mock_read);
+        let mut running: Option<String> = None;
+        while let Some(msg) = read_json_line(&mut reader) {
+            if msg["type"] == "control_request" {
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({
+                        "type": "control_response",
+                        "response": { "subtype": "success", "request_id": msg["request_id"], "response": {} }
+                    }),
+                );
+                if msg["request"]["subtype"] == "interrupt" {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({"type": "result", "subtype": "success", "result": "", "user_message_uuid": running.take()}),
+                    );
+                }
+            } else if msg["type"] == "user" {
+                let uuid = msg["uuid"].as_str().unwrap().to_owned();
+                let echo = json!({"type": "user", "uuid": uuid, "message": msg["message"]});
+                let Some(first) = running.clone() else {
+                    write_json_line(&mut from_mock_write, &echo);
+                    running = Some(uuid);
+                    continue;
+                };
+                if msg["message"]["content"][0]["text"] == "unread" {
+                    continue;
+                }
+                let answered = if msg["priority"] == "now" {
+                    write_json_line(
+                        &mut from_mock_write,
+                        &json!({"type": "result", "subtype": "success", "result": "", "user_message_uuid": first, "terminal_reason": "aborted_tools"}),
+                    );
+                    uuid
+                } else {
+                    first
+                };
+                write_json_line(&mut from_mock_write, &echo);
+                write_json_line(
+                    &mut from_mock_write,
+                    &json!({"type": "result", "subtype": "success", "result": "ok", "user_message_uuid": answered}),
+                );
+                running = None;
+            }
+        }
+    });
+
+    let (sink, rx) = collect_events_sink();
+    let cfg = StructuredLaunchConfig {
+        session_id: SessionId(206),
+        provider: "claude".to_owned(),
+        permission: Permission::Yolo,
+        ..StructuredLaunchConfig::default()
+    };
+    let driver =
+        ClaudeStreamDriver::from_pipes(&cfg, from_mock_read, to_mock_write, 1006, sink).unwrap();
+    let finished_turn = || {
+        let finished = recv_matching(&rx, Duration::from_secs(2), |ev| {
+            matches!(ev, StructuredEvent::TurnFinished { .. })
+        });
+        let StructuredEvent::TurnFinished { turn_id, .. } = finished else {
+            panic!("expected TurnFinished");
+        };
+        turn_id
+    };
+
+    driver.send_prompt("a1", "research", false).unwrap();
+    driver.send_prompt("a2", "stop", true).unwrap();
+    assert_eq!(
+        finished_turn(),
+        "a2",
+        "the aborted request must not end the turn"
+    );
+
+    driver.send_prompt("b1", "research", false).unwrap();
+    driver.send_prompt("b2", "also DeepSeek", false).unwrap();
+    assert_eq!(finished_turn(), "b1", "a joined message shares one result");
+
+    // Stopping drops an unread message, so the next result ends the turn.
+    driver.send_prompt("c1", "research", false).unwrap();
+    driver.send_prompt("c2", "unread", false).unwrap();
+    assert!(!driver.is_idle());
+    driver.interrupt().unwrap();
+    assert_eq!(finished_turn(), "c1");
+    assert!(driver.is_idle());
+
+    driver.shutdown(Duration::from_secs(1));
+    peer.join().unwrap();
+}

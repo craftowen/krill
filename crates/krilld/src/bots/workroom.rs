@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use krill_proto::SessionId;
 use krill_proto::bots::{
     BotId, BotItem, BotItemActor, BotItemFollowUpDelivery, BotItemFollowUpResult, BotItemLink,
-    BotItemStatus, BotItemWorkerStopped, BotItemWorkroom, BotWorkroomDetails,
-    BotWorkroomFileChange, fence_quoted_text,
+    BotItemRerouteMode, BotItemRerouteResult, BotItemStatus, BotItemWorkerStopped, BotItemWorkroom,
+    BotWorkroomDetails, BotWorkroomFileChange, fence_quoted_text,
 };
 use krill_proto::control::AgentState;
 use krill_proto::orchestration::{
@@ -668,7 +668,7 @@ fn record_dispatch_completion_event_if_needed(
         .unwrap_or_else(|_| item.clone())
 }
 
-fn load_item_by_id(items: &BotItemsStore, item_id: &str) -> Result<BotItem, String> {
+pub(super) fn load_item_by_id(items: &BotItemsStore, item_id: &str) -> Result<BotItem, String> {
     let trimmed = item_id.trim();
     if trimmed.is_empty() {
         return Err("item_id must not be empty".to_owned());
@@ -796,7 +796,13 @@ pub(crate) fn compute_workroom(
     // A settled worker's session may already run something else, so its state is not this work's.
     let live_session =
         session_id.filter(|_| dispatch.is_some_and(|d| d.status == DispatchStatus::Active));
-    let live_status = live_session
+    // A parallel work has a chat, not a terminal: it leaves `session_id` empty, so clients never
+    // try to attach to it.
+    let open_lane = manager
+        .lane_for_item(&item)
+        .and_then(|(sid, open)| open.then_some(sid));
+    let live_status = open_lane
+        .or(live_session)
         .map(|sid| registry.session_agent_state(sid))
         .filter(|state| !matches!(state, AgentState::Unknown | AgentState::Exited))
         .map(|state| agent_state_label(state).to_owned());
@@ -836,7 +842,7 @@ pub(crate) fn compute_workroom(
             changed_files: git.changed_files,
             total_added: git.total_added,
             total_removed: git.total_removed,
-            can_stop,
+            can_stop: can_stop || open_lane.is_some(),
             can_followup: !paused,
             paused,
             worker_summary: dispatch.and_then(bounded_worker_summary),
@@ -870,6 +876,7 @@ fn mark_request_seen(manager: &BotsManager, key: &str, request_id: Option<&str>)
 /// - `needs_you`: existing owner-answer path (`finish_owner_reply_on_item`)
 /// - single active owned worker stem: single `MessageType::Status` orchestration mail
 ///   (`queued` if waiting for approval, `delivered` otherwise; no direct PTY input, no interrupt)
+/// - parallel work (`bots::parallel`): its own chat
 /// - settled / unlinked / borrowed / multi-branch workers: bot Home with item history & folder
 pub(crate) fn followup_item(
     manager: &BotsManager,
@@ -999,6 +1006,19 @@ pub(crate) fn followup_item(
         }
     }
 
+    if manager
+        .send_to_item_lane(registry, &updated_item, trimmed, None)
+        .is_some()
+    {
+        return Ok(BotItemFollowUpResult {
+            item: load_item_by_id(&manager.items, &updated_item.uid)?,
+            delivery: BotItemFollowUpDelivery::Delivered,
+            routed_to: "worker_session".to_owned(),
+            dispatch_id: None,
+            reason: None,
+        });
+    }
+
     // Fallback: route to bot Home with item history, folder, branch, and dispatch context.
     let target_disp = orch
         .as_ref()
@@ -1123,6 +1143,17 @@ pub(crate) fn stop_item_worker(
     ts: u64,
 ) -> Result<BotItemWorkerStopped, String> {
     let item = load_item_by_id(&manager.items, item_id)?;
+    if let Some((lane_sid, true)) = manager.lane_for_item(&item) {
+        let (item, _) = manager
+            .stop_lane(registry, lane_sid, actor, super::parallel::STOPPED)
+            .map_err(|err| err.to_string())?;
+        return Ok(BotItemWorkerStopped {
+            item,
+            stopped: true,
+            dispatch_id: None,
+            reason: None,
+        });
+    }
     let Some(linked_disp_id) = extract_dispatch_id(&item) else {
         return Ok(BotItemWorkerStopped {
             item,
@@ -1242,6 +1273,39 @@ pub(crate) fn stop_item_worker(
         dispatch_id: Some(stopped_disp.id),
         reason: None,
     })
+}
+
+/// Corrects a wrong routing with one tap: merges a parallel work into another one or the main
+/// chat, or splits a message or item out into its own work. See [`BotItemRerouteMode`].
+pub(crate) fn reroute_item(
+    manager: &BotsManager,
+    registry: &Registry,
+    item_id: &str,
+    mode: BotItemRerouteMode,
+    target_item_id: Option<&str>,
+    request_id: Option<&str>,
+    actor: &BotItemActor,
+) -> Result<BotItemRerouteResult, String> {
+    let item = load_item_by_id(&manager.items, item_id)?;
+    let refusal = if mark_request_seen(manager, &format!("rr:{}", item.uid), request_id) {
+        Some("duplicate request_id ignored")
+    } else if !item.status.is_open() {
+        Some("item is already closed")
+    } else if extract_dispatch_id(&item).is_some() {
+        Some("item is handled by an orchestration worker")
+    } else {
+        None
+    };
+    if let Some(reason) = refusal {
+        return Ok(BotItemRerouteResult {
+            item,
+            rerouted: false,
+            target_item_id: None,
+            reason: Some(reason.to_owned()),
+        });
+    }
+    let target = target_item_id.map(str::trim).filter(|id| !id.is_empty());
+    manager.reroute_item(registry, item, mode, target, actor)
 }
 
 fn sanitize_single_line(raw: &str, max_chars: usize) -> String {

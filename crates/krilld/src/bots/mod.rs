@@ -18,8 +18,13 @@ pub mod mcp_oauth;
 pub mod memory_history;
 pub mod memory_tidy;
 pub(crate) mod native_import;
+mod parallel;
+#[cfg(test)]
+#[cfg(unix)]
+mod parallel_tests;
 pub mod recent_chats;
 pub mod rollover;
+mod router;
 pub mod runtime;
 #[cfg(test)]
 #[cfg(unix)]
@@ -101,6 +106,12 @@ pub struct BotsManager {
     active_cron_sessions: Mutex<HashMap<(BotId, String), SessionId>>,
     workroom_seen_requests: Mutex<HashSet<String>>,
     workroom_event_cursors: Mutex<HashMap<BotId, u64>>,
+    /// Sessions whose next turn is being handed to their CLI, with that turn's prompt.
+    starting_turns: Arc<Mutex<HashMap<SessionId, String>>>,
+    /// Orders "nothing is queued, close the item" against "queue one more message".
+    lane_order: Mutex<()>,
+    /// Held while one message is placed, before `lane_order`.
+    route_order: Mutex<()>,
     last_persisted_context_usage:
         Mutex<HashMap<SessionId, krill_proto::agent_history::ContextUsageSnapshot>>,
     rollover_policy: Mutex<rollover::RolloverPolicy>,
@@ -126,12 +137,25 @@ pub struct BotsManager {
     structured_bin_overrides: Mutex<HashMap<String, PathBuf>>,
     #[cfg(test)]
     rollover_summary_cli_override: Mutex<Option<PathBuf>>,
+    #[cfg(test)]
+    turn_router_override: Mutex<Option<Arc<dyn router::TurnRouter>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptOrigin {
     Owner,
     NonOwner,
+}
+
+/// What a message does to a turn that is still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MidTurn {
+    /// Waits for it to end.
+    Queue,
+    /// Joins it at its next step.
+    Join,
+    /// Cuts in at once.
+    Interrupt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +246,9 @@ impl BotsManager {
             active_cron_sessions: Mutex::new(HashMap::new()),
             workroom_seen_requests: Mutex::new(HashSet::new()),
             workroom_event_cursors: Mutex::new(HashMap::new()),
+            starting_turns: Arc::new(Mutex::new(HashMap::new())),
+            lane_order: Mutex::new(()),
+            route_order: Mutex::new(()),
             last_persisted_context_usage: Mutex::new(HashMap::new()),
             rollover_policy: Mutex::new(rollover::RolloverPolicy::default()),
             precomputed_rollover_summaries: Mutex::new(HashMap::new()),
@@ -246,6 +273,8 @@ impl BotsManager {
             structured_bin_overrides: Mutex::new(HashMap::new()),
             #[cfg(test)]
             rollover_summary_cli_override: Mutex::new(None),
+            #[cfg(test)]
+            turn_router_override: Mutex::new(None),
         });
         manager.self_weak.set(Arc::downgrade(&manager)).ok();
         let mgr_weak_events = Arc::downgrade(&manager);
@@ -410,6 +439,7 @@ impl BotsManager {
         if !cut_turns.is_empty() {
             self.report_pending_restart_cuts(&cut_turns);
         }
+        self.report_cut_lanes(registry, boot_ts);
     }
 
     fn report_pending_restart_cuts(&self, cuts: &[RestartCutTurn]) {
@@ -955,7 +985,7 @@ impl BotsManager {
         self.structured
             .stop_session(sid, structured::DEFAULT_SHUTDOWN_TIMEOUT);
         lock(&self.last_persisted_context_usage).remove(&sid);
-        self.runtime.clear_session_turn_state_for_clear(sid);
+        self.runtime.clear_session_turn_state_for_clear(sid, true);
 
         let upper_bound = pending_user_seq.saturating_sub(1);
         let epoch_items = self
@@ -1591,7 +1621,11 @@ impl BotsManager {
             session_id,
             prompt,
             None,
-            steer,
+            if steer {
+                MidTurn::Interrupt
+            } else {
+                MidTurn::Queue
+            },
             link_id,
             mail_hop,
             origin,
@@ -1611,7 +1645,7 @@ impl BotsManager {
         session_id: SessionId,
         prompt: &str,
         model_context_prefix: Option<&str>,
-        steer: bool,
+        mid_turn: MidTurn,
         link_id: Option<String>,
         mail_hop: u32,
         origin: PromptOrigin,
@@ -1661,8 +1695,16 @@ impl BotsManager {
             return Ok((pid, seq));
         }
 
-        // If a turn is already active and caller did not request steering, enqueue cleanly.
-        if !steer && !trimmed.starts_with('/') && self.runtime.turn_running(session_id) {
+        // ACP agents take no input during a turn: a second prompt would replace the running one, so
+        // the message waits, and an interrupt ends the turn to let it through.
+        let provider = krill_proto::agent::canonical_id(&session.provider);
+        let takes_input = matches!(provider, "claude" | "codex" | "pi");
+        let waits = mid_turn == MidTurn::Queue || !takes_input;
+        // Claude joins a plain message to the running turn by itself; `steer` there means "now".
+        let steer = !waits && (mid_turn == MidTurn::Interrupt || provider != "claude");
+
+        // If a turn is already active and the message cannot or should not enter it, enqueue.
+        if waits && !trimmed.starts_with('/') && self.runtime.turn_running(session_id) {
             if origin == PromptOrigin::Owner {
                 self.journal
                     .set_last_owner_message_at_ms(session_id, ts)
@@ -1671,11 +1713,17 @@ impl BotsManager {
             let seq = self.runtime.enqueue_structured_turn(
                 session_id,
                 trimmed.to_owned(),
+                model_context_prefix,
                 link_id,
                 mail_hop,
             );
             if let Some(cb) = on_bound.as_mut() {
                 cb(session_id, seq);
+            }
+            if mid_turn == MidTurn::Interrupt
+                && let Some(driver) = self.structured.driver(session_id)
+            {
+                driver.interrupt().ok();
             }
             return Ok((self.effective_session_pid(registry, session_id), seq));
         }
@@ -1684,7 +1732,7 @@ impl BotsManager {
         // Structured sessions (pure check — no CLI blocking, no driver stop yet).
         // Cross-provider handoffs (`provider_handoff.context_required`) take precedence.
         let rollover_decision =
-            if origin == PromptOrigin::Owner && !steer && !self.runtime.turn_running(session_id) {
+            if origin == PromptOrigin::Owner && waits && !self.runtime.turn_running(session_id) {
                 self.check_auto_rollover_home_session(&session, trimmed, ts)
             } else {
                 None
@@ -1900,6 +1948,10 @@ impl BotsManager {
             .send_prompt(session_id, &submission_id, &wire_prompt, steer);
         match send_res {
             Ok(structured::StructuredSendOutcome::Accepted { .. }) => {
+                // The turn now ends under the new message, so nothing else closes the older one.
+                if let Some(joined) = rollback.joined_submission() {
+                    self.journal.mark_completed(joined, now_ms()).ok();
+                }
                 if attached_handoff {
                     // Clear `context_required` ONLY AFTER dispatch succeeded!
                     self.journal
@@ -2288,6 +2340,11 @@ impl BotsManager {
                 } else {
                     journal::JournalItemKind::Permission
                 };
+                if let Some(lane) = self.runtime.parallel_lane(session_id)
+                    && let Some(reg) = self.registry_weak().upgrade()
+                {
+                    self.ask_for_lane(&reg, &lane, &req);
+                }
                 let input = journal::JournalItemInput {
                     item_key: format!("prompt:{}", req.request_id),
                     turn_id: String::new(),
@@ -2440,49 +2497,35 @@ impl BotsManager {
                         .flatten()
                         .is_some_and(|s| s.staged_switch.is_some());
                     let has_queued = self.runtime.has_queued_turns(session_id);
-                    if (has_staged || has_queued)
-                        && let Some(mgr_w) = self.self_weak.get().cloned()
-                    {
-                        let reg_w = self.registry_weak();
-                        std::thread::Builder::new()
-                            .name(format!("bot-post-turn-{}", session_id.0))
-                            .stack_size(256 * 1024)
-                            .spawn(move || {
-                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let (Some(mgr), Some(reg)) = (mgr_w.upgrade(), reg_w.upgrade())
-                                    else {
-                                        return;
-                                    };
-                                    let post_ts = now_ms();
-                                    sync::apply_staged_switch_if_idle(
-                                        &mgr, &reg, &bot_id, session_id, post_ts,
-                                    )
-                                    .ok();
-                                    if let Some((bid, next_prompt, _seq, link_id, hop)) =
-                                        mgr.runtime.pop_next_queued_turn(session_id)
-                                        && let Ok(Some(bot)) = mgr.store.get_bot(&bid)
-                                    {
-                                        mgr.deliver_prompt_structured(
-                                            &reg,
-                                            &bot,
-                                            session_id,
-                                            &next_prompt,
-                                            false,
-                                            link_id,
-                                            hop,
-                                        )
-                                        .ok();
-                                    }
-                                }))
-                                .is_err()
-                                {
-                                    tracing::error!(
-                                        session = session_id.0,
-                                        "bot post-turn continuation thread panicked; isolated"
-                                    );
-                                }
-                            })
+                    // Read here: the next turn may add rows before the thread gets to them.
+                    let lane_turn = self.runtime.parallel_lane(session_id).map(|lane| {
+                        let outcome = if is_error {
+                            Err(error_text.unwrap_or_else(|| "turn failed".to_owned()))
+                        } else {
+                            Ok(self.lane_answer(session_id))
+                        };
+                        (lane, outcome)
+                    });
+                    if has_staged || has_queued || lane_turn.is_some() {
+                        self.in_background("bot-post-turn", move |mgr, reg| {
+                            let is_lane = lane_turn.is_some();
+                            if let Some((lane, outcome)) = lane_turn {
+                                mgr.finish_lane_turn(reg, session_id, &lane, outcome);
+                            }
+                            sync::apply_staged_switch_if_idle(
+                                mgr,
+                                reg,
+                                &bot_id,
+                                session_id,
+                                now_ms(),
+                            )
                             .ok();
+                            if is_lane {
+                                mgr.start_waiting_lanes(reg, &bot_id);
+                            } else if let Some(claim) = mgr.claim_turn(session_id, "") {
+                                mgr.run_queued_turn(reg, claim);
+                            }
+                        });
                     }
                 }
             }
@@ -2520,6 +2563,15 @@ impl BotsManager {
                     );
                     if let Some(ref err_text) = err {
                         self.record_active_cron_error(session_id, err_text);
+                        if let Some(lane) = self.runtime.parallel_lane(session_id) {
+                            let failed = Err(err_text.clone());
+                            self.in_background("bot-lane-exit", move |mgr, reg| {
+                                mgr.finish_lane_turn(reg, session_id, &lane, failed);
+                                if let Some(bot_id) = mgr.runtime.bot_for_session(session_id) {
+                                    mgr.start_waiting_lanes(reg, &bot_id);
+                                }
+                            });
+                        }
                     }
                     if !matches!(
                         fence.map(|(_, lc)| lc),
@@ -2535,6 +2587,7 @@ impl BotsManager {
                             )
                             .ok();
                         self.runtime.set_binding_at_rest(session_id);
+                        self.resume_queue(session_id);
                     }
                 } else if !matches!(
                     fence.map(|(_, lc)| lc),
@@ -2580,16 +2633,20 @@ impl BotsManager {
             self.idle_evict_last_tick_ms.store(ts_ms, Ordering::Relaxed);
             sync::read_structured_idle_stop_duration(&self.state_dir, self.store.root())
         };
-        let Some(idle_after) = idle_after else {
-            return Vec::new();
-        };
-
-        let evicted = self.structured.evict_idle_if(idle_after, |sid| {
-            !self.runtime.turn_running(sid)
+        let quiet = |sid: SessionId| {
+            !self.is_busy(sid)
                 && !self.runtime.has_queued_turns(sid)
                 && !self.runtime.has_active_external_or_group_turn(sid)
                 && !self.journal.has_active_submissions(sid).unwrap_or(false)
-        });
+        };
+        let mut evicted = self
+            .structured
+            .evict_idle_if(parallel::FINISHED_LANE_IDLE_STOP, |sid| {
+                self.runtime.parallel_lane(sid).is_some() && quiet(sid)
+            });
+        if let Some(idle_after) = idle_after {
+            evicted.extend(self.structured.evict_idle_if(idle_after, quiet));
+        }
         for &sid in &evicted {
             self.journal
                 .update_session_lifecycle(
@@ -2883,7 +2940,8 @@ impl BotsManager {
         self.journal
             .fail_all_active_for_session(session_id, None, "chat context cleared", ts)
             .ok();
-        self.runtime.clear_session_turn_state_for_clear(session_id);
+        self.runtime
+            .clear_session_turn_state_for_clear(session_id, false);
         lock(&self.precomputed_rollover_summaries).remove(&session_id);
         lock(&self.last_persisted_context_usage).remove(&session_id);
 
@@ -3151,8 +3209,10 @@ impl BotsManager {
     }
 
     /// Handles `BotRpcRequest::RespondBotStructuredPrompt` (tag 119).
+    #[expect(clippy::too_many_arguments, reason = "mirrors the RPC's fields")]
     fn handle_respond_bot_structured_prompt(
         &self,
+        registry: &Registry,
         bot_id: &BotId,
         session_id: SessionId,
         request_id: &str,
@@ -3182,6 +3242,7 @@ impl BotsManager {
             selected_options,
         ) {
             Ok(()) => {
+                self.lane_prompt_answered(registry, session_id);
                 crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
                 BotRpcResponse::Ok
             }
@@ -3209,6 +3270,13 @@ impl BotsManager {
                 session_id.0,
                 bot_id.as_str()
             ));
+        }
+        // Stopping the turn of a parallel work stops the work.
+        if let Some(stopped) = self.stop_open_lane(registry, session_id) {
+            return match stopped {
+                Ok(()) => BotRpcResponse::Ok,
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            };
         }
         if let Some(driver) = self.structured.driver(session_id) {
             match driver.interrupt() {
@@ -3640,13 +3708,21 @@ impl BotsManager {
                 return Ok(None);
             }
             if jrec.engine_mode == BotEngineMode::Structured {
+                if model_context_prefix.is_none() && !steer {
+                    self.take_owner_message(registry, &bot, &jrec, trimmed)?;
+                    return Ok(None);
+                }
                 let (_pid, _seq) = self.deliver_prompt_structured_with_context_and_hooks(
                     registry,
                     &bot,
                     session_id,
                     trimmed,
                     model_context_prefix,
-                    steer,
+                    if steer {
+                        MidTurn::Interrupt
+                    } else {
+                        MidTurn::Queue
+                    },
                     None,
                     0,
                     PromptOrigin::Owner,
@@ -4295,6 +4371,7 @@ impl BotsManager {
     /// tool relay token, active group turns, connector router state, cron session tracking,
     /// external conversation link bindings, and daemon chat turn log.
     pub(crate) fn cleanup_removed_session(&self, session_id: SessionId, ts: u64) {
+        self.cancel_removed_lane(session_id);
         self.runtime
             .on_session_removed(&self.tool_relay, session_id);
         self.groups.on_session_removed(session_id);
@@ -4367,6 +4444,11 @@ impl BotsManager {
             for bot in &bots {
                 if bot.paused {
                     continue;
+                }
+                // Messages left waiting by a restart, a pause or a failed start.
+                self.start_waiting_lanes(registry, &bot.id);
+                for sid in self.runtime.session_ids_for_bot(&bot.id) {
+                    self.resume_queue(sid);
                 }
                 let bot_tz = bot
                     .schedules
@@ -5958,7 +6040,8 @@ impl BotsManager {
                         self.journal
                             .fail_all_active_for_session(old_sid, None, "bot session restarted", ts)
                             .ok();
-                        self.runtime.clear_session_turn_state_for_clear(old_sid);
+                        self.runtime
+                            .clear_session_turn_state_for_clear(old_sid, false);
                         let target_mode = sync::engine_mode_for_provider(&rec.provider);
                         self.journal
                             .update_session_lifecycle(
@@ -6066,6 +6149,7 @@ impl BotsManager {
                 answer_text,
                 selected_options,
             } => self.handle_respond_bot_structured_prompt(
+                registry,
                 &bot_id,
                 session_id,
                 &request_id,
@@ -6078,6 +6162,9 @@ impl BotsManager {
             }
             BotRpcRequest::StopBotSession { bot_id, session_id } => {
                 let owned = self.runtime.session_belongs_to_bot(session_id, &bot_id);
+                if owned {
+                    self.cancel_removed_lane(session_id);
+                }
                 match self
                     .runtime
                     .stop_session(registry, &self.tool_relay, &bot_id, session_id)
@@ -6497,6 +6584,23 @@ impl BotsManager {
                 ts,
             ) {
                 Ok(res) => BotRpcResponse::BotItemWorkerStopped(Box::new(res)),
+                Err(err) => BotRpcResponse::Error(err),
+            },
+            BotRpcRequest::RerouteBotItem {
+                item_id,
+                mode,
+                target_item_id,
+                request_id,
+            } => match workroom::reroute_item(
+                self,
+                registry,
+                &item_id,
+                mode,
+                target_item_id.as_deref(),
+                request_id.as_deref(),
+                &default_actor,
+            ) {
+                Ok(res) => BotRpcResponse::BotItemRerouted(Box::new(res)),
                 Err(err) => BotRpcResponse::Error(err),
             },
             BotRpcRequest::AnswerBotItem {
@@ -8697,6 +8801,18 @@ impl BotsManager {
             outcome.item.number, outcome.item.title, outcome.answer_summary
         );
         if let Some(origin) = outcome.origin_session_id
+            && self.runtime.parallel_lane(origin).is_some()
+        {
+            self.answer_lane(
+                registry,
+                &bot,
+                origin,
+                &wake_prompt,
+                &outcome.answer_summary,
+            );
+            return Ok(());
+        }
+        if let Some(origin) = outcome.origin_session_id
             && self.runtime.session_belongs_to_bot(origin, &bot.id)
         {
             let delivered = if let Some((group_id, thread_id)) =
@@ -9390,6 +9506,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::InterruptBotTurn { .. }
         | BotRpcRequest::FollowUpBotItem { .. }
         | BotRpcRequest::StopBotItemWorker { .. }
+        | BotRpcRequest::RerouteBotItem { .. }
         | BotRpcRequest::StopBotSession { .. }
         | BotRpcRequest::RetryBotKickoff { .. }
         | BotRpcRequest::TakeOverWorkspace { .. }
@@ -9667,6 +9784,7 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::GetBotItemWorkroom { .. } => "GetBotItemWorkroom",
         BotRpcRequest::FollowUpBotItem { .. } => "FollowUpBotItem",
         BotRpcRequest::StopBotItemWorker { .. } => "StopBotItemWorker",
+        BotRpcRequest::RerouteBotItem { .. } => "RerouteBotItem",
     }
 }
 
@@ -19911,7 +20029,8 @@ for raw in sys.stdin:
         assert_eq!(queued_bound, Some((grp_sid, seq2)));
 
         // Rollback test: clear active turn, fail stdin write -> `on_rollback` must fire!
-        mgr.runtime().clear_session_turn_state_for_clear(grp_sid);
+        mgr.runtime()
+            .clear_session_turn_state_for_clear(grp_sid, false);
         grp_drv.fail_send.store(true, Ordering::Relaxed);
         let mut rolled_back = None;
         let mut bound_cb3 = |_s: SessionId, _seq: u64| {};

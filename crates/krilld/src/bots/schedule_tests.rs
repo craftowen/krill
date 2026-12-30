@@ -49,13 +49,18 @@ for raw in sys.stdin:
         out({"type": "result", "subtype": "success", "is_error": False})
 "#;
 
-struct Fixture {
-    state: PathBuf,
-    reg: Arc<Registry>,
+pub(super) struct Fixture {
+    pub state: PathBuf,
+    pub reg: Arc<Registry>,
 }
 
 impl Fixture {
     fn new(label: &str) -> Self {
+        Self::with_fake(label, FAKE_CLAUDE)
+    }
+
+    /// `script` stands in for the `claude` binary.
+    pub fn with_fake(label: &str, script: &str) -> Self {
         let state = std::env::temp_dir().join(format!(
             "krilld-sched-{label}-{}-{}",
             std::process::id(),
@@ -64,7 +69,7 @@ impl Fixture {
         fs::remove_dir_all(&state).ok();
         fs::create_dir_all(state.join("fake")).unwrap();
         let bin = state.join("fake/claude");
-        fs::write(&bin, FAKE_CLAUDE).unwrap();
+        fs::write(&bin, script).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let reg = Self::boot(&state);
         Self { state, reg }
@@ -80,19 +85,24 @@ impl Fixture {
     }
 
     /// Stops the daemon side and boots a new one on the same state directory.
-    fn restart(&mut self) {
+    pub fn restart(&mut self) {
         self.mgr().shutdown();
         self.reg = Self::boot(&self.state);
         self.mgr().boot_recover(&self.reg);
     }
 
-    fn mgr(&self) -> &Arc<BotsManager> {
+    pub fn mgr(&self) -> &Arc<BotsManager> {
         self.reg.bots().unwrap()
     }
 
     fn bot_with(&self, scheds: Vec<BotScheduleConfig>) -> BotConfig {
-        let bot = self
-            .mgr()
+        let bot = self.bot(krill_proto::agent::Permission::Yolo);
+        self.update(&bot.id, Some(scheds), None);
+        self.mgr().store().get_bot(&bot.id).unwrap().unwrap()
+    }
+
+    pub fn bot(&self, permission: krill_proto::agent::Permission) -> BotConfig {
+        self.mgr()
             .store()
             .create_bot(
                 CreateBotParams {
@@ -103,16 +113,14 @@ impl Fixture {
                     avatar: None,
                     model: None,
                     effort: None,
-                    permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                    permission_mode: Some(permission),
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
                 },
                 1_000,
             )
-            .unwrap();
-        self.update(&bot.id, Some(scheds), None);
-        self.mgr().store().get_bot(&bot.id).unwrap().unwrap()
+            .unwrap()
     }
 
     fn update(
@@ -201,7 +209,7 @@ impl Fixture {
     }
 
     /// Fires the scheduler tick for epoch `minute` and waits for its launch threads to finish.
-    fn tick(&self, minute: u64) {
+    pub fn tick(&self, minute: u64) {
         self.mgr().tick_periodic(
             &self.reg,
             UNIX_EPOCH + Duration::from_secs(minute.saturating_mul(60)),
@@ -260,7 +268,7 @@ impl Drop for Fixture {
     }
 }
 
-fn wait(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn wait(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -282,7 +290,7 @@ fn sched(id: &str, prompt: &str) -> BotScheduleConfig {
     }
 }
 
-fn this_minute() -> u64 {
+pub(super) fn this_minute() -> u64 {
     now_ms() / 60_000
 }
 

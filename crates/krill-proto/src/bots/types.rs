@@ -118,6 +118,7 @@ pub fn downgrade_response_for_legacy_client(resp: &mut super::BotRpcResponse) {
         super::BotRpcResponse::BotItemWorkerStopped(s) => {
             downgrade_item_for_legacy_client(&mut s.item);
         }
+        super::BotRpcResponse::BotItemRerouted(r) => downgrade_item_for_legacy_client(&mut r.item),
         _ => {}
     }
 }
@@ -3536,3 +3537,33 @@ pub struct BotItemWorkerStopped {
     #[serde(default)]
     pub reason: Option<String>,
 }
+
+/// One-tap correction for a message the turn router placed on the wrong task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotItemRerouteMode {
+    /// Folds a parallel task into another task, or into the bot Home chat without a target.
+    MergeInto,
+    /// Moves the message last routed to a task (or a task without its own session) into a new
+    /// parallel session.
+    SplitParallel,
+}
+
+/// Result returned by [`super::BotRpcRequest::RerouteBotItem`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotItemRerouteResult {
+    /// The item named by the request, after the change.
+    pub item: BotItem,
+    pub rerouted: bool,
+    /// Item that now carries the work; `None` when it went to the bot Home chat.
+    #[serde(default)]
+    pub target_item_id: Option<String>,
+    /// Why nothing changed when `rerouted` is `false`.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `ChatItem.tool_name` prefix of Home chat rows that belong to a bot item. The suffix names the
+/// route (`parallel`, `steer`, `queue`) of an owner message, or `result` for a task's answer;
+/// `ChatItem.tool_id` carries the item uid.
+pub const CHAT_ITEM_ROW_PREFIX: &str = "krill:item:";

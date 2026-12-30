@@ -1607,6 +1607,15 @@ enum Action {
         #[serde(default)]
         request_id: Option<String>,
     },
+    #[serde(rename = "bots.item.reroute")]
+    BotsItemReroute {
+        item_id: String,
+        mode: krill_proto::bots::BotItemRerouteMode,
+        #[serde(default)]
+        target_item_id: Option<String>,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
     #[serde(rename = "bots.access.list")]
     BotsAccessList {
         #[serde(default)]
@@ -3418,6 +3427,21 @@ impl Backend {
                         reply_to_excerpt.as_deref(),
                     );
                     self.ensure_not_agy_auth_screen(session).and_then(|()| {
+                        // A reply to a parallel work goes to the session doing it.
+                        if let Some(item) = reply_to_item_id.as_deref()
+                            && bots
+                                .reply_to_lane(
+                                    &reg,
+                                    &bot_id,
+                                    SessionId(session),
+                                    item,
+                                    send_text,
+                                    reply_ctx.as_deref(),
+                                )
+                                .map_err(map_bot_err)?
+                        {
+                            return Ok(None);
+                        }
                         bots.deliver_or_resume_owner_prompt_with_context_in(
                             &reg,
                             &bot_id,
@@ -3476,7 +3500,13 @@ impl Backend {
             }
             Action::Interrupt { session } => {
                 let registry = self.registry.upgrade().ok_or_else(invalid)?;
-                let interrupted = registry.mobile_interrupt(SessionId(session))?;
+                let stopped_work = registry
+                    .bots_if_configured()
+                    .and_then(|bots| bots.stop_open_lane(&registry, SessionId(session)));
+                let interrupted = match stopped_work {
+                    Some(stopped) => stopped.map(|()| true)?,
+                    None => registry.mobile_interrupt(SessionId(session))?,
+                };
                 let session_state =
                     agent_state_label(registry.session_agent_state(SessionId(session)));
                 Ok(json!({"interrupted": interrupted, "session_state": session_state}))
@@ -5041,6 +5071,31 @@ impl Backend {
                         "item": to_value(res.item)?,
                         "stopped": res.stopped,
                         "dispatch_id": res.dispatch_id,
+                        "reason": res.reason,
+                    })),
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsItemReroute {
+                item_id,
+                mode,
+                target_item_id,
+                request_id,
+            } => {
+                self.ensure_bots_active()?;
+                let item_id = validate_bot_token(&item_id, 128)?;
+                let target_item_id = validate_opt_bot_token(target_item_id.as_deref(), 128)?;
+                let request_id = validate_opt_bot_token(request_id.as_deref(), 128)?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::RerouteBotItem {
+                    item_id,
+                    mode,
+                    target_item_id,
+                    request_id,
+                })? {
+                    krill_proto::bots::BotRpcResponse::BotItemRerouted(res) => Ok(json!({
+                        "item": to_value(res.item)?,
+                        "rerouted": res.rerouted,
+                        "target_item_id": res.target_item_id,
                         "reason": res.reason,
                     })),
                     _ => Err(invalid()),
@@ -8835,6 +8890,7 @@ impl Backend {
             "bots_workroom",
             "bots_workroom_diff",
             "bots_item_waiting",
+            "bots_parallel",
             "bots_bundle",
             "bots_session_restart",
             "bots_structured",
@@ -19637,6 +19693,23 @@ value = "{}"
         assert_eq!(fu["data"]["delivery"], "delivered");
         assert_eq!(fu["data"]["routed_to"], "bot_home");
         assert_eq!(fu["data"]["dispatch_id"], "disp-pwa-1");
+
+        // bots.item.reroute: a refusal is an answer with its reason, a wrong mode is an error.
+        assert_eq!(caps["bots_parallel"], true);
+        let reroute = |mode: &str| -> Value {
+            let request = json!({"action": "bots.item.reroute", "item_id": item_id, "mode": mode});
+            serde_json::from_str(&backend.request(&request.to_string())).unwrap()
+        };
+        for mode in ["merge_into", "split_parallel"] {
+            let refused = reroute(mode);
+            assert_eq!(refused["ok"], true, "{refused}");
+            let data = &refused["data"];
+            assert_eq!(data["item"]["uid"], item_id);
+            assert_eq!(data["rerouted"], false);
+            assert_eq!(data["target_item_id"], Value::Null);
+            assert_eq!(data["reason"], "item is handled by an orchestration worker");
+        }
+        assert_eq!(reroute("sideways")["ok"], false);
 
         // 3. bots.item.stop_worker stops active worker cleanly.
         let st: Value = serde_json::from_str(
