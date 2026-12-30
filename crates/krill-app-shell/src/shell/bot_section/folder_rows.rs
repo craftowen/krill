@@ -103,6 +103,7 @@ impl Shell {
             .role(gpui::Role::Button)
             .aria_label(toggle_label)
             .aria_expanded(!collapsed)
+            .flex_shrink_0()
             .w_full()
             .h(px(26.))
             .px_1p5()
