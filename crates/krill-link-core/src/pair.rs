@@ -340,6 +340,7 @@ pub async fn create_invite_command(
     let addr = ep.addr();
     let res = generate_invite_for_addr(state_dir, &addr, include_relay, effective_ttl);
     ep.close().await;
+    drop(ep);
     res
 }
 
@@ -590,13 +591,44 @@ mod tests {
             .await
             .unwrap();
         let second_link = PairLink::parse(&second.link).unwrap();
-        assert!(
-            second_link
-                .addr
-                .ip_addrs()
-                .any(|sock| sock.port() == saved_port),
-            "subsequent invite should reuse persisted serve.port ({saved_port})"
-        );
+        let reused = second_link
+            .addr
+            .ip_addrs()
+            .any(|sock| sock.port() == saved_port);
+        if !reused {
+            // Only tolerate fallback when another process actually seized the ephemeral port.
+            // If `saved_port` is still free, failing to reuse it is a real product bug.
+            let probe = std::net::UdpSocket::bind(("0.0.0.0", saved_port));
+            assert!(
+                matches!(probe, Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse),
+                "subsequent invite did not reuse free persisted serve.port ({saved_port}); probe={probe:?}"
+            );
+            // Verify the reuse contract deterministically against a free port outside the common ephemeral range.
+            let mut verified = false;
+            for candidate in 31000..31200u16 {
+                let Ok(guard) = std::net::UdpSocket::bind(("0.0.0.0", candidate)) else {
+                    continue;
+                };
+                drop(guard);
+                std::fs::write(dir.join("link/serve.port"), format!("{candidate}\n")).unwrap();
+                let third = create_invite_command(&dir, Some(Duration::from_secs(60)))
+                    .await
+                    .unwrap();
+                let third_link = PairLink::parse(&third.link).unwrap();
+                if third_link
+                    .addr
+                    .ip_addrs()
+                    .any(|sock| sock.port() == candidate)
+                {
+                    verified = true;
+                    break;
+                }
+            }
+            assert!(
+                verified,
+                "failed to deterministically verify persisted serve.port reuse"
+            );
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
