@@ -16,6 +16,12 @@ impl BotCopy {
             self.en
         }
     }
+
+    /// Both languages, for reading back text another run or device may have written in either.
+    #[must_use]
+    pub const fn variants(self) -> [&'static str; 2] {
+        [self.ko, self.en]
+    }
 }
 
 pub(super) const SCHEDULE_TZ_PLACEHOLDER: BotCopy = BotCopy {

@@ -129,6 +129,70 @@ impl ActiveReplyTarget {
         out.push_str(user_text);
         out
     }
+
+    /// Reads a sent reply back into its target and the words the user typed: the inverse of
+    /// [`Self::compose`], in either language, plus the phone's one-line `[답글: …]` form.
+    pub(in crate::shell) fn split(text: &str) -> Option<(Self, &str)> {
+        let text = text.trim_start();
+        let (first, mut rest) = text.split_once('\n').unwrap_or((text, ""));
+        let blockquote = first.strip_prefix("> ");
+        let meta = blockquote
+            .unwrap_or(first)
+            .trim_end()
+            .strip_prefix('[')?
+            .strip_suffix(']')?;
+        let snippet = krill_bots_ui::bots::i18n::CHAT_REPLY_PREFIX_TAG
+            .variants()
+            .into_iter()
+            .find_map(|tag| meta.strip_prefix(tag)?.strip_prefix(": "))?;
+        let mut quote: Vec<&str> = Vec::new();
+        while blockquote.is_some()
+            && let Some(quoted) = rest.strip_prefix('>')
+        {
+            let (line, after) = quoted.split_once('\n').unwrap_or((quoted, ""));
+            quote.push(line.strip_prefix(' ').unwrap_or(line).trim_end());
+            rest = after;
+        }
+        Some((
+            Self {
+                label: None,
+                snippet: snippet.to_owned(),
+                quote: if quote.is_empty() {
+                    snippet.to_owned()
+                } else {
+                    quote.join("\n")
+                },
+            },
+            rest.trim_start_matches(['\r', '\n']),
+        ))
+    }
+}
+
+/// The words the user typed in a prompt, without the reply quote sent ahead of them.
+pub(super) fn typed_words(text: &str) -> &str {
+    ActiveReplyTarget::split(text).map_or(text, |(_, words)| words)
+}
+
+/// What a sent reply answers, as one quiet line over the user's words (`↩ <snippet>`).
+pub(in crate::shell) fn render_reply_quote(
+    reply: &ActiveReplyTarget,
+    palette: &ui::Palette,
+) -> gpui::Div {
+    div()
+        .debug_selector(|| "chat-reply-quote".into())
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(ui::TEXT_XS)
+        .text_color(palette.muted_foreground)
+        .child(
+            gpui_component::Icon::new(IconName::Reply)
+                .size(px(ui::ICON_XS))
+                .flex_none()
+                .text_color(palette.muted_foreground),
+        )
+        .child(div().min_w_0().truncate().child(reply.banner_text()))
 }
 
 /// Dismissible quote-reply banner rendered above the chat composer (`↩ <snippet> ×`).

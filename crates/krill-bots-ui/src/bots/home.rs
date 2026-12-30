@@ -1212,7 +1212,8 @@ impl View {
                                 .text_color(p.warning)
                                 .into_any_element()
                         } else {
-                            ui::status::status_glyph(state, false, ui::status::Size::Sm, cx)
+                            // The chat's live turn and each running row below spin for themselves.
+                            ui::status::still_status_glyph(state, ui::status::Size::Sm, cx)
                                 .into_any_element()
                         }),
                 )

@@ -3936,6 +3936,82 @@ fn chat_error_banners_dismiss_on_click_and_input_change(cx: &mut TestAppContext)
     });
 }
 
+/// An error used to run from edge to edge over the composer's column, and a long reason pushed its
+/// close button off the pane.
+#[gpui::test]
+fn chat_errors_line_up_with_the_composer_and_keep_their_close_button(cx: &mut TestAppContext) {
+    let (shell, cx) = fixture(cx, "chat-error-column", vec![]);
+    let key = local_key(SESSION);
+    shell.update(cx, |s, cx| {
+        s.chat.poll_failed.insert(key.clone());
+        s.chat.prompt_failed.insert(key.clone());
+        s.chat
+            .prompt_error_messages
+            .insert(key.clone(), "the agent did not answer in time ".repeat(8));
+        s.chat.multiline_blocked.insert(key.clone());
+        s.chat.prompt_review.insert(key.clone());
+        cx.notify();
+    });
+    for width in [1200., 380.] {
+        cx.simulate_resize(size(px(width), px(900.)));
+        cx.run_until_parked();
+        let composer = cx.debug_bounds("desktop-chat-composer").unwrap();
+        for strip in [
+            "chat-poll-error",
+            "chat-prompt-error",
+            "chat-multiline-error",
+            "chat-prompt-review",
+        ] {
+            let bounds = cx.debug_bounds(strip).unwrap();
+            assert_eq!(
+                (bounds.left(), bounds.right()),
+                (composer.left(), composer.right()),
+                "{strip} at {width}px"
+            );
+        }
+        for (strip, close) in [
+            ("chat-prompt-error", "chat-prompt-error-dismiss"),
+            ("chat-multiline-error", "chat-multiline-error-dismiss"),
+        ] {
+            let (strip, close) = (
+                cx.debug_bounds(strip).unwrap(),
+                cx.debug_bounds(close).unwrap(),
+            );
+            assert!(
+                strip.contains(&close.center()) && close.right() <= strip.right(),
+                "{close:?} left {strip:?} at {width}px"
+            );
+        }
+    }
+}
+
+/// The hover-only buttons keep their width while they are hidden: a time after them floated alone
+/// in the middle of the row.
+#[gpui::test]
+fn reply_time_sits_beside_the_buttons_that_show(cx: &mut TestAppContext) {
+    let (_, cx) = fixture(
+        cx,
+        "chat-reply-time",
+        vec![ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: "done".into(),
+            at: "2026-11-21T09:16:00+09:00".into(),
+            ..Default::default()
+        }],
+    );
+    let shown = cx.debug_bounds("chat-reply-actions").unwrap();
+    let time = cx.debug_bounds("chat-message-time").unwrap();
+    assert!(cx.debug_bounds("chat-retry-item").is_none());
+    cx.simulate_mouse_move(time.center(), None, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let hidden = cx.debug_bounds("chat-retry-item").unwrap();
+    assert!(
+        shown.right() <= time.left() && time.right() <= hidden.left(),
+        "{shown:?} {time:?} {hidden:?}"
+    );
+    assert_eq!(cx.debug_bounds("chat-message-time"), Some(time));
+}
+
 #[gpui::test]
 fn prune_chat_sessions_drops_cooldown_history_tokens_and_other_inputs(cx: &mut TestAppContext) {
     let (shell, cx) = fixture(cx, "chat-prune-leaks", vec![]);
@@ -4020,6 +4096,38 @@ fn remote_bot_without_workspace_footer_does_not_overwrite_clipboard_and_efforts_
         Some("keep-me"),
         "clicking static folder label for remote bot without workspace must not overwrite clipboard"
     );
+    assert!(shell.read_with(cx, |s, _| s.notice.is_none()));
+
+    // With a folder to copy, the click says that it replaced the clipboard.
+    shell.update(cx, |s, cx| {
+        s.sidebar_bots[0].workspace = Some("/srv/box".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let folder = cx.debug_bounds("chat-composer-folder").unwrap();
+    cx.simulate_click(folder.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let clip = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(clip.as_deref(), Some("/srv/box"));
+    assert_eq!(
+        shell.read_with(cx, |s, _| s.notice.clone()).as_deref(),
+        Some(krill_app_core::i18n::catalog::bots::SV_PATH_COPIED.get())
+    );
+
+    // A long name is shortened on a narrow pane, not cut off at its edge.
+    cx.simulate_resize(size(px(380.), px(720.)));
+    let long = "weekly-storefront-report-assistant-for-the-whole-sales-team";
+    for folder in [None, Some(format!("/srv/{long}"))] {
+        shell.update(cx, |s, cx| {
+            s.sidebar_bots[0].name = long.into();
+            s.sidebar_bots[0].workspace = folder;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let chip = cx.debug_bounds("chat-composer-folder").unwrap();
+        let row = cx.debug_bounds("chat-composer-workspace").unwrap();
+        assert!(chip.right() <= row.right(), "{chip:?} in {row:?}");
+    }
 }
 
 /// Commits 1–4 (`6edf9f05`, `c9e22e23`, `dcde358a`, `028100ad`):
@@ -4594,7 +4702,7 @@ fn wave2b_bot_chat_flush_stage_banner_autohide_side_chat_and_resume_search(
     let bot_id = krill_proto::bots::BotId::new("krillbot").unwrap();
     let key = local_key(SESSION);
     set_phase2b_session_state(&shell, cx, krill_proto::control::AgentState::Working, 100);
-    let pane = shell.update(cx, |s, cx| {
+    shell.update(cx, |s, cx| {
         s.sidebar_collapsed = true;
         s.panel_collapsed = true;
         let pane = s.layout.focused().unwrap();
@@ -4649,7 +4757,6 @@ fn wave2b_bot_chat_flush_stage_banner_autohide_side_chat_and_resume_search(
             },
         );
         cx.notify();
-        pane
     });
     cx.run_until_parked();
 
@@ -4678,17 +4785,14 @@ fn wave2b_bot_chat_flush_stage_banner_autohide_side_chat_and_resume_search(
     cx.run_until_parked();
     assert!(cx.debug_bounds("chat-bot-how-to-ask").is_some());
 
-    // Narrow width <= 264px auto-hides the bot home banner (Orca bot-home-banner.css).
-    shell.update(cx, |s, cx| {
-        s.chat.pane_widths.insert(pane, px(240.0));
-        cx.notify();
-    });
+    // A pane too narrow for it hides the bot home banner (Orca bot-home-banner.css).
+    cx.simulate_resize(size(px(320.), px(720.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("chat-bot-home-banner").is_none());
 
     // Restore wide width and verify ContextCleared divider renders.
+    cx.simulate_resize(size(px(1000.), px(720.)));
     shell.update(cx, |s, cx| {
-        s.chat.pane_widths.insert(pane, px(820.0));
         s.apply_chat_poll(
             SESSION,
             ChatPollSnapshot {
@@ -6737,9 +6841,7 @@ fn remote_chat_image_stages_via_remote_fs_and_recovers_after_transient_error(
 }
 
 #[gpui::test]
-fn chat_live_working_shows_orca_turn_bar_live_activity_and_reasoning_disclosure(
-    cx: &mut TestAppContext,
-) {
+fn chat_live_working_shows_its_state_on_the_turn_bar_above_the_work(cx: &mut TestAppContext) {
     let at = |kind: ChatItemKind, text: &str, ts: &str| ChatItem {
         kind,
         text: text.into(),
@@ -6786,43 +6888,459 @@ fn chat_live_working_shows_orca_turn_bar_live_activity_and_reasoning_disclosure(
     let turn_bar = cx
         .debug_bounds("chat-turn-bar-0")
         .expect("live turn bar must render under user message while working");
+    let status = cx
+        .debug_bounds("chat-turn-status")
+        .expect("the live turn bar says the state");
     let work_run = cx
         .debug_bounds("chat-work-run-toggle")
         .expect("live work run must stay unfolded while working");
-    let live_row = cx
-        .debug_bounds("chat-turn-status")
-        .expect("in-feed live activity row must render while working");
-    let composer = cx.debug_bounds("desktop-chat-composer").unwrap();
+    assert!(
+        turn_bar.contains(&status.center()),
+        "the state is part of the turn bar: {status:?} vs {turn_bar:?}"
+    );
     assert!(
         turn_bar.bottom() <= work_run.top() + px(4.),
         "live turn bar must sit above work run: {turn_bar:?} vs {work_run:?}"
     );
     assert!(
-        work_run.bottom() <= live_row.top() + px(4.),
-        "live activity row must sit below work run: {work_run:?} vs {live_row:?}"
-    );
-    assert!(
-        live_row.bottom() <= composer.top() + px(1.),
-        "live activity row must sit above composer: {live_row:?} vs {composer:?}"
-    );
-    assert!(
         cx.debug_bounds("desktop-chat-stop").is_some(),
         "Stop button must be visible while working"
     );
-
-    assert!(cx.debug_bounds("chat-live-reasoning").is_none());
-    cx.simulate_click(live_row.center(), gpui::Modifiers::default());
-    cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("chat-live-reasoning").is_some(),
-        "clicking live thinking row must disclose reasoning"
+    // The session's own mark on its tab spins as well, chat or no chat.
+    let show_chat = |cx: &mut VisualTestContext, on: bool| {
+        shell.update(cx, |s, cx| {
+            let pane = s.layout.focused().unwrap();
+            s.layout.set_chat_view(pane, on);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let spinning = active_spinners(cx);
+    show_chat(cx, false);
+    assert_eq!(
+        spinning,
+        active_spinners(cx) + 1,
+        "in the chat only the turn bar spins"
     );
+    show_chat(cx, true);
 
     set_phase2b_session_state(&shell, cx, krill_proto::control::AgentState::Done, 200);
     assert!(cx.debug_bounds("chat-turn-status").is_none());
-    assert!(cx.debug_bounds("chat-live-reasoning").is_none());
     assert!(cx.debug_bounds("desktop-chat-stop").is_none());
     assert!(cx.debug_bounds("chat-turn-bar-0").is_none());
+    assert_eq!(active_spinners(cx), 0, "a settled turn is still");
+}
+
+/// Spinners turning in the window right now. The clock drops the ones no frame drew at its next
+/// tick, so let a few pass first.
+fn active_spinners(cx: &mut VisualTestContext) -> usize {
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    for _ in 0..4 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(70));
+        cx.run_until_parked();
+    }
+    cx.update(|window, cx| krill_app_core::ui::status::active_spinner_count(window, cx))
+}
+
+/// A window on one structured bot chat in the middle of a turn, as krilld reports it.
+fn structured_turn<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    sid: SessionId,
+    items: &[ChatItem],
+    stream: impl FnOnce(&mut krill_proto::bots::BotChatStateSnapshot),
+) -> (gpui::Entity<Shell>, &'a mut VisualTestContext) {
+    use krill_proto::bots::{BotEngineMode, BotRpcRequest, BotRpcResponse, BotSessionLifecycle};
+
+    let bot = structured_bot_for(sid, BotEngineMode::Structured, BotSessionLifecycle::Live, 0);
+    let mut snap = structured_state_snap(bot.id.clone(), sid, BotSessionLifecycle::Live);
+    snap.working = true;
+    stream(&mut snap);
+    let rpc_snap = snap.clone();
+    let rpc: krill_bots_ui::bots::BotRpcCall = std::sync::Arc::new(move |req| match req {
+        BotRpcRequest::GetBotChatState { .. } => {
+            Ok(BotRpcResponse::BotChatState(Box::new(rpc_snap.clone())))
+        }
+        _ => Ok(BotRpcResponse::Ok),
+    });
+    let (shell, cx) = open(cx, state_path(name));
+    cx.simulate_resize(size(px(900.), px(720.)));
+    shell.update(cx, |s, cx| {
+        s.sidebar_collapsed = true;
+        s.panel_collapsed = true;
+        s.bot_rpc_override = Some(rpc);
+        s.apply_sidebar_state(0, vec![bot], Vec::new(), cx);
+        let pane = s.layout.focused().unwrap();
+        s.layout.set_session(pane, sid);
+        s.layout.set_chat_view(pane, true);
+        s.apply_chat_poll(sid, snapshot(items.to_vec()));
+        s.apply_bot_chat_state(&local_key(sid), snap, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    (shell, cx)
+}
+
+/// The transcript as the next poll reads it.
+fn poll_items(
+    shell: &gpui::Entity<Shell>,
+    cx: &mut VisualTestContext,
+    sid: SessionId,
+    items: &[ChatItem],
+) {
+    shell.update(cx, |s, cx| {
+        s.apply_chat_poll(
+            sid,
+            ChatPollSnapshot {
+                reset: true,
+                ..snapshot(items.to_vec())
+            },
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// A cleared or rolled-over chat starts a new transcript. The model is the bot's, so its chips
+/// must not flash the agent's bare name until the next refresh.
+#[gpui::test]
+fn bot_model_chips_stay_put_when_the_transcript_restarts(cx: &mut TestAppContext) {
+    let sid = SessionId(948);
+    let said = ChatItem {
+        kind: ChatItemKind::Assistant,
+        text: "done".into(),
+        ..Default::default()
+    };
+    let (shell, cx) = structured_turn(
+        cx,
+        "bot-model-chips",
+        sid,
+        std::slice::from_ref(&said),
+        |snap| snap.working = false,
+    );
+    // This model has no effort levels, so an effort chip would be the fallback's.
+    let chips = |cx: &mut VisualTestContext| {
+        ["chat-composer-model", "chat-composer-effort"].map(|chip| cx.debug_bounds(chip))
+    };
+    shell.update(cx, |s, _| {
+        let log = s.chat.logs.get_mut(&local_key(sid)).unwrap();
+        log.meta.context_percent = Some(80);
+    });
+    let before = chips(cx);
+    assert!(before[0].is_some() && before[1].is_none(), "{before:?}");
+    poll_items(&shell, cx, sid, &[said]);
+    assert_eq!(chips(cx), before);
+    shell.read_with(cx, |s, _| {
+        let meta = &s.chat.logs[&local_key(sid)].meta;
+        assert_eq!(
+            meta.context_percent, None,
+            "the old transcript's context went with it"
+        );
+    });
+}
+
+/// The bot's name sits between two groups of buttons. A long name, a task count or a narrow
+/// window must never slide the buttons over it: the context badge and the status drop out, then
+/// the name shortens.
+#[gpui::test]
+fn bot_header_keeps_its_name_clear_of_the_buttons(cx: &mut TestAppContext) {
+    let sid = SessionId(949);
+    let (shell, cx) = structured_turn(cx, "bot-header-room", sid, &[], |snap| snap.working = false);
+    let mut shown = |name: &str, (open, need_you): (usize, usize), width: f32| {
+        shell.update(cx, |s, cx| {
+            let bot = &mut s.sidebar_bots[0];
+            bot.name = name.into();
+            bot.items_open = open;
+            bot.items_need_you = need_you;
+            let log = s.chat.logs.get_mut(&local_key(sid)).unwrap();
+            log.meta.context_percent = Some(42);
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(width), px(720.)));
+        cx.run_until_parked();
+        let [sidebar, mode, banner, tasks, panel] = [
+            "toggle-sidebar",
+            "chat-detail-mode",
+            "chat-bot-home-banner",
+            "bot-header-tasks-btn",
+            "toggle-panel",
+        ]
+        .map(|id| cx.debug_bounds(id).expect(id));
+        let case = format!("{name:?} {open}/{need_you} at {width}px");
+        assert!(mode.right() <= banner.left(), "{case}: {mode:?} {banner:?}");
+        assert!(
+            banner.right() <= tasks.left(),
+            "{case}: {banner:?} {tasks:?}"
+        );
+        assert!(
+            sidebar.left() >= krill_app_core::ui::TRAFFIC_LIGHT_PAD && panel.right() <= px(width),
+            "{case}: {sidebar:?} {panel:?}"
+        );
+        ["bot-header-status", "bot-header-context"].map(|id| {
+            let part = cx.debug_bounds(id).expect(id);
+            // What does not fit wraps below the name, out of sight.
+            let on = part.top() < banner.bottom();
+            assert!(!on || part.right() <= tasks.left(), "{case}: {id} {part:?}");
+            on
+        })
+    };
+    assert_eq!(shown("Shop", (0, 0), 1200.), [true, true]);
+    let crowded = [1200., 760., 640., 560., 480., 400.]
+        .map(|width| shown("Weekly storefront report assistant", (12, 3), width));
+    assert!(crowded.iter().all(|[status, context]| *status || !context));
+    assert_eq!(crowded[0], [true, true]);
+    assert_eq!(crowded[5], [false, false]);
+
+    // Even cut down to its avatar, the pill says whose it is.
+    let pill = cx.debug_bounds("chat-bot-home-banner").unwrap();
+    cx.simulate_mouse_move(pill.center(), None, gpui::Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(
+            "tooltip-text:chat-bot-home-banner:Weekly storefront report assistant 페이지 열기"
+        )
+        .is_some()
+    );
+}
+
+/// The reported pile-up: one live turn showed "Working for 11s", "Activity", "Preparing the
+/// reply" and "Thinking" as four lines with three spinners.
+#[gpui::test]
+fn live_bot_turn_spins_once_and_says_its_state_on_one_line(cx: &mut TestAppContext) {
+    use crate::shell::bot_panel::BotPanelTab;
+
+    let sid = SessionId(942);
+    let item = |kind, text: &str| ChatItem {
+        kind,
+        text: text.into(),
+        ..Default::default()
+    };
+    let read = |kind| ChatItem {
+        kind,
+        tool_id: "t1".into(),
+        tool_name: "read_file".into(),
+        file_path: "crates/krilld/src/status.rs".into(),
+        ..Default::default()
+    };
+    let mut items = vec![
+        item(ChatItemKind::User, "코드 봐줘"),
+        item(ChatItemKind::Assistant, "먼저 구조를 보겠습니다."),
+        read(ChatItemKind::ToolCall),
+        read(ChatItemKind::ToolResult),
+        item(ChatItemKind::Reasoning, "Reading the layout."),
+    ];
+    let (shell, cx) = structured_turn(cx, "chat-live-single-spinner", sid, &items, |snap| {
+        // krilld keeps the turn's whole stream until the turn ends, committed parts included.
+        snap.streaming_text = "먼저 구조를 보겠습니다.".to_owned();
+        snap.streaming_reasoning = "Reading the layout.\nComparing the two files.".to_owned();
+        snap.streaming_reasoning_translated =
+            Some("구조를 읽고 있습니다.\n두 파일을 비교합니다.".to_owned());
+    });
+    let key = local_key(sid);
+
+    let one_line = |cx: &mut VisualTestContext, when: &str| {
+        assert_eq!(active_spinners(cx), 1, "one spinner {when}");
+        let bar = cx.debug_bounds("chat-turn-bar-0").expect("live turn bar");
+        let status = cx.debug_bounds("chat-turn-status").expect("live status");
+        assert!(
+            bar.contains(&status.center()),
+            "the turn bar says the state {when}"
+        );
+        assert!(
+            cx.debug_bounds("chat-streaming-text").is_none(),
+            "a committed reply must not show again as live text {when}"
+        );
+    };
+    let phase = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, _| {
+            let log = s.chat.logs.get_mut(&key).unwrap();
+            let feed = log.display_feed();
+            let stream = work_run::LiveStream {
+                replying: false,
+                thinking: true,
+            };
+            work_run::live_phase(&feed, stream, false, false).unwrap()
+        })
+    };
+
+    // Between steps: the work so far, and the thoughts being streamed, one row each.
+    one_line(cx, "while thinking");
+    assert_eq!(phase(cx), ctext::STREAMING_THINKING.get());
+    assert!(cx.debug_bounds("chat-work-run-toggle").is_some());
+
+    // The workroom drawer beside the chat names the same turn without a second spinner.
+    let drawer = |cx: &mut VisualTestContext, tab: Option<BotPanelTab>| {
+        shell.update(cx, |s, cx| {
+            s.panel_collapsed = tab.is_none();
+            s.bot_ui.panel.tab = tab.unwrap_or(BotPanelTab::Home);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    drawer(cx, Some(BotPanelTab::Home));
+    assert!(cx.debug_bounds("bot-panel").is_some());
+    one_line(cx, "beside the bot's items");
+    drawer(cx, Some(BotPanelTab::Chats));
+    assert!(cx.debug_bounds("bot-panel-chat-942").is_some());
+    one_line(cx, "beside the bot's chats");
+    drawer(cx, None);
+
+    let toggle = cx
+        .debug_bounds("chat-streaming-reasoning-toggle")
+        .expect("streamed thoughts keep their row");
+    assert!(cx.debug_bounds("chat-streaming-reasoning-body").is_none());
+    assert!(
+        cx.debug_bounds("chat-streaming-reasoning-translated-badge")
+            .is_some()
+    );
+
+    // Opening the thoughts (PR #481) adds no second spinner.
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-streaming-reasoning-body").is_some());
+    one_line(cx, "with the thoughts open");
+
+    // A tool running on top of kept thoughts: its open row does not spin either.
+    items.push(ChatItem {
+        kind: ChatItemKind::ToolCall,
+        tool_id: "t2".into(),
+        tool_name: "run_command".into(),
+        title: "cargo test".into(),
+        ..Default::default()
+    });
+    poll_items(&shell, cx, sid, &items);
+    one_line(cx, "while a tool runs");
+    assert_eq!(phase(cx), ctext::WORK_TOOL.get());
+    let run = cx.debug_bounds("chat-work-run-toggle").unwrap();
+    cx.simulate_click(run.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    one_line(cx, "with the work open");
+}
+
+/// The live preview used to show raw Markdown that reflowed into the answer when it settled.
+#[gpui::test]
+fn streamed_answer_stays_put_when_it_settles(cx: &mut TestAppContext) {
+    let sid = SessionId(943);
+    let answer = "## 결과\n\n- **하나**를 고쳤습니다\n- 둘을 확인했습니다\n\n```rust\nfn main() {}\n```\n\n끝났습니다.";
+    let mut items = vec![ChatItem {
+        kind: ChatItemKind::User,
+        text: "정리해줘".into(),
+        ..Default::default()
+    }];
+    let (shell, cx) = structured_turn(cx, "chat-stream-settles", sid, &items, |snap| {
+        snap.streaming_text = answer.to_owned();
+    });
+    let live = cx
+        .debug_bounds("chat-streaming-text")
+        .expect("the answer shows while it is written");
+    assert!(cx.debug_bounds("chat-code-content").is_some());
+
+    items.push(ChatItem {
+        kind: ChatItemKind::Assistant,
+        text: answer.into(),
+        ..Default::default()
+    });
+    poll_items(&shell, cx, sid, &items);
+    assert!(
+        cx.debug_bounds("chat-streaming-text").is_none(),
+        "the settled answer replaces its preview"
+    );
+    assert_eq!(
+        cx.debug_bounds("chat-message-body")
+            .expect("settled answer"),
+        live,
+        "settling must not move or resize the answer"
+    );
+}
+
+#[gpui::test]
+fn live_status_docks_above_the_composer_only_while_its_header_is_out_of_view(
+    cx: &mut TestAppContext,
+) {
+    let mut items = vec![ChatItem {
+        kind: ChatItemKind::User,
+        text: "길게 설명해줘".into(),
+        ..Default::default()
+    }];
+    items.extend((0..40).map(|n| ChatItem {
+        kind: ChatItemKind::Assistant,
+        text: format!("설명 {n}\n\n둘째 문단입니다."),
+        ..Default::default()
+    }));
+    let (_shell, cx) = structured_turn(cx, "chat-live-status-dock", SessionId(944), &items, |_| {});
+
+    let docked = |cx: &mut VisualTestContext| {
+        let feed = cx.debug_bounds("desktop-chat-feed").unwrap();
+        let composer = cx.debug_bounds("desktop-chat-composer").unwrap();
+        let status = cx.debug_bounds("chat-turn-status").expect("live status");
+        assert!(status.bottom() <= composer.top() + px(1.));
+        status.top() + px(1.) >= feed.bottom()
+    };
+    assert!(
+        docked(cx),
+        "following the tail of a long turn, the state stays readable above the composer"
+    );
+    assert_eq!(active_spinners(cx), 1);
+
+    // Rows above the tail have no height until they are laid out, so each turn of the wheel
+    // reaches only as far as the overdraw.
+    for _ in 0..20 {
+        scroll(cx, 100_000.);
+    }
+    assert!(!docked(cx), "with the header in view nothing repeats it");
+    assert_eq!(active_spinners(cx), 1);
+
+    scroll(cx, -100_000.);
+    assert!(docked(cx));
+    assert_eq!(active_spinners(cx), 1);
+}
+
+#[gpui::test]
+fn turn_waiting_on_the_user_neither_spins_nor_reads_as_done(cx: &mut TestAppContext) {
+    let at = |kind: ChatItemKind, text: &str, ts: &str| ChatItem {
+        kind,
+        text: text.into(),
+        at: ts.into(),
+        ..Default::default()
+    };
+    let (shell, cx) = fixture(
+        cx,
+        "chat-waiting-turn",
+        vec![
+            at(ChatItemKind::User, "배포해줘", "2026-11-24T13:00:00Z"),
+            at(
+                ChatItemKind::Assistant,
+                "권한이 필요합니다.",
+                "2026-11-24T13:00:09Z",
+            ),
+        ],
+    );
+    set_phase2b_session_state(&shell, cx, krill_proto::control::AgentState::Waiting, 100);
+    assert_eq!(active_spinners(cx), 0);
+    assert!(cx.debug_bounds("chat-turn-status").is_some());
+    shell.update(cx, |s, _| {
+        let feed = s
+            .chat
+            .logs
+            .get_mut(&local_key(SESSION))
+            .unwrap()
+            .display_feed();
+        assert!(
+            feed.rows()
+                .iter()
+                .any(work_run::DisplayRow::is_live_turn_bar),
+            "an open question must not fold as finished work"
+        );
+    });
+
+    set_phase2b_session_state(&shell, cx, krill_proto::control::AgentState::Done, 200);
+    cx.executor().advance_clock(super::FOLD_LIVE_HYSTERESIS);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-turn-status").is_none());
+    assert!(cx.debug_bounds("chat-turn-bar-0").is_some());
 }
 
 #[gpui::test]
@@ -9938,8 +10456,7 @@ fn pending_card_renders_raw_image_path_chip_and_orders_queued_below_live_activit
     // CHAT-3: Active TurnBar and live activity row must stay contiguous ABOVE the Queued card.
     let live_bounds = cx
         .debug_bounds("chat-turn-status")
-        .or_else(|| cx.debug_bounds("chat-live-activity"))
-        .expect("live activity row must render");
+        .expect("live status must render");
     let pending_bounds = cx
         .debug_bounds("chat-pending-card")
         .expect("queued pending card must render");
@@ -11298,6 +11815,11 @@ fn bot_chat_reply_banner_sets_target_quotes_on_send_and_clears_banner(cx: &mut T
         cx.debug_bounds("chat-reply-banner").is_none(),
         "sending must clear the reply banner"
     );
+    let card = cx.debug_bounds("chat-pending-card").unwrap();
+    let quote = cx
+        .debug_bounds("chat-reply-quote")
+        .expect("a sent reply shows what it answers as one quiet line");
+    assert!(card.contains(&quote.center()));
     shell.read_with(cx, |s, _| {
         assert!(
             !s.chat.reply_targets.contains_key(&key),
@@ -11830,6 +12352,33 @@ fn structured_bot_composer_zero_restart_agent_switch_clear_streaming_interrupt_a
         "clicking approve must send RespondBotStructuredPrompt with approved=true"
     );
 
+    // A command longer than the window scrolls inside the card: the buttons that answer it and
+    // the composer below stay on screen.
+    shell.update(cx, |s, cx| {
+        let mut snap = structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::Live);
+        snap.working = true;
+        snap.pending_prompt = Some(BotPendingPromptRequest {
+            request_id: "perm-req-43".to_owned(),
+            kind: "permission".to_owned(),
+            title: "Allow Bash command".to_owned(),
+            text: "echo one more line\n".repeat(400),
+            tool_name: "Bash".to_owned(),
+            options: Vec::new(),
+            multi_select: false,
+        });
+        s.apply_bot_chat_state(&key, snap, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let window_height = cx.update(|window, _| window.viewport_size().height);
+    for selector in ["chat-structured-prompt-approve", "desktop-chat-composer"] {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        assert!(
+            bounds.top() >= gpui::px(0.) && bounds.bottom() <= window_height,
+            "{selector} must stay on screen: {bounds:?} in {window_height:?}"
+        );
+    }
+
     // Also verify option-choice prompt card sends selected answer via RespondBotStructuredPrompt.
     shell.update(cx, |s, cx| {
         let mut snap = structured_state_snap(bot_id.clone(), sid, BotSessionLifecycle::Live);
@@ -11859,6 +12408,13 @@ fn structured_bot_composer_zero_restart_agent_switch_clear_streaming_interrupt_a
     let opt0 = cx
         .debug_bounds("chat-structured-prompt-option-0")
         .expect("question option button must render");
+    let explained = cx
+        .debug_bounds("chat-structured-prompt-option-description-0")
+        .expect("an option's explanation must be readable before it is picked");
+    assert!(
+        explained.size.width > gpui::px(0.) && opt0.contains(&explained.center()),
+        "the explanation belongs inside its option: {explained:?} in {opt0:?}"
+    );
     cx.simulate_click(opt0.center(), gpui::Modifiers::default());
     cx.run_until_parked();
     assert!(
@@ -12519,6 +13075,14 @@ fn sync_bot_composers_preserves_switched_agent_cmd_enter_commits_ime_and_narrow_
     assert!(
         stop_btn.right() <= composer.right() + px(1.),
         "Stop button must not overflow composer right edge on narrow 380px split pane: stop={stop_btn:?} composer={composer:?}"
+    );
+    let agent = cx.debug_bounds("chat-composer-agent").unwrap();
+    cx.simulate_mouse_move(agent.center(), None, gpui::Modifiers::default());
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("tooltip:chat-composer-agent").is_some(),
+        "an agent chip cut down to its icon must still name the agent"
     );
 
     // Cmd+Enter (`submit_alternate_chat_prompt`) commits active Korean IME marked text and queues/submits.

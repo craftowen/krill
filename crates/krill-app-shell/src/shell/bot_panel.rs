@@ -990,9 +990,9 @@ impl Shell {
                         .justify_center()
                         .rounded_full()
                         .bg(p.sidebar)
-                        .child(ui::status::status_glyph(
+                        // The chat's live turn and each running row below spin for themselves.
+                        .child(ui::status::still_status_glyph(
                             state,
-                            false,
                             ui::status::Size::Sm,
                             cx,
                         )),
@@ -1591,10 +1591,14 @@ impl Shell {
                     .into_any_element(),
             )
         } else if is_working {
-            Some(
-                ui::status::status_glyph(AgentState::Working, false, ui::status::Size::Sm, cx)
-                    .into_any_element(),
-            )
+            let (working, size) = (AgentState::Working, ui::status::Size::Sm);
+            // The open chat's live turn already spins right beside this list.
+            let glyph = if active {
+                ui::status::still_status_glyph(working, size, cx)
+            } else {
+                ui::status::status_glyph(working, false, size, cx)
+            };
+            Some(glyph.into_any_element())
         } else if s.live && !home {
             Some(
                 div()
@@ -1898,9 +1902,9 @@ impl Shell {
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
-                                        .child(ui::status::status_glyph(
-                                            krill_proto::control::AgentState::Working,
-                                            false,
+                                        // The working chat and each worker row spin for themselves.
+                                        .child(ui::status::still_status_glyph(
+                                            AgentState::Working,
                                             ui::status::Size::Sm,
                                             cx,
                                         ))

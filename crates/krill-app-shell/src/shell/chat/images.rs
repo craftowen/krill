@@ -350,17 +350,69 @@ pub(super) fn collect_chat_lightbox_images(
     gallery
 }
 
-/// Image paths krilld attached to a user prompt (one per line of `file_path`).
+/// Image paths krilld attached to a user prompt (one per line of `file_path`), then the ones still
+/// inside its text ([`lift_attached_images`]).
 pub(super) fn item_image_paths(item: &ChatItem) -> Vec<PathBuf> {
     if item.kind != ChatItemKind::User {
         return Vec::new();
     }
-    item.file_path
+    let mut paths: Vec<PathBuf> = item
+        .file_path
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
-        .collect()
+        .collect();
+    let text = super::work_run::unwrap_claude_pasted_content(&item.text);
+    if let Some((lifted, _)) = lift_attached_images(&text) {
+        for path in lifted {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+/// Whether `path` is a picture Krill saved from the clipboard (`save_clipboard_image`), so it can
+/// only be an attachment and never something the user wrote about.
+fn is_pasted_image(path: &str) -> bool {
+    let mut parts = path.rsplit(['/', '\\']);
+    parts
+        .next()
+        .is_some_and(|name| name.starts_with("clipboard-"))
+        && parts.next() == Some("krill-paste")
+}
+
+/// Takes the attachments out of a prompt's words: krilld lifts only the paths ahead of a prompt
+/// into `file_path`, so a path behind a reply quote, or a picture pasted mid-sentence, stays in
+/// the text and would read as a temp path under its own thumbnail. `None` when there is none.
+pub(super) fn lift_attached_images(text: &str) -> Option<(Vec<PathBuf>, String)> {
+    let words = super::selection_quote::typed_words(text);
+    let quote = text.get(..text.len().saturating_sub(words.len()))?;
+    let (mut paths, rest) = super::extract_leading_local_image_paths(words);
+    let mut ranges = Vec::new();
+    if rest.contains("krill-paste") {
+        let mut at = 0;
+        while let Some(tail) = rest.get(at..).filter(|tail| !tail.is_empty()) {
+            let start = at + (tail.len() - tail.trim_start().len());
+            let token = rest.get(start..).unwrap_or_default();
+            at = match super::parse_leading_path_token(token) {
+                Some((path, after)) if is_pasted_image(&path) => {
+                    paths.push(PathBuf::from(path));
+                    let end = rest.len() - after.len();
+                    ranges.push(start..end);
+                    end
+                }
+                _ => start + token.find(char::is_whitespace).unwrap_or(token.len()),
+            };
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    let words = super::strip_ranges_cleanly(&rest, &ranges);
+    Some((paths, format!("{quote}{words}")))
 }
 
 /// The numbers the agent gave a prompt's images (`[Image #3]`), so a tile's badge matches the
@@ -446,8 +498,10 @@ pub(super) fn image_tile(
         .bg(p.background)
         .hover(|s| s.border_color(p.ring))
         .child(match loaded {
+            // `overflow_hidden` clips to the box, not to its rounded corners.
             Loaded::Ready(image) => img(image.clone())
                 .size_full()
+                .rounded(ui::RADIUS_MD - px(1.))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
             Loaded::Loading | Loaded::Failed => Icon::default()

@@ -148,7 +148,7 @@ pub(super) fn parse_chat_segments(text: &str) -> Vec<ChatBodySegment> {
     parse_chat_segments_cached(text).to_vec()
 }
 
-fn parse_chat_segments_uncached(text: &str) -> Vec<ChatBodySegment> {
+pub(super) fn parse_chat_segments_uncached(text: &str) -> Vec<ChatBodySegment> {
     if !text.contains("```") && !text.contains("~~~") {
         let trimmed = text.trim_matches('\n');
         let out = if trimmed.is_empty() { text } else { trimmed };

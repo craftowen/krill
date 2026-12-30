@@ -1030,14 +1030,11 @@ impl Shell {
                         .text_color(palette.muted_foreground),
                     )
                     .when(snap.active_count > 0, |d| {
-                        // Orca `#47774`: shared working spinner in the dock header.
-                        d.child(
-                            div()
-                                .debug_selector(|| "chat-worker-dock-spinner".into())
-                                .size(px(8.))
-                                .rounded_full()
-                                .bg(palette.agent_working()),
-                        )
+                        d.child(ui::status::still_status_glyph(
+                            AgentState::Working,
+                            ui::status::Size::Sm,
+                            cx,
+                        ))
                     })
                     .when(
                         snap.active_count == 0
@@ -1113,9 +1110,9 @@ impl Shell {
                     let session = row.session_id;
                     let row_host = host.clone();
                     let state_glyph: AnyElement = match row.state {
-                        WorkerDockState::Working => ui::status::status_glyph(
+                        // Still, like the dock header: the live turn owns the chat's one spinner.
+                        WorkerDockState::Working => ui::status::still_status_glyph(
                             AgentState::Working,
-                            false,
                             ui::status::Size::Sm,
                             cx,
                         )

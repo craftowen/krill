@@ -106,6 +106,25 @@ pub fn status_glyph(state: AgentState, unread: bool, size: Size, cx: &App) -> gp
     glyph_frame(state, unread, size, None, cx)
 }
 
+/// 돌지 않는 [`status_glyph`]. 같은 일을 다른 스피너가 이미 알리는 자리에서 작업 중을 점으로 그린다.
+pub fn still_status_glyph(state: AgentState, size: Size, cx: &App) -> gpui::Div {
+    if state != AgentState::Working {
+        return status_glyph(state, false, size, cx);
+    }
+    div()
+        .size(px(size.outer()))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .size(px(size.inner()))
+                .rounded_full()
+                .bg(agent_state_color(state, cx)),
+        )
+}
+
 /// 캐시된 뷰(사이드바) 안의 스피너 자리. 스피너 틱마다 그 뷰 전체가 다시 렌더되지 않도록
 /// 행은 자리(창 좌표·클립·색)만 적고, 회전은 부모 뷰가 [`spinner_overlay`]로 그 위에 그린다.
 #[derive(Debug, Clone)]
@@ -379,6 +398,15 @@ impl SpinnerClock {
         }
         phase
     }
+}
+
+/// 창에서 지금 도는 스피너 수. 한 화면에 하나만 돌아야 하는 곳의 회귀 테스트가 센다.
+#[doc(hidden)]
+#[must_use]
+pub fn active_spinner_count(window: &gpui::Window, cx: &App) -> usize {
+    cx.try_global::<SpinnerClock>()
+        .and_then(|clock| clock.windows.get(&window.window_handle().window_id()))
+        .map_or(0, |ticker| ticker.entries.len())
 }
 
 /// 공용 15fps 위상 시계(`SpinnerClock`)의 `cx.notify()` 대상을 부모 뷰(`Shell`·`Sidebar` 등)에서

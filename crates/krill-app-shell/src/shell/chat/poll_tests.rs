@@ -260,6 +260,7 @@ fn prepended_rows_keep_the_rows_on_screen_in_place(cx: &mut gpui::TestAppContext
         pending_len: 0,
         pending_rev: 0,
         state: state.clone(),
+        live_header: std::rc::Rc::default(),
     };
     let prepended = Arc::new(work_run::DisplayFeed::project(990, &make_items(110)));
     cx.update(|_| {
@@ -399,6 +400,7 @@ fn work_run_list_sync_preserves_anchor_across_boundary_prepend_head_drain_and_ta
         pending_len: 0,
         pending_rev: 0,
         state: state.clone(),
+        live_header: std::rc::Rc::default(),
     };
     assert!(list.near_top(log.base_index, 4));
     assert!(!list.near_top(log.base_index, 3));
@@ -1071,6 +1073,7 @@ fn apply_chat_poll_does_not_set_unread_from_for_quiet_only_assistant_items(
                 pending_len: 0,
                 pending_rev: 0,
                 state,
+                live_header: std::rc::Rc::default(),
             },
         );
 
@@ -1182,6 +1185,7 @@ fn b2_chat_list_sync_keeps_reader_anchor_across_straddling_fold_notes_and_turn_c
         pending_len: 0,
         pending_rev: 0,
         state: state.clone(),
+        live_header: std::rc::Rc::default(),
     };
 
     // (a) Prepending the older User prompt causes `fold_turns` to fold the straddling
@@ -1357,6 +1361,7 @@ fn b3_tail_rev_tick_and_tail_append_do_not_remeasure_existing_rows_or_shift_scro
         pending_len: 1,
         pending_rev: 1,
         state: state.clone(),
+        live_header: std::rc::Rc::default(),
     };
 
     // (a) 1s elapsed-time tick / streaming token changes `pending_rev` only.
@@ -1483,6 +1488,7 @@ fn b4_same_binding_reset_preserves_scrolled_up_anchor_and_avoids_double_reset(
             pending_len: 0,
             pending_rev: 0,
             state: state.clone(),
+            live_header: std::rc::Rc::default(),
         };
 
         // Deliver a same-binding `reset: true` snapshot (e.g., OpenCode in-place update or
@@ -1650,6 +1656,7 @@ fn b5_background_flush_queued_prompt_preserves_scrolled_up_state(cx: &mut gpui::
                 pending_len: 0,
                 pending_rev: 0,
                 state,
+                live_header: std::rc::Rc::default(),
             },
         );
 

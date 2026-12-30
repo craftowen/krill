@@ -16,11 +16,60 @@ use gpui_kit_assets::IconName;
 const CHAT_TOP_CONTROLS_GROUP: &str = "chat-top-controls";
 const MAX_RENDERED_DIFF_LINES: usize = 200;
 const MAX_RENDERED_DIFF_LINE_BYTES: usize = krill_app_core::editor::syntax::MAX_SYNTAX_LINE_BYTES;
+/// Shared by the pending and the confirmed bubble, so confirming a prompt never moves the feed.
+const USER_BUBBLE_MAX_WIDTH: f32 = 0.85;
+const USER_BUBBLE_FOLDED_HEIGHT: gpui::Pixels = gpui::px(176.);
 
 struct StreamingPreview {
     reasoning: String,
     reasoning_translated: Option<String>,
+    /// Only what the transcript does not hold yet.
     text: String,
+}
+
+/// What a live turn's one status line says.
+#[derive(Clone)]
+struct LiveTurn {
+    /// `None` while the turn waits on the user: it neither works nor is it done.
+    elapsed: Option<String>,
+    phase: Option<String>,
+}
+
+impl LiveTurn {
+    /// "Working for 11s · Thinking", with the time quiet and the current step readable.
+    fn label(&self, palette: &ui::Palette) -> gpui::Div {
+        let state = match &self.elapsed {
+            Some(time) => ctext::WORKING_FOR.format(&[("time", time)]),
+            None => ctext::STATE_WAITING.get().to_owned(),
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(palette.muted_foreground)
+                    .child(state),
+            )
+            .children(self.phase.as_ref().map(|phase| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(palette.foreground)
+                    .child(format!("· {phase}"))
+            }))
+    }
+}
+
+/// What the feed's rows need to know about the live turn they belong to.
+struct LiveRows {
+    turn: LiveTurn,
+    header: std::rc::Rc<super::LiveHeaderProbe>,
+    /// The thoughts the live row at the end of the turn already shows.
+    thoughts: Option<Arc<StreamingPreview>>,
 }
 
 fn truncate_diff_display_line(line: &str) -> std::borrow::Cow<'_, str> {
@@ -249,7 +298,15 @@ impl Shell {
             .then(|| presentation::summary(text))
             .flatten();
         let visible = if expanded { text } else { lead.unwrap_or(text) };
-        let segments = parse_chat_segments_cached(visible);
+        // The live preview has no transcript item yet and changes on every poll: caching each
+        // version would hold them all and push the settled answers out.
+        let growing = style.stream_fade
+            && log.is_none_or(|l| abs_idx >= l.base_index.saturating_add(l.items.len()));
+        let segments: Arc<[ChatBodySegment]> = if growing {
+            Arc::from(super::body::parse_chat_segments_uncached(visible))
+        } else {
+            parse_chat_segments_cached(visible)
+        };
         let auto_chart = compact
             && !style.stream_fade
             && krill_app_core::settings::native_chat_inline_visuals(cx);
@@ -409,6 +466,12 @@ impl Shell {
                         cx.notify();
                     }));
 
+                    // The block being written stays plain; it is colored once, when it ends.
+                    let syntax = if growing && seg_idx + 1 == segments.len() {
+                        ""
+                    } else {
+                        lang.as_ref()
+                    };
                     let copy_key = style.key.clone();
                     let code_for_copy = code.clone();
                     let code_content = div()
@@ -432,7 +495,7 @@ impl Shell {
                                 pane.get(),
                                 session.0,
                             )),
-                            lang.as_ref(),
+                            syntax,
                             code.clone(),
                             cx,
                         ));
@@ -642,12 +705,20 @@ impl Shell {
         joins_activity_below: bool,
         list_state: &gpui::ListState,
         agent_state: krill_proto::control::AgentState,
+        live: Option<&LiveRows>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_last_row = row_ix + 1 == row_count && !has_unmerged_new_turn;
         let key = (self.layout.host(pane).clone(), session);
         let is_find_match = self.active_chat_find_row(&key) == Some(row_ix);
         let row_el = match row {
+            work_run::DisplayRow::Item { item, .. }
+                if live
+                    .and_then(|live| live.thoughts.as_ref())
+                    .is_some_and(|live| work_run::is_live_thought(item, &live.reasoning)) =>
+            {
+                return div().into_any_element();
+            }
             work_run::DisplayRow::Item { abs_idx, item } => self.render_chat_item(
                 pane,
                 session,
@@ -680,19 +751,23 @@ impl Shell {
             work_run::DisplayRow::TurnBar {
                 user_abs_idx,
                 worked_secs,
-                started_at_secs,
                 folds,
                 expanded,
-            } => self.render_turn_bar(
-                pane,
-                session,
-                *user_abs_idx,
-                *worked_secs,
-                *started_at_secs,
-                *folds,
-                *expanded,
-                cx,
-            ),
+                ..
+            } => match live {
+                Some(live) if row.is_live_turn_bar() => {
+                    self.render_live_turn_header(pane, &key, Some(*user_abs_idx), live, cx)
+                }
+                _ => self.render_turn_bar(
+                    pane,
+                    session,
+                    *user_abs_idx,
+                    *worked_secs,
+                    *folds,
+                    *expanded,
+                    cx,
+                ),
+            },
             work_run::DisplayRow::Notice { abs_idx, notice } => self.render_inbound_notice(
                 pane,
                 session,
@@ -802,141 +877,131 @@ impl Shell {
         let elapsed = run_elapsed_secs.map(work_run::format_elapsed_secs);
         let item_selector = format!("chat-item-{}-{}", pane.get(), run_span.start());
         let debug_selector = item_selector.clone();
-        let mut container =
-            div()
-                .id(SharedString::from(item_selector))
-                .debug_selector(move || debug_selector.clone())
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "chat-work-run-{}-{}",
-                            pane.get(),
-                            run_span.start()
-                        )))
-                        .debug_selector(|| "chat-work-run-toggle".into())
-                        .role(gpui::Role::Button)
-                        .aria_label(if run_expanded {
-                            ctext::RUN_HIDE.get()
-                        } else {
-                            ctext::RUN_SHOW.get()
-                        })
-                        .aria_expanded(run_expanded)
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .rounded(ui::RADIUS_SM)
-                        .hover(|s| s.bg(palette.muted.opacity(0.6)))
-                        .focus_visible(|s| s.bg(palette.muted.opacity(0.6)))
-                        .w_full()
-                        .min_w_0()
-                        .min_h(gpui::px(26.))
-                        .px_1p5()
-                        .py_0p5()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(log) = this
-                                .chat
-                                .logs
-                                .get_mut(&(this.layout.host(pane).clone(), session))
-                            {
-                                log.toggle_run(run_span);
-                            }
-                            cx.notify();
-                        }))
-                        .when(!simple, |row| {
-                            row.child(div().flex_none().flex().items_center().child(
-                                if run_is_live {
-                                    ui::status::status_glyph(
-                                        krill_proto::control::AgentState::Working,
-                                        false,
-                                        ui::status::Size::Sm,
-                                        cx,
-                                    )
-                                    .into_any_element()
-                                } else {
-                                    gpui_component::Icon::new(run.header_icon())
-                                        .with_size(ui::ICON_MD)
-                                        .text_color(if run.counts.errors > 0 {
-                                            palette.warning
-                                        } else {
-                                            muted_fg
-                                        })
-                                        .into_any_element()
-                                },
-                            ))
-                        })
-                        .child(
-                            div()
-                                .when(simple && diff_summary.is_none(), |d| d.min_w_0().truncate())
-                                .when(!simple || diff_summary.is_some(), |d| {
-                                    d.flex_1().min_w_0().truncate()
-                                })
-                                .text_size(if simple { ui::TEXT_SM } else { ui::TEXT_XS })
-                                .font_weight(if simple {
-                                    gpui::FontWeight::NORMAL
-                                } else {
-                                    gpui::FontWeight::MEDIUM
-                                })
-                                .text_color(if run_is_live { fg } else { muted_fg })
-                                .child(collapsed_label),
+        let mut container = div()
+            .id(SharedString::from(item_selector))
+            .debug_selector(move || debug_selector.clone())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "chat-work-run-{}-{}",
+                        pane.get(),
+                        run_span.start()
+                    )))
+                    .debug_selector(|| "chat-work-run-toggle".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(if run_expanded {
+                        ctext::RUN_HIDE.get()
+                    } else {
+                        ctext::RUN_SHOW.get()
+                    })
+                    .aria_expanded(run_expanded)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded(ui::RADIUS_SM)
+                    .hover(|s| s.bg(palette.muted.opacity(0.6)))
+                    .focus_visible(|s| s.bg(palette.muted.opacity(0.6)))
+                    .w_full()
+                    .min_w_0()
+                    .min_h(gpui::px(26.))
+                    .px_1p5()
+                    .py_0p5()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(log) = this
+                            .chat
+                            .logs
+                            .get_mut(&(this.layout.host(pane).clone(), session))
+                        {
+                            log.toggle_run(run_span);
+                        }
+                        cx.notify();
+                    }))
+                    .when(!simple, |row| {
+                        row.child(
+                            div().flex_none().flex().items_center().child(
+                                gpui_component::Icon::new(run.header_icon())
+                                    .with_size(ui::ICON_MD)
+                                    .text_color(if run.counts.errors > 0 {
+                                        palette.warning
+                                    } else {
+                                        muted_fg
+                                    }),
+                            ),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .children(failed.map(|label| {
+                    })
+                    .child(
+                        div()
+                            .when(simple && diff_summary.is_none(), |d| d.min_w_0().truncate())
+                            .when(!simple || diff_summary.is_some(), |d| {
+                                d.flex_1().min_w_0().truncate()
+                            })
+                            .text_size(if simple { ui::TEXT_SM } else { ui::TEXT_XS })
+                            .font_weight(if simple {
+                                gpui::FontWeight::NORMAL
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if run_is_live { fg } else { muted_fg })
+                            .child(collapsed_label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .children(failed.map(|label| {
+                                div()
+                                    .text_size(ui::TEXT_XS)
+                                    .debug_selector(|| "chat-intermediate-errors".into())
+                                    .text_color(palette.warning)
+                                    .child(label)
+                            }))
+                            .children(diff_summary.map(|label| {
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "chat-work-run-diff-{}-{}",
+                                        pane.get(),
+                                        run_span.start()
+                                    )))
+                                    .debug_selector(|| "chat-work-run-diff-summary".into())
+                                    .text_size(ui::TEXT_XS)
+                                    .text_color(muted_fg)
+                                    .child(label)
+                            }))
+                            .when(!simple, |d| {
+                                d.children(progress.map(|label| {
                                     div()
-                                        .text_size(ui::TEXT_XS)
-                                        .debug_selector(|| "chat-intermediate-errors".into())
-                                        .text_color(palette.warning)
-                                        .child(label)
-                                }))
-                                .children(diff_summary.map(|label| {
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "chat-work-run-diff-{}-{}",
-                                            pane.get(),
-                                            run_span.start()
-                                        )))
-                                        .debug_selector(|| "chat-work-run-diff-summary".into())
+                                        .font_family(ui::FONT_MONO)
                                         .text_size(ui::TEXT_XS)
                                         .text_color(muted_fg)
                                         .child(label)
                                 }))
-                                .when(!simple, |d| {
-                                    d.children(progress.map(|label| {
-                                        div()
-                                            .font_family(ui::FONT_MONO)
-                                            .text_size(ui::TEXT_XS)
-                                            .text_color(muted_fg)
-                                            .child(label)
-                                    }))
-                                    .children(elapsed.map(|label| {
-                                        div()
-                                            .font_family(ui::FONT_MONO)
-                                            .text_size(ui::TEXT_XS)
-                                            .text_color(muted_fg)
-                                            .child(label)
-                                    }))
+                                .children(elapsed.map(|label| {
+                                    div()
+                                        .font_family(ui::FONT_MONO)
+                                        .text_size(ui::TEXT_XS)
+                                        .text_color(muted_fg)
+                                        .child(label)
+                                }))
+                            })
+                            .child(
+                                gpui_component::Icon::new(if run_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
                                 })
-                                .child(
-                                    gpui_component::Icon::new(if run_expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .with_size(ui::ICON_XS)
-                                    .text_color(muted_fg),
-                                ),
-                        ),
-                );
+                                .with_size(ui::ICON_XS)
+                                .text_color(muted_fg),
+                            ),
+                    ),
+            );
         if run_is_live
             && let Some(steps) = self.chat.logs.get(&key).and_then(presentation::active_plan)
         {
@@ -1140,28 +1205,17 @@ impl Shell {
                 cx.notify();
             }))
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .child(if step_is_live {
-                        ui::status::status_glyph(
-                            krill_proto::control::AgentState::Working,
-                            false,
-                            ui::status::Size::Sm,
-                            cx,
-                        )
-                        .into_any_element()
-                    } else {
-                        gpui_component::Icon::new(step.icon())
-                            .with_size(ui::ICON_SM)
-                            .text_color(if step.is_error() {
-                                palette.destructive
-                            } else {
-                                muted_fg
-                            })
-                            .into_any_element()
-                    }),
+                div().flex_none().flex().items_center().child(
+                    gpui_component::Icon::new(step.icon())
+                        .with_size(ui::ICON_SM)
+                        .text_color(if step.is_error() {
+                            palette.destructive
+                        } else if step_is_live {
+                            palette.agent_working()
+                        } else {
+                            muted_fg
+                        }),
+                ),
             )
             .child(
                 div()
@@ -1513,14 +1567,14 @@ impl Shell {
         let reply_button = (is_bot_chat_msg && !item.text.trim().is_empty()).then(|| {
             let reply_item = Arc::clone(item);
             let reply_key = key.clone();
-            let label = krill_bots_ui::bots::i18n::CHAT_REPLY_TO_TASK.get();
+            let label = krill_bots_ui::bots::i18n::CHAT_REPLY_ACTION.get();
             Button::new(SharedString::from(format!(
                 "chat-reply-{}-{abs_idx}",
                 pane.get()
             )))
             .debug_selector(|| "chat-reply-item".into())
             .icon(IconName::Reply)
-            .label(krill_bots_ui::bots::i18n::CHAT_REPLY_ACTION.get())
+            .label(label)
             .tooltip(label)
             .accessibility_label(label)
             .ghost()
@@ -1773,6 +1827,7 @@ impl Shell {
                     .children(reply_button)
                     .when(!extra || pinned, |d| d.child(more))
                     .children(open_file_button)
+                    .children(time_badge)
                     .child(
                         div()
                             .flex()
@@ -1788,7 +1843,6 @@ impl Shell {
                             .children(rewind_button)
                             .child(scroll_top_btn),
                     )
-                    .children(time_badge)
             }))
             .children(suggestion_chips);
         div()
@@ -1874,7 +1928,9 @@ impl Shell {
         let action_raw_text = if item.kind == ChatItemKind::User {
             let unwrapped =
                 krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
-            super::bot_rows::parse_prompt_sender_tag(unwrapped).1
+            super::selection_quote::typed_words(
+                super::bot_rows::parse_prompt_sender_tag(unwrapped).1,
+            )
         } else if is_reasoning {
             reasoning_display_text
         } else {
@@ -1936,7 +1992,7 @@ impl Shell {
         .then(|| {
             let reply_text = krill_term::select::clean_text(action_raw_text);
             let reply_key = key.clone();
-            let label = krill_bots_ui::bots::i18n::CHAT_REPLY_TO_TASK.get();
+            let label = krill_bots_ui::bots::i18n::CHAT_REPLY_ACTION.get();
             Button::new(SharedString::from(format!(
                 "chat-reply-{}-{abs_idx}",
                 pane.get()
@@ -1996,6 +2052,11 @@ impl Shell {
                     return self.render_scheduled_run(pane, session, abs_idx, &name, item, cx);
                 }
                 let (sender_tag, item_text) = super::bot_rows::parse_prompt_sender_tag(&item.text);
+                let (reply, item_text) =
+                    match super::selection_quote::ActiveReplyTarget::split(item_text) {
+                        Some((reply, words)) => (Some(reply), words),
+                        None => (None, item_text),
+                    };
                 let image_paths = super::images::item_image_paths(item);
                 let image_numbers = super::images::image_numbers(&item.text, image_paths.len());
                 let host = self.layout.host(pane).clone();
@@ -2059,7 +2120,7 @@ impl Shell {
                     .id(SharedString::from(item_selector))
                     .debug_selector(move || debug_selector.clone())
                     .min_w_0()
-                    .max_w(gpui::relative(0.85))
+                    .max_w(gpui::relative(USER_BUBBLE_MAX_WIDTH))
                     .overflow_hidden()
                     .rounded(ui::RADIUS_XL)
                     .border_1()
@@ -2070,13 +2131,16 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_1p5()
+                    .children(
+                        reply.map(|r| super::selection_quote::render_reply_quote(&r, palette)),
+                    )
                     .children(images)
                     .when(has_text, |d| {
                         d.child(
                             div()
                                 .min_w_0()
                                 .when(foldable && !prompt_expanded, |d| {
-                                    d.max_h(gpui::px(176.)).overflow_hidden()
+                                    d.max_h(USER_BUBBLE_FOLDED_HEIGHT).overflow_hidden()
                                 })
                                 .child(body),
                         )
@@ -4290,12 +4354,12 @@ impl Shell {
             .child(primary_pill)
     }
 
-    /// Orca's `BotHomeBanner`: the bot's face and name in a pill over its Home chat; it opens the
-    /// bot's page in the right panel. Automatically hidden at pane widths `<= 264px` (`bot-home-banner.css`).
     /// Shared minimum pane width for showing the floating Bot Home banner AND reserving its
     /// `48px` top feed clearance (`CHAT-16`).
     pub(super) const HOME_BANNER_MIN_WIDTH: gpui::Pixels = gpui::px(360.);
 
+    /// Orca's `BotHomeBanner`: the bot's face and name in a pill over its Home chat; it opens the
+    /// bot's page in the right panel. Hidden on panes narrower than [`Self::HOME_BANNER_MIN_WIDTH`].
     fn render_bot_home_banner(
         &self,
         pane: super::super::PaneId,
@@ -4315,17 +4379,15 @@ impl Shell {
             .chat_bot(key)
             .filter(|bot| super::super::bot_section::is_bot_home_session_record(bot, key.1))?;
         let palette = ui::palette(cx);
-        let label = ctext::HOME_BANNER_LABEL.format(&[("name", bot.name.as_str())]);
+        let label: SharedString = ctext::HOME_BANNER_LABEL
+            .format(&[("name", bot.name.as_str())])
+            .into();
+        let tip = label.clone();
         let log = self.chat.logs.get(key);
         let context_usage = log.and_then(|l| l.context_usage.as_ref());
         let fallback_pct = log.and_then(|l| l.meta.context_percent);
         let context_badge =
             super::composer::format_context_badge_label(context_usage, fallback_pct);
-        let wide_enough = self
-            .chat
-            .pane_widths
-            .get(&pane)
-            .is_none_or(|w| *w > gpui::px(460.));
         let live_state = self.chat.bot_chat_states.get(key);
         let is_waiting = live_state.is_some_and(|st| st.pending_prompt.is_some())
             || matches!(
@@ -4357,28 +4419,16 @@ impl Shell {
                 palette.muted_foreground,
             )
         };
-        let status_dot = if is_working && !bot.paused {
-            Some(
-                ui::status::status_glyph(
-                    krill_proto::control::AgentState::Working,
-                    false,
-                    ui::status::Size::Sm,
-                    cx,
-                )
-                .into_any_element(),
-            )
-        } else if is_waiting && !bot.paused {
-            Some(
-                div()
-                    .flex_none()
-                    .size(gpui::px(6.))
-                    .rounded_full()
-                    .bg(palette.agent_question)
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
+        // Still, not spinning: the live turn below owns the chat's one spinner.
+        let status_dot = ((is_working || is_waiting) && !bot.paused).then(|| {
+            div()
+                .flex_none()
+                .size(gpui::px(6.))
+                .rounded_full()
+                .bg(status_color)
+        });
+        // The avatar with its padding and border: as short as the pill gets.
+        let face = gpui::px(34.);
         let banner_btn = div()
             .id(SharedString::from(format!(
                 "chat-bot-home-banner-{}",
@@ -4387,9 +4437,13 @@ impl Shell {
             .debug_selector(|| "chat-bot-home-banner".into())
             .role(gpui::Role::Button)
             .aria_label(label)
+            // The name can shorten to nothing, so pointing at the pill still says whose it is.
+            .tooltip(move |window, cx| {
+                ui::tooltip_view("chat-bot-home-banner", tip.clone(), window, cx)
+            })
             .tab_index(0)
             .cursor_pointer()
-            .flex_none()
+            .min_w(face)
             .h_8()
             .max_w(gpui::px(240.))
             .pl_1()
@@ -4423,15 +4477,19 @@ impl Shell {
                 this.bot_ui.panel.settings = None;
                 cx.notify();
             }));
+        // One visible line that wraps out of sight: when the header runs short, the context badge
+        // drops first, then the status, and only then does the name shorten.
         let mut row = div()
-            .flex_none()
-            .min_w_0()
+            .min_w(face)
+            .h_8()
+            .overflow_hidden()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_2()
-            .child(banner_btn);
-        if wide_enough {
-            row = row.child(
+            .justify_center()
+            .gap_x_2()
+            .child(banner_btn)
+            .child(
                 div()
                     .debug_selector(|| "bot-header-status".into())
                     .flex_none()
@@ -4443,36 +4501,35 @@ impl Shell {
                     .children(status_dot)
                     .child(status_label),
             );
-            if let Some((pct, badge_text, tip_text)) = context_badge {
-                let ctx_color = if pct >= 90 {
-                    palette.destructive
-                } else if pct >= 75 {
-                    palette.warning
-                } else {
-                    palette.muted_foreground
-                };
-                let tip: SharedString = tip_text.into();
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "bot-header-context-{}",
-                            pane.get()
-                        )))
-                        .debug_selector(|| "bot-header-context".into())
-                        .flex_none()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(ui::RADIUS_XS)
-                        .bg(palette.muted.opacity(0.6))
-                        .font_family(ui::FONT_MONO)
-                        .text_size(ui::TEXT_2XS)
-                        .text_color(ctx_color)
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                        })
-                        .child(badge_text),
-                );
-            }
+        if let Some((pct, badge_text, tip_text)) = context_badge {
+            let ctx_color = if pct >= 90 {
+                palette.destructive
+            } else if pct >= 75 {
+                palette.warning
+            } else {
+                palette.muted_foreground
+            };
+            let tip: SharedString = tip_text.into();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "bot-header-context-{}",
+                        pane.get()
+                    )))
+                    .debug_selector(|| "bot-header-context".into())
+                    .flex_none()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(ui::RADIUS_XS)
+                    .bg(palette.muted.opacity(0.6))
+                    .font_family(ui::FONT_MONO)
+                    .text_size(ui::TEXT_2XS)
+                    .text_color(ctx_color)
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .child(badge_text),
+            );
         }
         Some(row.into_any_element())
     }
@@ -4738,49 +4795,21 @@ impl Shell {
             .unwrap_or(0)
     }
 
-    /// Orca's `NativeChatWorkingStatus` (`wW`): while live shows the optional bot avatar and
-    /// "Working for {time}" over a rule; once settled transitions to "Worked for {time}" with a
-    /// chevron that opens the work folded behind the answer.
-    #[expect(clippy::too_many_arguments, reason = "turn bar row coordinates")]
-    fn render_turn_bar(
-        &mut self,
-        pane: super::super::PaneId,
-        session: SessionId,
-        user_abs_idx: usize,
-        worked_secs: Option<u64>,
-        started_at_secs: Option<u64>,
-        folds: bool,
-        expanded: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = ui::palette(cx);
-        let key = (self.layout.host(pane).clone(), session);
-        let bot_name = self.chat_bot(&key).map(|bot| bot.name.clone());
+    /// The ruled line under a prompt that a live turn's status and its settled "Worked for" form
+    /// share, so the rows below keep their place when the turn settles.
+    fn turn_line(
+        &self,
+        id: String,
+        selector: String,
+        key: &ChatKey,
+        palette: &ui::Palette,
+    ) -> gpui::Stateful<gpui::Div> {
         let face = self
-            .chat_bot(&key)
+            .chat_bot(key)
             .map(|bot| self.bot_avatar(bot, 24., ui::RADIUS_SM, palette));
-        let is_live = worked_secs.is_none() && !folds;
-        let label = if folds && worked_secs.is_none() {
-            ctext::WORK_HISTORY.get().to_owned()
-        } else if let Some(secs) = worked_secs {
-            ctext::WORKED_FOR.format(&[("time", &work_run::format_turn_duration(secs))])
-        } else {
-            let elapsed = self.live_turn_elapsed_secs(&key, started_at_secs, cx);
-            ctext::WORKING_FOR.format(&[("time", &work_run::format_turn_duration(elapsed))])
-        };
-        let live_aria = is_live.then(|| match bot_name.as_deref() {
-            Some(name) if !name.is_empty() => {
-                format!("{name}, {}", ctext::AGENT_RESPONDING.get())
-            }
-            _ => ctext::AGENT_RESPONDING.get().to_owned(),
-        });
-        let muted = palette.muted_foreground;
-        let line = div()
-            .id(SharedString::from(format!(
-                "chat-turn-bar-{}-{user_abs_idx}",
-                pane.get()
-            )))
-            .debug_selector(move || format!("chat-turn-bar-{user_abs_idx}"))
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector.clone())
             .w_full()
             .min_w_0()
             .min_h(gpui::px(32.))
@@ -4790,22 +4819,133 @@ impl Shell {
             .border_b_1()
             .border_color(palette.border)
             .text_size(ui::TEXT_SM)
-            .text_color(muted)
-            .when_some(live_aria, gpui::StatefulInteractiveElement::aria_label)
+            .text_color(palette.muted_foreground)
             .children(face.map(|face| div().flex_none().mr_1().child(face)))
-            .when(is_live, |line| {
-                line.child(
-                    div()
-                        .flex_none()
-                        .mr_0p5()
-                        .child(ui::status::working_spinner(
-                            14.,
-                            palette.foreground.opacity(0.72),
-                        )),
-                )
+    }
+
+    fn turn_line_row(line: impl gpui::IntoElement) -> AnyElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                    .pb_4()
+                    .child(line),
+            )
+            .into_any_element()
+    }
+
+    /// The one status line of a live turn (Orca's `NativeChatWorkingStatus`): avatar, spinner,
+    /// elapsed time and the step it is on. Everything under it is content, so nothing else in the
+    /// chat spins or repeats the state. `prompt` is `None` until the transcript has the prompt.
+    fn render_live_turn_header(
+        &self,
+        pane: super::super::PaneId,
+        key: &ChatKey,
+        prompt: Option<usize>,
+        live: &LiveRows,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = ui::palette(cx);
+        let (id, selector) = match prompt {
+            Some(ix) => (
+                format!("chat-turn-bar-{}-{ix}", pane.get()),
+                format!("chat-turn-bar-{ix}"),
+            ),
+            None => (
+                format!("chat-live-turn-bar-{}", pane.get()),
+                "chat-live-turn-bar".to_owned(),
+            ),
+        };
+        let aria = match self.chat_bot(key).map(|bot| bot.name.as_str()) {
+            Some(name) if !name.is_empty() => {
+                format!("{name}, {}", ctext::AGENT_RESPONDING.get())
+            }
+            _ => ctext::AGENT_RESPONDING.get().to_owned(),
+        };
+        let owns_status = !live.header.off_screen.get();
+        let probe = std::rc::Rc::clone(&live.header);
+        let status = div()
+            .when(owns_status, |d| {
+                d.debug_selector(|| "chat-turn-status".into())
             })
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex_none()
+                    .size(gpui::px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .map(|slot| {
+                        if live.turn.elapsed.is_none() {
+                            slot.child(
+                                div()
+                                    .size(gpui::px(8.))
+                                    .rounded_full()
+                                    .bg(palette.agent_question),
+                            )
+                        } else {
+                            slot.children(owns_status.then(|| {
+                                ui::status::working_spinner(14., palette.foreground.opacity(0.72))
+                            }))
+                        }
+                    }),
+            )
+            .child(live.turn.label(palette));
+        Self::turn_line_row(
+            self.turn_line(id, selector, key, palette)
+                .relative()
+                .aria_label(aria)
+                .child(status)
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| probe.painted.set(Some(bounds)),
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+        )
+    }
+
+    /// A settled turn's "Worked for {time}", with a chevron that opens the work folded behind the
+    /// answer.
+    #[expect(clippy::too_many_arguments, reason = "turn bar row coordinates")]
+    fn render_turn_bar(
+        &mut self,
+        pane: super::super::PaneId,
+        session: SessionId,
+        user_abs_idx: usize,
+        worked_secs: Option<u64>,
+        folds: bool,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = ui::palette(cx);
+        let key = (self.layout.host(pane).clone(), session);
+        let label = worked_secs.map_or_else(
+            || ctext::WORK_HISTORY.get().to_owned(),
+            |secs| ctext::WORKED_FOR.format(&[("time", &work_run::format_turn_duration(secs))]),
+        );
+        let line = self
+            .turn_line(
+                format!("chat-turn-bar-{}-{user_abs_idx}", pane.get()),
+                format!("chat-turn-bar-{user_abs_idx}"),
+                &key,
+                palette,
+            )
             .child(div().min_w_0().truncate().child(label))
-            .when(!is_live && folds, |line| {
+            .when(folds, |line| {
                 line.role(gpui::Role::Button)
                     .aria_label(ctext::TOGGLE_TURN_DETAILS.get())
                     .aria_expanded(expanded)
@@ -4834,289 +4974,7 @@ impl Shell {
                         cx.notify();
                     }))
             });
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
-                    .pb_4()
-                    .child(line),
-            )
-            .into_any_element()
-    }
-
-    /// Orca's in-feed live turn activity row (`MN`, `data-native-chat-turn-activity="true"`):
-    /// 16px spinning ring + clean activity label (`Stopping…` / active tool / `Thinking` /
-    /// `Working…`) + optional live reasoning disclosure directly at the tail of the live turn.
-    #[inline(never)]
-    #[expect(clippy::too_many_arguments, reason = "live activity row coordinates")]
-    fn render_live_activity_row(
-        &mut self,
-        pane: super::super::PaneId,
-        key: &ChatKey,
-        activity: &work_run::LiveTurnActivity,
-        elapsed_label: Option<&str>,
-        has_live_turn_bar: bool,
-        in_feed_primary: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = ui::palette(cx);
-        let muted = palette.muted_foreground;
-        let has_reasoning = activity.reasoning.is_some();
-        let expanded = has_reasoning
-            && self
-                .chat
-                .logs
-                .get(key)
-                .is_some_and(|log| log.live_reasoning_expanded);
-        let toggle_key = key.clone();
-        // A-08: When the live `TurnBar` directly above ALREADY renders the spinner + elapsed
-        // time (`2초 작업 중`) and there is no specific tool/thinking activity or reasoning yet,
-        // omit the redundant duplicate `작업 중…` text row while keeping the layout anchor.
-        if has_live_turn_bar && !has_reasoning && activity.label == ctext::STATE_WORKING_LIVE.get()
-        {
-            return div()
-                .id(SharedString::from(format!(
-                    "chat-live-activity-{}",
-                    pane.get()
-                )))
-                .when(in_feed_primary, |d| {
-                    d.debug_selector(|| "chat-turn-status".into())
-                })
-                .when(!in_feed_primary, |d| {
-                    d.debug_selector(|| "chat-live-activity".into())
-                })
-                .h_0()
-                .w_full()
-                .into_any_element();
-        }
-        // A-08: When there is no live `TurnBar` and the activity label is just the generic
-        // "Working..." fallback without expandable reasoning, merge spinner + elapsed time into
-        // ONE single row instead of stacking `2초 작업 중` above a duplicate `작업 중...`.
-        let merge_generic_working = !has_live_turn_bar
-            && !has_reasoning
-            && activity.label == ctext::STATE_WORKING_LIVE.get();
-        let fallback_turn_bar = (!has_live_turn_bar && !merge_generic_working).then(|| {
-            let elapsed = elapsed_label.unwrap_or("0s");
-            let face = self
-                .chat_bot(key)
-                .map(|bot| self.bot_avatar(bot, 24., ui::RADIUS_SM, palette));
-            div()
-                .id(SharedString::from(format!(
-                    "chat-live-turn-bar-{}",
-                    pane.get()
-                )))
-                .debug_selector(|| "chat-live-turn-bar".into())
-                .w_full()
-                .min_w_0()
-                .min_h(gpui::px(32.))
-                .mb_3()
-                .flex()
-                .items_center()
-                .gap_1()
-                .border_b_1()
-                .border_color(palette.border)
-                .text_size(ui::TEXT_SM)
-                .text_color(muted)
-                .children(face.map(|face| div().flex_none().mr_1().child(face)))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(ctext::WORKING_FOR.format(&[("time", elapsed)])),
-                )
-        });
-
-        let merged_label = if merge_generic_working {
-            let elapsed = elapsed_label.unwrap_or("0s");
-            ctext::WORKING_FOR.format(&[("time", elapsed)])
-        } else {
-            activity.label.clone()
-        };
-        let merged_face = merge_generic_working
-            .then(|| {
-                self.chat_bot(key)
-                    .map(|bot| self.bot_avatar(bot, 20., ui::RADIUS_SM, palette))
-            })
-            .flatten();
-
-        let header = div()
-            .id(SharedString::from(format!(
-                "chat-live-activity-{}",
-                pane.get()
-            )))
-            .when(in_feed_primary, |d| {
-                d.debug_selector(|| "chat-turn-status".into())
-            })
-            .when(!in_feed_primary, |d| {
-                d.debug_selector(|| "chat-live-activity".into())
-            })
-            .w_full()
-            .min_w_0()
-            .min_h(gpui::px(24.))
-            .py_0p5()
-            .rounded(ui::RADIUS_SM)
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(has_reasoning, |d| {
-                d.role(gpui::Role::Button)
-                    .aria_label(if expanded {
-                        ctext::HIDE_DETAILS.get()
-                    } else {
-                        ctext::SHOW_DETAILS.get()
-                    })
-                    .aria_expanded(expanded)
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(palette.muted.opacity(0.5)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(log) = this.chat.logs.get_mut(&toggle_key) {
-                            log.toggle_live_reasoning();
-                        }
-                        cx.notify();
-                    }))
-            })
-            .children(merged_face.map(|face| div().flex_none().child(face)))
-            .child(ui::status::working_spinner(
-                16.,
-                palette.foreground.opacity(0.72),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(ui::TEXT_SM)
-                    .text_color(if merge_generic_working {
-                        muted
-                    } else {
-                        palette.foreground
-                    })
-                    .child(merged_label),
-            )
-            .children(has_reasoning.then(|| {
-                div().flex_none().flex().items_center().child(
-                    gpui_component::Icon::new(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .with_size(ui::ICON_XS)
-                    .text_color(muted),
-                )
-            }));
-
-        let reasoning_box = expanded
-            .then_some(activity.reasoning.as_ref())
-            .flatten()
-            .map(|(abs_idx, text)| {
-                let abs_idx = *abs_idx;
-                let show_original = self.chat.is_showing_original_thinking_item(key, abs_idx);
-                let has_translation =
-                    work_run::has_reasoning_translation(activity.reasoning_translated.as_deref());
-                let (display_text, showing_translation) = work_run::display_reasoning_text(
-                    text,
-                    activity.reasoning_translated.as_deref(),
-                    show_original,
-                );
-                let orig_header = has_translation.then(|| {
-                    let toggle_label = if show_original {
-                        ctext::SHOW_TRANSLATED_THINKING.get()
-                    } else {
-                        ctext::SHOW_ORIGINAL_THINKING.get()
-                    };
-                    let toggle_key = key.clone();
-                    div()
-                        .mb_1()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1p5()
-                        .children(showing_translation.then(|| {
-                            div()
-                                .flex_none()
-                                .debug_selector(|| "chat-live-reasoning-translated-badge".into())
-                                .child(ui::badge(
-                                    palette,
-                                    ui::BadgeTone::Muted,
-                                    ctext::THINKING_TRANSLATED_BADGE.get(),
-                                ))
-                        }))
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "chat-live-reasoning-toggle-orig-{}-{abs_idx}",
-                                pane.get()
-                            )))
-                            .debug_selector(|| "chat-live-reasoning-toggle-orig".into())
-                            .label(toggle_label)
-                            .accessibility_label(toggle_label)
-                            .ghost()
-                            .xsmall()
-                            .text_color(muted)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.chat
-                                        .toggle_original_thinking_item(&toggle_key, abs_idx);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                });
-                div()
-                    .id(SharedString::from(format!(
-                        "chat-live-reasoning-{}-{abs_idx}",
-                        pane.get()
-                    )))
-                    .debug_selector(|| "chat-live-reasoning".into())
-                    .ml_6()
-                    .mt_1()
-                    .pl_3()
-                    .py_1()
-                    .border_l_2()
-                    .border_color(palette.border)
-                    .max_h(gpui::px(220.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .text_size(ui::TEXT_SM)
-                    .text_color(muted)
-                    .children(orig_header)
-                    .child(gpui_component::SelectableText::new(
-                        SharedString::from(format!(
-                            "chat-live-reasoning-text-{}-{}-{}-{abs_idx}",
-                            pane.get(),
-                            key.1.0,
-                            self.chat.logs.get(key).map_or(0, |log| log.epoch),
-                        )),
-                        display_text.to_owned(),
-                    ))
-            });
-
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
-                    .pb_4()
-                    .flex()
-                    .flex_col()
-                    .children(fallback_turn_bar)
-                    .child(header)
-                    .children(reasoning_box),
-            )
-            .into_any_element()
+        Self::turn_line_row(line)
     }
 
     /// Orca's `NativeChatBotCreateOfferCard`: "New bot", the name and its purpose, then Not now and
@@ -5488,26 +5346,27 @@ impl Shell {
             .filter(|a| a.is_image)
             .map(|a| Some(a.preview_path().to_path_buf()))
             .collect();
-        let display_text = if pending_images.is_empty() {
-            let (extracted, remainder) =
-                super::extract_leading_local_image_paths(&pending.display_text);
-            if extracted.is_empty() {
-                pending.display_text.clone()
-            } else {
-                pending_images = extracted
-                    .into_iter()
-                    .map(|path| {
-                        if is_remote {
-                            self.resolve_or_fetch_remote_chat_image(&host, &path, cx)
-                        } else {
-                            Some(path)
-                        }
-                    })
-                    .collect();
-                remainder
+        // Same reading as the confirmed bubble, so nothing moves when it takes this card's place.
+        let (reply, words) =
+            match super::selection_quote::ActiveReplyTarget::split(&pending.display_text) {
+                Some((reply, words)) => (Some(reply), words),
+                None => (None, pending.display_text.as_str()),
+            };
+        let display_text = match super::images::lift_attached_images(words) {
+            Some((lifted, words)) => {
+                for path in lifted {
+                    if pending.attachments.iter().any(|a| a.path == path) {
+                        continue;
+                    }
+                    pending_images.push(if is_remote {
+                        self.resolve_or_fetch_remote_chat_image(&host, &path, cx)
+                    } else {
+                        Some(path)
+                    });
+                }
+                words
             }
-        } else {
-            pending.display_text.clone()
+            None => words.to_owned(),
         };
         let pending_numbers: Vec<usize> = (1..=pending_images.len()).collect();
         let gallery =
@@ -5561,6 +5420,11 @@ impl Shell {
                 .text_size(ui::TEXT_MD)
                 .text_color(palette.foreground)
                 .whitespace_normal()
+                // The confirmed bubble folds a long prompt; an undelivered one stays whole to read.
+                .when(
+                    !is_review && super::is_user_prompt_foldable(&display_text),
+                    |d| d.max_h(USER_BUBBLE_FOLDED_HEIGHT).overflow_hidden(),
+                )
                 .child(display_text.clone())
         });
 
@@ -5571,7 +5435,7 @@ impl Shell {
             )))
             .debug_selector(|| "chat-pending-card".into())
             .min_w_0()
-            .max_w(gpui::relative(0.80))
+            .max_w(gpui::relative(USER_BUBBLE_MAX_WIDTH))
             .overflow_hidden()
             .rounded(ui::RADIUS_XL)
             .border_1()
@@ -5582,6 +5446,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1p5()
+            .children(reply.map(|r| super::selection_quote::render_reply_quote(&r, palette)))
             .children(image_strip)
             .children(attachment_strip)
             .children(text_block);
@@ -6044,8 +5909,15 @@ impl Shell {
                 }));
         let show_live_tail =
             agent_state == krill_proto::control::AgentState::Working || has_sending_pending;
+        // A turn asking for approval or an answer is still open, so it must not fold as done.
+        let waits_on_user = !show_live_tail
+            && matches!(
+                agent_state,
+                krill_proto::control::AgentState::Waiting
+                    | krill_proto::control::AgentState::Blocked
+            );
         let stop_cooling_down = self.is_chat_stop_cooldown(&key, cx);
-        let fold_live = show_live_tail && !has_unmerged_new_turn;
+        let fold_live = (show_live_tail || waits_on_user) && !has_unmerged_new_turn;
         let (is_screen_heuristic_done, is_explicit_hook_done) = self
             .sidebar
             .read(cx)
@@ -6100,44 +5972,29 @@ impl Shell {
             self.recompute_chat_find(&key);
         }
 
-        let (bound, layout_revision, epoch, binding_epoch, display_feed, live_reasoning_expanded) =
+        let (bound, layout_revision, epoch, binding_epoch, display_feed) =
             match self.chat.logs.get_mut(&key) {
-                Some(log) => {
-                    let feed = log.display_feed();
-                    (
-                        log.bound,
-                        log.layout_revision,
-                        log.epoch,
-                        log.binding_epoch,
-                        feed,
-                        log.live_reasoning_expanded,
-                    )
-                }
-                None => (false, 0, 0, 0, work_run::DisplayFeed::empty(), false),
+                Some(log) => (
+                    log.bound,
+                    log.layout_revision,
+                    log.epoch,
+                    log.binding_epoch,
+                    log.display_feed(),
+                ),
+                None => (false, 0, 0, 0, work_run::DisplayFeed::empty()),
             };
-        let live_activity = show_live_tail.then(|| {
-            let mut activity = work_run::describe_live_activity(&display_feed, stop_cooling_down);
-            if !detailed
-                && !stop_cooling_down
-                && !has_unmerged_new_turn
-                && let Some(work_run::DisplayRow::WorkRun(run)) = display_feed.rows().last()
-            {
-                run.plain_activity().clone_into(&mut activity.label);
-            }
-            activity
-        });
-        let has_live_turn_bar = display_feed.rows().iter().any(|row| {
-            matches!(
-                row,
-                work_run::DisplayRow::TurnBar {
-                    worked_secs: None,
-                    folds: false,
-                    ..
-                }
-            )
-        });
-        let live_elapsed_secs = show_live_tail.then(|| self.live_turn_elapsed_secs(&key, None, cx));
-        let active_elapsed_label = live_elapsed_secs.map(work_run::format_turn_duration);
+        let live_turn_bar = display_feed
+            .rows()
+            .iter()
+            .rev()
+            .find(|row| row.is_live_turn_bar());
+        let has_live_turn_bar = live_turn_bar.is_some();
+        let live_started_at = match live_turn_bar {
+            Some(work_run::DisplayRow::TurnBar {
+                started_at_secs, ..
+            }) => *started_at_secs,
+            _ => None,
+        };
 
         for answer_key in display_feed.question_other_keys() {
             self.ensure_question_other_input(&key, answer_key, window, cx);
@@ -6161,10 +6018,9 @@ impl Shell {
             .pending_prompts
             .get(&key)
             .map_or(&[][..], Vec::as_slice);
-        // CHAT-3: Keep active turn `TurnBar` + live activity row strictly contiguous.
-        // Only pending prompts that initiate an unmerged new turn (when no live `TurnBar` is in
-        // `display_feed`) appear before `render_live_activity_row`; all queued follow-ups and
-        // `ReviewRequired` cards appear below the active working indicator.
+        // CHAT-3: Only pending prompts that initiate an unmerged new turn (when no live `TurnBar`
+        // is in `display_feed`) appear before the live turn header; all queued follow-ups and
+        // `ReviewRequired` cards appear below the active turn.
         let mut pre_activity = Vec::new();
         let mut post_activity = Vec::new();
         for item in pending_slice {
@@ -6181,23 +6037,59 @@ impl Shell {
                 post_activity.push(item.clone());
             }
         }
+        let mut live_stream = work_run::LiveStream::default();
         let streaming_preview: Option<Arc<StreamingPreview>> = self
             .bot_chat_state(&key)
-            .filter(|st| {
-                st.working
-                    && (!st.streaming_text.trim().is_empty()
-                        || !st.streaming_reasoning.trim().is_empty()
-                        || work_run::has_reasoning_translation(
-                            st.streaming_reasoning_translated.as_deref(),
-                        ))
-            })
-            .map(|st| {
-                Arc::new(StreamingPreview {
-                    reasoning: st.streaming_reasoning.clone(),
-                    reasoning_translated: st.streaming_reasoning_translated.clone(),
-                    text: st.streaming_text.clone(),
+            .filter(|st| st.working)
+            .and_then(|st| {
+                let items = self
+                    .chat
+                    .logs
+                    .get(&key)
+                    .map_or(&[][..], |log| log.items.as_slice());
+                let text = work_run::uncommitted_stream(
+                    &st.streaming_text,
+                    items,
+                    ChatItemKind::Assistant,
+                );
+                live_stream = work_run::LiveStream {
+                    replying: !text.is_empty(),
+                    thinking: !work_run::uncommitted_stream(
+                        &st.streaming_reasoning,
+                        items,
+                        ChatItemKind::Reasoning,
+                    )
+                    .is_empty(),
+                };
+                let has_thoughts = !st.streaming_reasoning.trim().is_empty()
+                    || work_run::has_reasoning_translation(
+                        st.streaming_reasoning_translated.as_deref(),
+                    );
+                (has_thoughts || !text.is_empty()).then(|| {
+                    Arc::new(StreamingPreview {
+                        reasoning: st.streaming_reasoning.clone(),
+                        reasoning_translated: st.streaming_reasoning_translated.clone(),
+                        text: text.to_owned(),
+                    })
                 })
             });
+        let live_turn = (show_live_tail || has_live_turn_bar).then(|| LiveTurn {
+            elapsed: (!waits_on_user).then(|| {
+                work_run::format_turn_duration(self.live_turn_elapsed_secs(
+                    &key,
+                    live_started_at,
+                    cx,
+                ))
+            }),
+            // Until the transcript has the prompt, its last rows belong to the turn before.
+            phase: if waits_on_user || (has_unmerged_new_turn && !stop_cooling_down) {
+                None
+            } else {
+                work_run::live_phase(&display_feed, live_stream, detailed, stop_cooling_down)
+            },
+        });
+        // The header sits under its prompt. Before the prompt lands it follows the pending card.
+        let live_header_in_tail = live_turn.is_some() && !has_live_turn_bar;
         let pre_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(pre_activity);
         let post_activity_cards: Arc<[super::PendingChatPrompt]> = Arc::from(post_activity);
         let pending_len = pre_activity_cards.len() + post_activity_cards.len();
@@ -6241,8 +6133,9 @@ impl Shell {
                     }
                 }),
             );
-        let tail_len =
-            pending_len + usize::from(show_live_tail) + usize::from(streaming_preview.is_some());
+        let tail_len = pending_len
+            + usize::from(live_header_in_tail)
+            + usize::from(streaming_preview.is_some());
         let tail_rev = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -6257,23 +6150,7 @@ impl Shell {
                     .is_some_and(|(ck, cid, _)| *ck == key && *cid == item.id);
                 copied.hash(&mut hasher);
             }
-            show_live_tail.hash(&mut hasher);
-            stop_cooling_down.hash(&mut hasher);
-            live_reasoning_expanded.hash(&mut hasher);
-            live_elapsed_secs.hash(&mut hasher);
-            active_elapsed_label.hash(&mut hasher);
-            has_live_turn_bar.hash(&mut hasher);
-            has_unmerged_new_turn.hash(&mut hasher);
-            if let Some(activity) = live_activity.as_ref() {
-                activity.label.hash(&mut hasher);
-                activity.reasoning.hash(&mut hasher);
-                activity.reasoning_translated.hash(&mut hasher);
-                if let Some((abs_idx, _)) = activity.reasoning.as_ref() {
-                    self.chat
-                        .is_showing_original_thinking_item(&key, *abs_idx)
-                        .hash(&mut hasher);
-                }
-            }
+            live_header_in_tail.hash(&mut hasher);
             self.chat
                 .is_showing_original_thinking_live(&key)
                 .hash(&mut hasher);
@@ -6288,6 +6165,9 @@ impl Shell {
             hasher.finish()
         };
 
+        let first_setup = !bound
+            && agent_state == krill_proto::control::AgentState::Working
+            && self.chat_bot(&key).is_some();
         let persona = self.chat_bot(&key).map(|bot| {
             let avatar = self.bot_avatar(bot, 56., ui::RADIUS_XL, palette);
             let name = [("name", bot.name.as_str())];
@@ -6302,8 +6182,7 @@ impl Shell {
             let agent_label = super::composer::agent_display_name(
                 krill_proto::agent::canonical_id(&bot.agent_id),
             );
-            let first_setup = !bound && agent_state == krill_proto::control::AgentState::Working;
-            (avatar, bot.name.clone(), subtitle, agent_label, first_setup)
+            (avatar, bot.name.clone(), subtitle, agent_label)
         });
         let no_agent = persona.is_none() && self.is_chat_without_agent(&key, cx);
         let available_providers = if no_agent {
@@ -6311,7 +6190,7 @@ impl Shell {
         } else {
             Vec::new()
         };
-        let mut following_tail = true;
+        let mut live_header_off_screen = false;
         if feed_is_empty {
             feed = feed.child(
                 div()
@@ -6343,7 +6222,7 @@ impl Shell {
                     .map(|empty| match persona {
                         // Orca `BotHomeChat` / `BotFirstScreen` / `BotHowToAsk`: 56px avatar,
                         // bot name only, SOUL.md first paragraph, and optional first-run steps.
-                        Some((avatar, title, subtitle, agent_label, first_setup)) => empty
+                        Some((avatar, title, subtitle, agent_label)) => empty
                             .child(avatar)
                             .child(
                                 div()
@@ -6626,7 +6505,11 @@ impl Shell {
                 binding_epoch,
             );
             list.set_base_index(base_index);
-            following_tail = list_state.is_following_tail();
+            let live_header = std::rc::Rc::clone(&list.live_header);
+            if live_turn.is_none() {
+                live_header.off_screen.set(false);
+            }
+            live_header_off_screen = live_header.off_screen.get();
             self.trigger_load_earlier_if_near_top(pane, &key, cx);
             let owner = cx.weak_entity();
             let rows = Arc::clone(&display_feed);
@@ -6635,10 +6518,12 @@ impl Shell {
             let row_count = rows.len();
             let list_state_for_rows = list_state.clone();
             let pending_key = key.clone();
-            let live_activity_for_rows = live_activity.clone();
-            let live_elapsed_for_rows = active_elapsed_label.clone();
+            let live_rows = live_turn.clone().map(|turn| LiveRows {
+                turn,
+                header: std::rc::Rc::clone(&live_header),
+                thoughts: streaming_preview.clone(),
+            });
             let streaming_for_rows = streaming_preview.clone();
-            let in_feed_primary = following_tail;
             feed = feed.child(
                 gpui::list(list_state.clone(), move |row_ix, _, cx| {
                     if row_ix >= rows.len() {
@@ -6657,30 +6542,20 @@ impl Shell {
                                 .unwrap_or_else(|_| div().into_any_element());
                         }
                         let after_pre = tail_ix - pre_rows.len();
-                        let has_activity = live_activity_for_rows.is_some();
-                        if has_activity
+                        if live_header_in_tail
                             && after_pre == 0
-                            && let Some(activity) = live_activity_for_rows.as_ref()
+                            && let Some(live) = live_rows.as_ref()
                         {
-                            let key_for_row = pending_key.clone();
                             return owner
                                 .update(cx, |this, cx| {
-                                    this.render_live_activity_row(
-                                        pane,
-                                        &key_for_row,
-                                        activity,
-                                        live_elapsed_for_rows.as_deref(),
-                                        has_live_turn_bar,
-                                        in_feed_primary,
-                                        cx,
-                                    )
+                                    this.render_live_turn_header(pane, &pending_key, None, live, cx)
                                 })
                                 .unwrap_or_else(|_| div().into_any_element());
                         }
-                        let after_activity = after_pre.saturating_sub(usize::from(has_activity));
+                        let after_header =
+                            after_pre.saturating_sub(usize::from(live_header_in_tail));
                         let has_stream = streaming_for_rows.is_some();
-                        if has_stream
-                            && after_activity == 0
+                        if after_header == 0
                             && let Some(stream) = streaming_for_rows.as_ref()
                         {
                             let key_for_row = pending_key.clone();
@@ -6695,7 +6570,7 @@ impl Shell {
                                 })
                                 .unwrap_or_else(|_| div().into_any_element());
                         }
-                        let post_ix = after_activity.saturating_sub(usize::from(has_stream));
+                        let post_ix = after_header.saturating_sub(usize::from(has_stream));
                         if let Some(pending_item) = post_rows.get(post_ix) {
                             let key_for_row = pending_key.clone();
                             return owner
@@ -6729,6 +6604,7 @@ impl Shell {
                                 joins_activity_below,
                                 &list_state_for_rows,
                                 agent_state,
+                                live_rows.as_ref(),
                                 cx,
                             )
                         })
@@ -6736,6 +6612,27 @@ impl Shell {
                 })
                 .size_full(),
             );
+            if live_turn.is_some() {
+                let list_state = list_state.clone();
+                let shell = cx.entity_id();
+                feed = feed.child(
+                    gpui::canvas(
+                        move |_, _, cx| {
+                            let viewport = list_state.viewport_bounds();
+                            let off_screen = !live_header
+                                .painted
+                                .take()
+                                .is_some_and(|header| viewport.contains(&header.center()));
+                            if live_header.off_screen.replace(off_screen) != off_screen {
+                                // A notify inside a draw schedules no frame.
+                                cx.defer(move |cx| cx.notify(shell));
+                            }
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute(),
+                );
+            }
             // Vertical turn minimap rail when there are >= 4 user turns (precomputed on DisplayFeed).
             let user_turns = display_feed.user_turns();
             if user_turns.len() >= 4 {
@@ -6963,12 +6860,14 @@ impl Shell {
             feed = feed.child(btn);
         }
 
-        // Show a docked status line above the composer when the feed is empty or scrolled up
-        // away from the in-feed live activity row.
-        let turn_status_line = live_activity
+        // The live turn's status line, docked above the composer while its header in the feed is
+        // out of view. An empty feed has no header; a new bot's setup card stands in for both, and
+        // a turn waiting on the user has its question docked there already.
+        let turn_status_line = live_turn
             .as_ref()
-            .filter(|_| feed_is_empty || !following_tail)
-            .map(|activity| {
+            .filter(|live| live.elapsed.is_some())
+            .filter(|_| live_header_off_screen || (feed_is_empty && !first_setup))
+            .map(|live| {
                 div()
                     .id(SharedString::from(format!(
                         "chat-turn-status-{}",
@@ -6989,31 +6888,13 @@ impl Shell {
                             .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(ui::status::status_glyph(
-                                krill_proto::control::AgentState::Working,
-                                false,
-                                ui::status::Size::Sm,
-                                cx,
+                            .gap_1p5()
+                            .text_size(ui::TEXT_XS)
+                            .child(ui::status::working_spinner(
+                                12.,
+                                palette.foreground.opacity(0.72),
                             ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(ui::TEXT_XS)
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(palette.foreground)
-                                    .child(activity.label.clone()),
-                            )
-                            .children(active_elapsed_label.map(|elapsed| {
-                                div()
-                                    .flex_none()
-                                    .font_family(ui::FONT_MONO)
-                                    .text_size(ui::TEXT_XS)
-                                    .text_color(muted_fg)
-                                    .child(elapsed)
-                            })),
+                            .child(live.label(palette)),
                     )
             });
 
@@ -7304,7 +7185,10 @@ impl Shell {
                         if prev != Some(w) {
                             this.chat.pane_widths.insert(pane, w);
                             if crossed {
-                                cx.notify();
+                                // A notify while drawing schedules no frame, and the compact
+                                // layout would wait for the next unrelated one.
+                                let id = cx.entity_id();
+                                cx.defer(move |cx| cx.notify(id));
                             }
                         }
                     })
@@ -7445,12 +7329,12 @@ impl Shell {
                     })
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .justify_end()
                     .gap_2()
+                    // Both groups of buttons keep their width, so only the banner gives way.
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -7463,7 +7347,6 @@ impl Shell {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_end()
@@ -7621,13 +7504,12 @@ impl Shell {
                         .text_size(ui::TEXT_XS)
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(palette.muted_foreground)
-                        .child(ui::status::working_spinner(12., palette.muted_foreground))
                         .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(ctext::STREAMING_THINKING.get()),
+                            gpui_component::Icon::new(IconName::Brain)
+                                .with_size(ui::ICON_SM)
+                                .text_color(palette.muted_foreground),
                         )
+                        .child(div().min_w_0().truncate().child(ctext::REASONING.get()))
                         .children(showing_translation.then(|| {
                             div()
                                 .flex_none()
@@ -7695,19 +7577,40 @@ impl Shell {
             );
         }
         if !text_trimmed.is_empty() {
+            // Drawn by the settled answer's renderer at the index it will land on, so Markdown
+            // never shows raw and nothing reflows when the answer settles.
+            let (abs_idx, epoch) = self.chat.logs.get(key).map_or((0, 0), |log| {
+                (log.base_index.saturating_add(log.items.len()), log.epoch)
+            });
             inner = inner.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "chat-streaming-text-{}",
-                        pane.get()
-                    )))
-                    .debug_selector(|| "chat-streaming-text".into())
-                    .w_full()
-                    .min_w_0()
-                    .text_size(ui::TEXT_MD)
-                    .text_color(palette.foreground)
-                    .whitespace_normal()
-                    .child(text_trimmed.to_owned()),
+                self.append_chat_segments(
+                    div()
+                        .id(SharedString::from(format!(
+                            "chat-streaming-text-{}",
+                            pane.get()
+                        )))
+                        .debug_selector(|| "chat-streaming-text".into())
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_3(),
+                    text_trimmed,
+                    &SegmentStyle {
+                        pane,
+                        session: key.1,
+                        key,
+                        abs_idx,
+                        markdown: true,
+                        stream_fade: true,
+                        full_width: true,
+                        text_size: ui::TEXT_MD,
+                        text_color: palette.foreground,
+                        epoch,
+                        palette,
+                    },
+                    cx,
+                ),
             );
         }
         div()
@@ -7720,7 +7623,14 @@ impl Shell {
             .min_w_0()
             .flex()
             .justify_center()
-            .py_1()
+            .map(|d| {
+                if text_trimmed.is_empty() {
+                    d.py_1()
+                } else {
+                    // The settled answer's own spacing.
+                    d.pb_4()
+                }
+            })
             .child(inner)
             .into_any_element()
     }
@@ -7822,12 +7732,22 @@ impl Shell {
             );
 
         if !prompt.text.trim().is_empty() {
+            let is_command = !is_question && work_run::is_command_tool_name(&prompt.tool_name);
             card = card.child(
                 div()
+                    .id(SharedString::from(format!(
+                        "chat-structured-prompt-text-{pid}"
+                    )))
+                    .debug_selector(|| "chat-structured-prompt-text".into())
                     .w_full()
                     .min_w_0()
+                    // This card sits outside the scrolling feed, so a long command scrolls in
+                    // place instead of pushing the answer buttons and composer off screen.
+                    .max_h(gpui::px(220.))
+                    .overflow_y_scroll()
                     .text_size(ui::TEXT_SM)
                     .text_color(palette.foreground)
+                    .when(is_command, |d| d.font_family(ui::FONT_MONO))
                     .whitespace_normal()
                     .child(prompt.text.trim().to_owned()),
             );
@@ -8218,19 +8138,13 @@ impl Shell {
             .get(&(key.clone(), prompt.request_id.clone()))
             .cloned()
             .unwrap_or_default();
-        let mut opts_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
+        let rows = structured_options_need_rows(&prompt.options);
+        let mut opts_row = structured_prompt_options(pid, rows);
         for (idx, opt) in prompt.options.iter().enumerate() {
             let is_checked = selected_set.contains(&idx);
             let toggle_key = key.clone();
             let req_id = prompt.request_id.clone();
-            let label = opt.label.clone();
-            let mut btn = Button::new(SharedString::from(format!(
-                "chat-structured-prompt-opt-{pid}-{idx}"
-            )))
-            .debug_selector(move || format!("chat-structured-prompt-option-{idx}"))
-            .disabled(pending)
-            .small()
-            .label(label);
+            let mut btn = structured_prompt_option(pid, idx, opt, rows).disabled(pending);
             btn = if is_checked {
                 btn.primary()
             } else {
@@ -8359,19 +8273,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pid = pane.get();
-        let mut opts_row = div().w_full().min_w_0().flex().flex_wrap().gap_1p5();
+        let rows = structured_options_need_rows(&prompt.options);
+        let mut opts_row = structured_prompt_options(pid, rows);
         for (idx, opt) in prompt.options.iter().enumerate() {
             let answer_key = key.clone();
             let req_id = prompt.request_id.clone();
             let label = opt.label.clone();
-            let mut btn = Button::new(SharedString::from(format!(
-                "chat-structured-prompt-opt-{pid}-{idx}"
-            )))
-            .debug_selector(move || format!("chat-structured-prompt-option-{idx}"))
-            .disabled(pending)
-            .small()
-            .label(label.clone());
-            btn = if idx == 0 {
+            let mut btn = structured_prompt_option(pid, idx, opt, rows).disabled(pending);
+            btn = if idx == 0 && !rows {
                 btn.primary()
             } else {
                 btn.outline()
@@ -8389,33 +8298,30 @@ impl Shell {
         }
         let deny_key = key.clone();
         let deny_req_id = prompt.request_id.clone();
-        opts_row = opts_row.child(
-            Button::new(SharedString::from(format!(
-                "chat-structured-prompt-deny-{pid}"
-            )))
-            .debug_selector(|| "chat-structured-prompt-deny".into())
-            .label(ctext::STRUCTURED_PROMPT_DENY.get())
-            .ghost()
-            .small()
-            .disabled(pending)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.respond_bot_structured_prompt(
-                    &deny_key,
-                    deny_req_id.clone(),
-                    false,
-                    None,
-                    Vec::new(),
-                    cx,
-                );
-            })),
-        );
-        let mut col = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(opts_row);
+        let deny = Button::new(SharedString::from(format!(
+            "chat-structured-prompt-deny-{pid}"
+        )))
+        .debug_selector(|| "chat-structured-prompt-deny".into())
+        .label(ctext::STRUCTURED_PROMPT_DENY.get())
+        .ghost()
+        .small()
+        .disabled(pending)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.respond_bot_structured_prompt(
+                &deny_key,
+                deny_req_id.clone(),
+                false,
+                None,
+                Vec::new(),
+                cx,
+            );
+        }));
+        let mut col = div().w_full().min_w_0().flex().flex_col().gap_2();
+        col = if rows {
+            col.child(opts_row).child(div().flex().child(deny))
+        } else {
+            col.child(opts_row.child(deny))
+        };
         if let Some(input) = answer_input {
             let custom_key = key.clone();
             let custom_req_id = prompt.request_id.clone();
@@ -8500,7 +8406,8 @@ impl Shell {
                     .child(div().flex_1().h_px().bg(palette.border))
                     .child(
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .truncate()
                             .text_size(ui::TEXT_SM)
                             .text_color(palette.muted_foreground)
                             .child(label),
@@ -8559,6 +8466,9 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
+            .text_color(palette.muted_foreground)
+            .hover(|s| s.text_color(palette.foreground))
+            .focus_visible(|s| s.text_color(palette.foreground))
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(toggle_tip.clone()).build(window, cx)
             })
@@ -8573,13 +8483,12 @@ impl Shell {
             .child(div().flex_1().h_px().bg(palette.border))
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1()
                     .text_size(ui::TEXT_SM)
-                    .text_color(palette.muted_foreground)
-                    .child(label.clone())
+                    .child(div().min_w_0().truncate().child(label.clone()))
                     .child(
                         gpui_component::Icon::new(if open {
                             IconName::ChevronDown
@@ -8587,7 +8496,7 @@ impl Shell {
                             IconName::ChevronRight
                         })
                         .with_size(ui::ICON_XS)
-                        .text_color(palette.muted_foreground),
+                        .flex_none(),
                     ),
             )
             .child(div().flex_1().h_px().bg(palette.border));
@@ -10031,6 +9940,89 @@ impl Shell {
             }
         }
     }
+}
+
+/// Answers that explain themselves (or run long) get a full row each, so what a choice means is
+/// read before it is picked. Bare labels stay compact buttons on one wrapping line.
+fn structured_options_need_rows(
+    options: &[krill_proto::agent_history::ChatQuestionOption],
+) -> bool {
+    options
+        .iter()
+        .any(|o| !o.description.trim().is_empty() || o.label.chars().count() > 32)
+}
+
+/// Holds a structured prompt's answers. A long list scrolls so the card's own buttons stay put.
+fn structured_prompt_options(pid: u32, rows: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!(
+            "chat-structured-prompt-options-{pid}"
+        )))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .gap_1p5()
+        .map(|d| {
+            if rows {
+                d.flex_col().max_h(gpui::px(260.)).overflow_y_scroll()
+            } else {
+                d.flex_wrap()
+            }
+        })
+}
+
+fn structured_prompt_option(
+    pid: u32,
+    idx: usize,
+    opt: &krill_proto::agent_history::ChatQuestionOption,
+    rows: bool,
+) -> Button {
+    let btn = Button::new(SharedString::from(format!(
+        "chat-structured-prompt-opt-{pid}-{idx}"
+    )))
+    .debug_selector(move || format!("chat-structured-prompt-option-{idx}"))
+    .small();
+    if !rows {
+        return btn.label(opt.label.clone());
+    }
+    let description = opt.description.trim();
+    let spoken = if description.is_empty() {
+        opt.label.clone()
+    } else {
+        format!("{}, {description}", opt.label)
+    };
+    btn.accessibility_label(spoken)
+        .flex_none()
+        .w_full()
+        .h_auto()
+        .py_1p5()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_0p5()
+                .whitespace_normal()
+                .text_align(gpui::TextAlign::Left)
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(ui::TEXT_SM)
+                        .child(opt.label.clone()),
+                )
+                .children((!description.is_empty()).then(|| {
+                    div()
+                        .debug_selector(move || {
+                            format!("chat-structured-prompt-option-description-{idx}")
+                        })
+                        .w_full()
+                        .text_size(ui::TEXT_XS)
+                        .opacity(0.75)
+                        .child(description.to_owned())
+                })),
+        )
 }
 
 /// A proposed bot's picture: one of the mascots, the same for the same proposal (Orca draws a

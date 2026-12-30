@@ -370,8 +370,6 @@ pub(crate) struct SessionChatLog {
     pub(super) rate_limited_account: Option<String>,
     /// True once the user switched accounts from the rate-limit banner (`#47079`).
     pub(super) rate_limit_account_switched: bool,
-    /// Whether the live activity row's inline reasoning disclosure is open (Orca's `MN`).
-    pub(super) live_reasoning_expanded: bool,
     /// Real-time context window usage captured from the latest transcript turn.
     pub context_usage: Option<ContextUsageSnapshot>,
     /// Epoch milliseconds when the latest turn finished, used for the prompt cache countdown pill.
@@ -515,20 +513,12 @@ impl SessionChatLog {
         agent_state: krill_proto::control::AgentState,
         now: std::time::Instant,
     ) {
-        if agent_state != krill_proto::control::AgentState::Working {
-            self.live_reasoning_expanded = false;
-        }
         let feed = self.display_feed();
         self.timing.sync(&feed, agent_state, now);
     }
 
     pub(super) fn turn_elapsed_secs(&self, now: std::time::Instant) -> Option<u64> {
         self.timing.turn_elapsed_secs(now)
-    }
-
-    pub(super) fn toggle_live_reasoning(&mut self) {
-        self.live_reasoning_expanded = !self.live_reasoning_expanded;
-        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(super) fn run_elapsed_secs(
@@ -624,6 +614,13 @@ impl SessionChatLog {
             self.visual_source_mode.insert(key);
         }
         self.bump_layout_revision();
+    }
+
+    /// Another agent took the chat over: the models and the model name are not its own.
+    fn switch_agent(&mut self, agent: String) {
+        self.agent = agent;
+        self.meta.models.clear();
+        self.meta.model_label = None;
     }
 
     pub(super) fn reset_transcript(&mut self) {
@@ -1233,6 +1230,15 @@ fn compute_chat_scroll_visual(
     }
 }
 
+/// Hands a live turn's one spinner to the line docked above the composer while the turn's header
+/// is scrolled out of the feed. A list that follows its tail reports no row bounds, so the header
+/// notes where it painted and the feed compares that with its viewport after each layout.
+#[derive(Default)]
+struct LiveHeaderProbe {
+    painted: std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>,
+    off_screen: std::cell::Cell<bool>,
+}
+
 struct ChatList {
     host: krill_app_core::hosts::HostId,
     feed: Arc<work_run::DisplayFeed>,
@@ -1243,6 +1249,7 @@ struct ChatList {
     binding_epoch: u64,
     state: gpui::ListState,
     scroll_obs: std::rc::Rc<std::cell::RefCell<ChatScrollObserver>>,
+    live_header: std::rc::Rc<LiveHeaderProbe>,
 }
 
 impl ChatList {
@@ -1335,6 +1342,7 @@ impl ChatList {
             binding_epoch,
             state,
             scroll_obs,
+            live_header: std::rc::Rc::default(),
         }
     }
 
@@ -3740,8 +3748,7 @@ impl Shell {
                     && !next_agent.is_empty()
                     && krill_proto::agent::canonical_id(&log.agent) != next_agent
                 {
-                    log.agent = next_agent;
-                    log.meta.models.clear();
+                    log.switch_agent(next_agent);
                 }
             }
             self.refresh_bot_chat_state(&key, cx);
@@ -4150,10 +4157,17 @@ impl Shell {
                 .insert(key.clone(), queued.attachments);
         }
         self.chat.image_tokens.remove(key);
+        // A queued reply comes back as its banner and the words typed, not as quote markup.
+        let text = match selection_quote::ActiveReplyTarget::split(&queued.display_text) {
+            Some((reply, words)) => {
+                let words = words.to_owned();
+                self.chat.reply_targets.insert(key.clone(), reply);
+                words
+            }
+            None => queued.display_text,
+        };
         let input = self.ensure_chat_input(key.clone(), window, cx);
-        let text = queued.display_text;
         input.update(cx, |state, cx| {
-            state.set_placeholder(ctext::PROMPT_PLACEHOLDER.get(), window, cx);
             state.set_value(text, window, cx);
             state.focus(window, cx);
         });
@@ -6356,7 +6370,18 @@ impl Shell {
         }
         let prev_binding_epoch = log.binding_epoch;
         if reset {
+            // A structured bot's model and effort come from its state, not from the transcript:
+            // the chips must not fall back to the agent's bare name until the next refresh.
+            let bot_meta = (log.agent == prev_agent
+                && self.chat.bot_chat_states.get(&key).is_some_and(|s| {
+                    s.engine_mode == krill_proto::bots::BotEngineMode::Structured
+                }))
+            .then(|| ComposerMeta {
+                context_percent: None,
+                ..std::mem::take(&mut log.meta)
+            });
             log.reset_transcript();
+            log.meta = bot_meta.unwrap_or_default();
             self.chat.earlier_failures.remove(&key);
             self.chat.earlier_retry_after.remove(&key);
             self.chat.fold_live_grace_timers.remove(&key);
@@ -6813,8 +6838,7 @@ impl Shell {
                 && krill_proto::agent::canonical_id(&log.agent)
                     != krill_proto::agent::canonical_id(&next_agent)
             {
-                log.agent = next_agent;
-                log.meta.models.clear();
+                log.switch_agent(next_agent);
                 cx.notify();
             }
             return;
@@ -6830,8 +6854,7 @@ impl Shell {
                 && krill_proto::agent::canonical_id(&log.agent)
                     != krill_proto::agent::canonical_id(&next_agent)
             {
-                log.agent.clone_from(&next_agent);
-                log.meta.models.clear();
+                log.switch_agent(next_agent.clone());
             }
             if !apply_in_flight {
                 if let Some(model) = snap
@@ -10819,6 +10842,7 @@ struct UnbracketedWatch {
 
 impl Shell {
     pub(super) fn record_chat_prompt_history(&mut self, key: &ChatKey, text: &str) {
+        let text = selection_quote::typed_words(text);
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             let history = self.chat.sent_history.entry(key.clone()).or_default();

@@ -164,6 +164,49 @@ pub(super) fn is_other_option_label(label: &str) -> bool {
         || lower.starts_with("type something")
 }
 
+/// The item without what nobody said: a bot's launch preamble is its instructions, not its owner's
+/// words; its trailing `[[KRILL_QUIET]]` marker is internal silence; a prompt's attachments go to
+/// `file_path`. `None` when that leaves nothing to show.
+pub(in crate::shell) fn spoken_item(item: &Arc<ChatItem>) -> Option<Arc<ChatItem>> {
+    let with_text = |text: String| {
+        Arc::new(ChatItem {
+            text,
+            ..(**item).clone()
+        })
+    };
+    match item.kind {
+        ChatItemKind::User => {
+            let pasted = unwrap_claude_pasted_content(&item.text);
+            let item = match krill_proto::bots::strip_launch_preamble(&pasted) {
+                Some("") => return None,
+                Some(words) => with_text(words.to_owned()),
+                None => match pasted {
+                    std::borrow::Cow::Borrowed(_) => Arc::clone(item),
+                    std::borrow::Cow::Owned(cleaned) => with_text(cleaned),
+                },
+            };
+            let Some((_, words)) = super::images::lift_attached_images(&item.text) else {
+                return Some(item);
+            };
+            Some(Arc::new(ChatItem {
+                file_path: super::images::item_image_paths(&item)
+                    .iter()
+                    .map(|path| path.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                text: words,
+                ..(*item).clone()
+            }))
+        }
+        ChatItemKind::Assistant => match krill_proto::bots::strip_quiet_marker(&item.text) {
+            Some("") => None,
+            Some(cleaned) => Some(with_text(cleaned.to_owned())),
+            None => Some(Arc::clone(item)),
+        },
+        _ => Some(Arc::clone(item)),
+    }
+}
+
 impl DisplayFeed {
     pub(super) fn empty() -> Arc<Self> {
         static EMPTY: OnceLock<Arc<DisplayFeed>> = OnceLock::new();
@@ -222,43 +265,9 @@ impl DisplayFeed {
             let item = &items[rel_idx];
             if is_divider_item(item) || !is_work_or_foldable(item.kind, foldable[rel_idx]) {
                 let abs_idx = base_index + rel_idx;
-                // A bot's launch preamble is its instructions, not something its owner said;
-                // its trailing `[[KRILL_QUIET]]` marker is internal silence, never shown to users.
-                let item = match item.kind {
-                    ChatItemKind::User => {
-                        let paste_unwrapped = unwrap_claude_pasted_content(&item.text);
-                        match krill_proto::bots::strip_launch_preamble(&paste_unwrapped) {
-                            Some("") => {
-                                rel_idx += 1;
-                                continue;
-                            }
-                            Some(words) => Arc::new(ChatItem {
-                                text: words.to_owned(),
-                                ..(**item).clone()
-                            }),
-                            None => match paste_unwrapped {
-                                std::borrow::Cow::Borrowed(_) => Arc::clone(item),
-                                std::borrow::Cow::Owned(cleaned) => Arc::new(ChatItem {
-                                    text: cleaned,
-                                    ..(**item).clone()
-                                }),
-                            },
-                        }
-                    }
-                    ChatItemKind::Assistant => {
-                        match krill_proto::bots::strip_quiet_marker(&item.text) {
-                            Some("") => {
-                                rel_idx += 1;
-                                continue;
-                            }
-                            Some(cleaned) => Arc::new(ChatItem {
-                                text: cleaned.to_owned(),
-                                ..(**item).clone()
-                            }),
-                            None => Arc::clone(item),
-                        }
-                    }
-                    _ => Arc::clone(item),
+                let Some(item) = spoken_item(item) else {
+                    rel_idx += 1;
+                    continue;
                 };
                 if let Some(kind) = divider_kind(&item) {
                     match kind {
@@ -386,7 +395,8 @@ impl DisplayFeed {
                 match item.kind {
                     ChatItemKind::User => {
                         let turn_num = user_turns.len() + 1;
-                        user_turns.push((turn_num, row_ix, format_user_turn_preview(&item.text)));
+                        let words = super::selection_quote::typed_words(&item.text);
+                        user_turns.push((turn_num, row_ix, format_user_turn_preview(words)));
                     }
                     ChatItemKind::Assistant => {
                         latest_assistant_abs_idx = Some(*abs_idx);
@@ -516,6 +526,18 @@ impl DisplayRow {
             Self::ItemNote { anchor_abs_idx, .. } => RawSpan::single(*anchor_abs_idx),
             Self::TurnBar { user_abs_idx, .. } => RawSpan::single(*user_abs_idx),
         }
+    }
+
+    /// The header of the turn that is still running.
+    pub(super) fn is_live_turn_bar(&self) -> bool {
+        matches!(
+            self,
+            Self::TurnBar {
+                worked_secs: None,
+                folds: false,
+                ..
+            }
+        )
     }
 
     /// Which vertical edges of a display row join tightly (`6px`) with an adjacent activity row
@@ -1319,13 +1341,16 @@ fn fold_turns(
             _ => None,
         })
         .collect();
-    if users.is_empty() {
-        return rows;
-    }
-    let mut out = Vec::with_capacity(rows.len() + users.len());
+    let mut out = Vec::with_capacity(rows.len() + users.len() + 1);
     let mut rows = rows.into_iter().enumerate().peekable();
+    let first_user = users.first().copied().unwrap_or(usize::MAX);
+    let at = |abs: usize| {
+        abs.checked_sub(base_index)
+            .and_then(|rel| items.get(rel))
+            .and_then(|item| item_epoch_secs(item))
+    };
     // Rows before the first prompt stay as they are.
-    while let Some((_, row)) = rows.next_if(|(pos, _)| *pos < users[0]) {
+    while let Some((_, row)) = rows.next_if(|(pos, _)| *pos < first_user) {
         out.push(row);
     }
     for turn in 0..users.len() {
@@ -1361,11 +1386,6 @@ fn fold_turns(
             .map(|r| r.span().end())
             .max()
             .unwrap_or(user_abs + 1);
-        let at = |abs: usize| {
-            abs.checked_sub(base_index)
-                .and_then(|rel| items.get(rel))
-                .and_then(|item| item_epoch_secs(item))
-        };
         let start = at(user_abs);
         out.push(user_row);
         if last_turn && fold.live {
@@ -1423,7 +1443,12 @@ fn fold_turns(
             | DisplayRow::TurnBar { .. } => false,
         };
         let folds = body.iter().enumerate().any(|(pos, row)| folded(pos, row));
-        if !folds && worked.is_none() {
+        // Without a duration the bar would only repeat the run's own "Activity" line.
+        let folds_words = body
+            .iter()
+            .enumerate()
+            .any(|(pos, row)| matches!(row, DisplayRow::Item { .. }) && folded(pos, row));
+        if !folds_words && worked.is_none() {
             out.extend(body);
             out.extend(trailing_after_boundary);
             continue;
@@ -1445,6 +1470,32 @@ fn fold_turns(
         out.extend(trailing_after_boundary);
     }
     out.extend(rows.map(|(_, row)| row));
+    // Mail (worker reports, bot messages) starts turns too, with no owner prompt to hang the
+    // status line on: head the live turn under the newest notice instead.
+    if fold.live
+        && let Some(pos) = out.iter().rposition(|row| {
+            matches!(
+                row,
+                DisplayRow::Notice { .. }
+                    | DisplayRow::ContextCleared { .. }
+                    | DisplayRow::HarnessSwitch { .. }
+                    | DisplayRow::ContextRollover { .. }
+                    | DisplayRow::TurnBar { .. }
+            )
+        })
+        && let DisplayRow::Notice { abs_idx, .. } = out[pos]
+    {
+        out.insert(
+            pos + 1,
+            DisplayRow::TurnBar {
+                user_abs_idx: abs_idx,
+                worked_secs: None,
+                started_at_secs: at(abs_idx),
+                folds: false,
+                expanded: false,
+            },
+        );
+    }
     out
 }
 
@@ -2160,21 +2211,24 @@ impl WorkRun {
     pub(super) fn header_label(&self, is_live: bool) -> String {
         if self.counts.tool_calls == 0 {
             if self.counts.reasoning > 0 {
-                return if is_live {
-                    ctext::RUN_REASONING_LIVE.get().to_owned()
-                } else {
-                    ctext::RUN_REASONING.format(&[("n", &self.counts.reasoning.to_string())])
-                };
+                return ctext::RUN_REASONING.format(&[("n", &self.counts.reasoning.to_string())]);
             }
             return ctext::RUN_ACTIVITY.get().to_owned();
         }
         if self.category_counts.is_empty() {
             return ctext::RUN_ACTIVITY.get().to_owned();
         }
+        // The turn being live does not make a finished call "reading": only one without a result is.
+        let running = |category| {
+            is_live
+                && self.steps.iter().any(|step| {
+                    matches!(step, WorkStep::Tool(ToolPair::CallOnly { call, .. })
+                        if ToolCategory::from_name_and_title(&call.tool_name, &call.title) == category)
+                })
+        };
         let mut parts = Vec::with_capacity(self.category_counts.len());
-        let last_ix = self.category_counts.len() - 1;
         for (ix, &(category, count)) in self.category_counts.iter().enumerate() {
-            let clause = category.summary_clause(count, is_live && ix == last_ix);
+            let clause = category.summary_clause(count, running(category));
             parts.push(if ix == 0 {
                 clause
             } else {
@@ -2199,7 +2253,10 @@ impl WorkRun {
                 };
             }
         }
-        ctext::WORK_RESULT.get()
+        match self.steps.last() {
+            Some(WorkStep::Reasoning { .. }) => ctext::STREAMING_THINKING.get(),
+            _ => ctext::WORK_RESULT.get(),
+        }
     }
 
     pub(super) fn header_icon(&self) -> IconName {
@@ -2278,87 +2335,109 @@ impl WorkRun {
         }
         None
     }
-
-    /// Returns the latest non-empty reasoning step in this run for Orca-style live disclosure.
-    pub(super) fn latest_reasoning(&self) -> Option<(usize, &str, Option<&str>)> {
-        for step in self.steps.iter().rev() {
-            if let WorkStep::Reasoning { abs_idx, item } = step {
-                let text = item.text.trim();
-                let translated = item
-                    .translated_text
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty());
-                if !text.is_empty() || translated.is_some() {
-                    return Some((*abs_idx, text, translated));
-                }
-            }
-        }
-        None
-    }
 }
 
-/// Live activity line state for the active turn tail (Orca's `nativeChatLiveLine` /
-/// `describeNativeChatActiveTurnLabel`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct LiveTurnActivity {
-    pub label: String,
-    pub reasoning: Option<(usize, String)>,
-    pub reasoning_translated: Option<String>,
+/// What krilld's stream buffers say the agent is producing this instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LiveStream {
+    pub replying: bool,
+    pub thinking: bool,
 }
 
-/// Resolves the live activity label and optional live reasoning disclosure for a working turn.
-/// Priority (matching Orca): Stopping… > in-flight tool call > Thinking > Working….
-pub(super) fn describe_live_activity(feed: &DisplayFeed, stopping: bool) -> LiveTurnActivity {
+/// The step a live turn is on, shown after its elapsed time in the turn's one status line.
+/// `None` when "Working for {time}" already says everything. Priority (matching Orca's
+/// `describeNativeChatActiveTurnLabel`): Stopping… > in-flight tool call > reply > thinking >
+/// going over the last tool result.
+pub(super) fn live_phase(
+    feed: &DisplayFeed,
+    stream: LiveStream,
+    detailed: bool,
+    stopping: bool,
+) -> Option<String> {
     if stopping {
-        return LiveTurnActivity {
-            label: ctext::STOPPING.get().to_owned(),
-            reasoning: None,
-            reasoning_translated: None,
-        };
+        return Some(ctext::STOPPING.get().to_owned());
     }
-    match feed.rows().last() {
-        Some(DisplayRow::WorkRun(run)) => {
-            if let Some(tool_label) = run.running_tool_label() {
-                return LiveTurnActivity {
-                    label: tool_label,
-                    reasoning: None,
-                    reasoning_translated: None,
-                };
-            }
-            let (reasoning, reasoning_translated) = match run.latest_reasoning() {
-                Some((abs_idx, text, translated)) => (
-                    Some((abs_idx, text.to_owned())),
-                    translated.map(str::to_owned),
-                ),
-                None => (None, None),
-            };
-            LiveTurnActivity {
-                label: ctext::STATE_THINKING.get().to_owned(),
-                reasoning,
-                reasoning_translated,
+    // Item notes and cards land below the work mid-turn; they do not change what is running.
+    let last = feed.rows().iter().rev().find(|row| {
+        !matches!(
+            row,
+            DisplayRow::ItemNote { .. }
+                | DisplayRow::BotCard { .. }
+                | DisplayRow::UnreadDivider { .. }
+        )
+    });
+    let run = match last {
+        Some(DisplayRow::WorkRun(run)) => Some(run),
+        _ => None,
+    };
+    if let Some((run, tool)) = run.and_then(|run| Some((run, run.running_tool_label()?))) {
+        return Some(if detailed {
+            tool
+        } else {
+            run.plain_activity().to_owned()
+        });
+    }
+    if stream.replying {
+        return Some(ctext::STREAMING_REPLYING.get().to_owned());
+    }
+    let thought_last = matches!(
+        last,
+        Some(DisplayRow::Item { item, .. }) if item.kind == ChatItemKind::Reasoning
+    );
+    if stream.thinking || thought_last {
+        return Some(ctext::STREAMING_THINKING.get().to_owned());
+    }
+    run.map(|run| run.plain_activity().to_owned())
+}
+
+/// The part of a stream buffer the transcript does not hold yet. krilld keeps appending to one
+/// buffer until the turn ends, so without this every reply already committed as an item shows a
+/// second time in the live preview, and finished thoughts still read as "Thinking".
+///
+/// Lines are matched in order because engines join the parts of one item differently from how they
+/// stream them.
+// ponytail: a steer prompt splits one buffer over two turns, so replies above it show again until
+// the next one commits. Telling them apart needs krilld to send a turn id with each item.
+pub(super) fn uncommitted_stream<'a>(
+    stream: &'a str,
+    items: &[Arc<ChatItem>],
+    kind: ChatItemKind,
+) -> &'a str {
+    let mut rest = stream.trim();
+    let turn = items
+        .rsplit(|item| item.kind == ChatItemKind::User)
+        .next()
+        .unwrap_or_default();
+    'items: for item in turn {
+        if item.kind != kind || is_divider_item(item) {
+            continue;
+        }
+        let mut after = rest;
+        for line in item.text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some((_, tail)) = after.split_once(line) {
+                after = tail.trim_start();
+            } else if line.starts_with(after) {
+                // The log is ahead of this snapshot, which still holds only part of the item.
+                return "";
+            } else {
+                continue 'items;
             }
         }
-        Some(DisplayRow::Item { abs_idx, item }) if item.kind == ChatItemKind::Reasoning => {
-            let text = item.text.trim();
-            let translated = item
-                .translated_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
-            LiveTurnActivity {
-                label: ctext::STATE_THINKING.get().to_owned(),
-                reasoning: (!text.is_empty() || translated.is_some())
-                    .then(|| (*abs_idx, text.to_owned())),
-                reasoning_translated: translated.map(str::to_owned),
-            }
-        }
-        _ => LiveTurnActivity {
-            label: ctext::STATE_WORKING_LIVE.get().to_owned(),
-            reasoning: None,
-            reasoning_translated: None,
-        },
+        rest = after;
     }
+    rest
+}
+
+/// Whether the live thoughts row under the turn already holds this committed thought, which would
+/// otherwise sit right above it as a second "Thinking" row with the same words.
+pub(super) fn is_live_thought(item: &ChatItem, live_thoughts: &str) -> bool {
+    item.kind == ChatItemKind::Reasoning
+        && item
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .is_some_and(|line| live_thoughts.contains(line))
 }
 
 #[derive(Clone, Debug)]
@@ -2993,7 +3072,7 @@ impl WorkRunTimingState {
     }
 }
 
-pub(super) fn format_elapsed_secs(secs: u64) -> String {
+pub(in crate::shell) fn format_elapsed_secs(secs: u64) -> String {
     format_elapsed_secs_in(secs, krill_app_core::i18n::language())
 }
 

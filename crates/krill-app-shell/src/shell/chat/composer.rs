@@ -4,6 +4,7 @@ use super::*;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{Focusable as _, StatefulInteractiveElement as _, px};
 use gpui_component::{Icon, IconName, Selectable as _, progress::ProgressCircle, tooltip::Tooltip};
+use krill_app_core::i18n::catalog::bots as btext;
 
 #[derive(Default)]
 struct DismissedComposerPopovers {
@@ -1945,10 +1946,15 @@ impl Shell {
                     let focus_key = q_key.clone();
                     let q_id = queued.id;
                     let editable = !queued.display_text.trim().is_empty();
+                    // The user's own words on one line, not the quote a reply sends ahead of them.
+                    let words = super::selection_quote::typed_words(&queued.display_text)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     let row_focused = focused_queued == Some(q_id);
                     let row_group =
                         SharedString::from(format!("chat-queued-row-{}-{q_id}", pane.get()));
-                    let preview: String = queued.display_text.trim().chars().take(96).collect();
+                    let preview: String = words.chars().take(96).collect();
                     let label = if preview.is_empty() {
                         let n = queued.attachments.len();
                         let msg = if n == 1 {
@@ -2349,6 +2355,7 @@ impl Shell {
                             .format(&[("agent", agent_label.as_str())]);
                         let down_key = key.clone();
                         let click_key = key.clone();
+                        let tip = agent_aria.clone();
                         div()
                             .id(SharedString::from(format!(
                                 "chat-composer-agent-{}",
@@ -2357,6 +2364,12 @@ impl Shell {
                             .debug_selector(|| "chat-composer-agent".into())
                             .role(gpui::Role::Button)
                             .aria_label(agent_aria)
+                            // A narrow pane leaves only its icon.
+                            .when(narrow_toolbar && !bot_agent_picker_open, |d| {
+                                d.tooltip(move |window, cx| {
+                                    ui::tooltip_view("chat-composer-agent", tip.clone(), window, cx)
+                                })
+                            })
                             .tab_index(0)
                             .flex_none()
                             .h(px(24.))
@@ -2786,7 +2799,11 @@ impl Shell {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(ui::status::working_spinner(14., palette.background))
+                                .child(
+                                    Icon::new(IconName::ArrowUp)
+                                        .size(px(ui::ICON_MD))
+                                        .text_color(palette.background),
+                                )
                                 .into_any_element(),
                             super::ComposerPrimaryAction::Send { enabled } => {
                                 let bg = if enabled {
@@ -3289,6 +3306,7 @@ impl Shell {
                             pane.get()
                         )))
                         .debug_selector(|| "chat-composer-folder".into())
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_1()
@@ -3317,17 +3335,20 @@ impl Shell {
                         .label(folder_label)
                         .ghost()
                         .xsmall()
+                        .max_w_full()
                         .text_color(muted_fg)
                         .on_click({
                             let path_text = path_text.clone();
-                            move |_, _, cx| {
+                            cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                     path_text.clone(),
                                 ));
-                            }
+                                this.notice = Some(btext::SV_PATH_COPIED.get().to_owned());
+                                cx.notify();
+                            })
                         }),
                         format!("chat-composer-folder-tip-{}", pane.get()),
-                        path_text,
+                        format!("{}: {path_text}", btext::SV_COPY_PATH.get()),
                     )
                     .into_any_element()
                 }
@@ -3980,19 +4001,36 @@ impl Shell {
         let palette = ui::palette(cx);
         let pid = pane.get();
         let mut notices = Vec::new();
+        // An error lines up with the composer under it instead of running edge to edge.
+        let column = |strip: AnyElement| {
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px_3()
+                .pb_1()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                        .child(strip),
+                )
+                .into_any_element()
+        };
         if self.chat.poll_failed.contains(key) && !self.is_remote_host_offline(&key.0, cx) {
-            notices.push(
+            notices.push(column(
                 ui::error_banner(palette, ctext::POLL_FAILED.get())
                     .id(SharedString::from(format!("chat-poll-error-{pid}")))
                     .debug_selector(|| "chat-poll-error".into())
                     .into_any_element(),
-            );
+            ));
         }
         let prompt_error_text = self.chat.prompt_error_messages.get(key).map(String::as_str);
         if self.chat.prompt_failed.contains(key) {
             let dismiss_key = key.clone();
             let banner_text = prompt_error_text.unwrap_or_else(|| ctext::PROMPT_FAILED.get());
-            notices.push(
+            notices.push(column(
                 ui::error_banner(palette, banner_text)
                     .id(SharedString::from(format!("chat-prompt-error-{pid}")))
                     .debug_selector(|| "chat-prompt-error".into())
@@ -4017,7 +4055,7 @@ impl Shell {
                         })),
                     )
                     .into_any_element(),
-            );
+            ));
         }
         // DAEMON-2: Surface `BotSessionSummary.last_error` in Chat UI when non-empty and not
         // already dismissed or duplicated by the active prompt error banner.
@@ -4036,7 +4074,7 @@ impl Shell {
         {
             let dismiss_key = key.clone();
             let dismissed_text = last_err.to_owned();
-            notices.push(
+            notices.push(column(
                 ui::error_banner(palette, last_err)
                     .id(SharedString::from(format!("chat-bot-session-error-{pid}")))
                     .debug_selector(|| "chat-bot-session-error".into())
@@ -4062,11 +4100,11 @@ impl Shell {
                         })),
                     )
                     .into_any_element(),
-            );
+            ));
         }
         if self.chat.multiline_blocked.contains(key) {
             let dismiss_key = key.clone();
-            notices.push(
+            notices.push(column(
                 ui::error_banner(palette, ctext::MULTILINE_BLOCKED.get())
                     .id(SharedString::from(format!("chat-multiline-error-{pid}")))
                     .debug_selector(|| "chat-multiline-error".into())
@@ -4090,7 +4128,7 @@ impl Shell {
                         })),
                     )
                     .into_any_element(),
-            );
+            ));
         }
         if self
             .chat
@@ -4204,11 +4242,8 @@ impl Shell {
             notices.push(self.render_structured_pending_prompt_card(pane, key, &prompt, cx));
         }
         if self.chat.prompt_review.contains(key) {
-            notices.push(
+            notices.push(column(
                 div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -4232,7 +4267,7 @@ impl Shell {
                             })),
                     )
                     .into_any_element(),
-            );
+            ));
         }
         notices
     }

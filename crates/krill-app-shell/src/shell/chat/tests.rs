@@ -839,6 +839,28 @@ fn work_run_summary_sentence_progress_and_tool_verbs() {
                 .to_ascii_lowercase()
         )
     );
+
+    // A live turn between calls is not "reading" the file it already read.
+    let title = |items: &[Arc<ChatItem>]| {
+        let feed = work_run::DisplayFeed::project(0, items);
+        let Some(work_run::DisplayRow::WorkRun(run)) = feed.get(0) else {
+            panic!("expected WorkRun");
+        };
+        run.header_label(true)
+    };
+    assert_eq!(
+        title(&items[..2]),
+        ctext::RUN_READ_ONE.format(&[("n", "1")])
+    );
+    // Calls sent together all count as under way.
+    let together = title(&[items[0].clone(), items[4].clone()]);
+    for clause in [ctext::RUN_READ_LIVE_ONE, ctext::RUN_EDIT_LIVE_ONE] {
+        let clause = clause.format(&[("n", "1")]).to_ascii_lowercase();
+        assert!(
+            together.to_ascii_lowercase().contains(&clause),
+            "{together}: {clause}"
+        );
+    }
 }
 
 #[test]
@@ -2867,7 +2889,12 @@ fn noop_chat_poll_reports_no_change(cx: &mut TestAppContext) {
 }
 
 #[test]
-fn live_activity_follows_orca_priority_stopping_tool_thinking_working() {
+fn live_phase_follows_orca_priority_stopping_tool_replying_thinking_result() {
+    let quiet = work_run::LiveStream::default();
+    let thinking = work_run::LiveStream {
+        thinking: true,
+        ..quiet
+    };
     let user_only = work_run::DisplayFeed::project(
         0,
         &[Arc::new(ChatItem {
@@ -2876,13 +2903,15 @@ fn live_activity_follows_orca_priority_stopping_tool_thinking_working() {
             ..Default::default()
         })],
     );
-    let act = work_run::describe_live_activity(&user_only, false);
-    assert_eq!(act.label, ctext::STATE_WORKING_LIVE.get());
-    assert_eq!(act.reasoning, None);
-
-    let stopping = work_run::describe_live_activity(&user_only, true);
-    assert_eq!(stopping.label, ctext::STOPPING.get());
-    assert_eq!(stopping.reasoning, None);
+    assert_eq!(
+        work_run::live_phase(&user_only, quiet, true, false),
+        None,
+        "the elapsed time already says it is working"
+    );
+    assert_eq!(
+        work_run::live_phase(&user_only, thinking, true, true).as_deref(),
+        Some(ctext::STOPPING.get())
+    );
 
     let running_tool = work_run::DisplayFeed::project(
         0,
@@ -2901,13 +2930,17 @@ fn live_activity_follows_orca_priority_stopping_tool_thinking_working() {
             }),
         ],
     );
-    let act = work_run::describe_live_activity(&running_tool, false);
+    // Thoughts krilld still holds from before the call do not hide what is running now.
+    let phase = work_run::live_phase(&running_tool, thinking, true, false).unwrap();
     assert!(
-        act.label.contains("cargo test"),
-        "expected running tool detail, got {:?}",
-        act.label
+        phase.contains("cargo test"),
+        "expected running tool detail, got {phase:?}"
     );
-    assert_eq!(act.reasoning, None);
+    assert_eq!(
+        work_run::live_phase(&running_tool, thinking, false, false).as_deref(),
+        Some(ctext::WORK_TOOL.get()),
+        "the simple view names the kind of work, not the command"
+    );
 
     let between_steps = work_run::DisplayFeed::project(
         0,
@@ -2937,11 +2970,19 @@ fn live_activity_follows_orca_priority_stopping_tool_thinking_working() {
             }),
         ],
     );
-    let act = work_run::describe_live_activity(&between_steps, false);
-    assert_eq!(act.label, ctext::STATE_THINKING.get());
+    let phase = |stream| work_run::live_phase(&between_steps, stream, false, false);
+    assert_eq!(phase(quiet).as_deref(), Some(ctext::WORK_RESULT.get()));
     assert_eq!(
-        act.reasoning,
-        Some((1, "Checking status.rs PostInvocation mapping".into()))
+        phase(thinking).as_deref(),
+        Some(ctext::STREAMING_THINKING.get())
+    );
+    assert_eq!(
+        phase(work_run::LiveStream {
+            replying: true,
+            thinking: true,
+        })
+        .as_deref(),
+        Some(ctext::STREAMING_REPLYING.get())
     );
 
     let mut timing = work_run::WorkRunTimingState::default();
@@ -3901,14 +3942,14 @@ fn compact_replies_keep_all_answer_parts_and_rebase_disclosures() {
     log.set_turn_fold(Some((false, true)));
     assert_eq!(log.request_before(3), Some("보고해줘"));
     let feed = log.display_feed();
-    assert!(feed.rows().iter().any(|row| matches!(
-        row,
-        work_run::DisplayRow::TurnBar {
-            worked_secs: None,
-            folds: true,
-            ..
-        }
-    )));
+    // Without a duration a turn bar would only repeat the run's own "Activity" line.
+    assert!(
+        !feed
+            .rows()
+            .iter()
+            .any(|row| matches!(row, work_run::DisplayRow::TurnBar { .. }))
+    );
+    assert!(matches!(feed.rows()[1], work_run::DisplayRow::WorkRun(_)));
     assert_eq!(feed.rows().iter().filter(|row|matches!(row,work_run::DisplayRow::Item{item,..} if item.kind == ChatItemKind::Assistant)).count(),2);
     log.expanded_replies.insert(2);
     log.more_actions = Some(3);
@@ -4142,7 +4183,7 @@ fn structured_hairline_dividers_classify_and_stay_out_of_work_runs() {
 }
 
 #[test]
-fn work_run_and_live_activity_prefer_translated_reasoning_and_respect_show_original() {
+fn work_run_prefers_translated_reasoning_and_respects_show_original() {
     // 1. `display_reasoning_text` defaults to non-empty translation and falls back cleanly.
     assert_eq!(
         work_run::display_reasoning_text("Checking files", Some("파일 확인 중"), false),
@@ -4161,7 +4202,7 @@ fn work_run_and_live_activity_prefer_translated_reasoning_and_respect_show_origi
         ("Checking files", false)
     );
 
-    // 2. `WorkRun` thought headline, step headline/body/copy, and `describe_live_activity` use `translated_text`.
+    // 2. `WorkRun` thought headline and step headline/body/copy use `translated_text`.
     let items = vec![
         Arc::new(ChatItem {
             kind: ChatItemKind::User,
@@ -4205,11 +4246,170 @@ fn work_run_and_live_activity_prefer_translated_reasoning_and_respect_show_origi
         run.steps[0].copy_text_for(true),
         "Inspecting Cargo.toml\nChecking dependencies"
     );
+}
 
-    let act = work_run::describe_live_activity(&feed, false);
-    assert_eq!(act.reasoning, Some((2, "Reviewing settings module".into())));
+#[test]
+fn stream_preview_drops_what_the_transcript_already_holds() {
+    let item = |kind, text: &str| {
+        Arc::new(ChatItem {
+            kind,
+            text: text.into(),
+            ..Default::default()
+        })
+    };
+    let turn = [
+        item(ChatItemKind::Assistant, "네"),
+        item(ChatItemKind::User, "코드 봐줘"),
+        item(ChatItemKind::Reasoning, "Reading the layout."),
+        item(
+            ChatItemKind::Assistant,
+            "먼저 구조를 보겠습니다.\n\n- 화면\n- 데몬",
+        ),
+    ];
+    let reply = |stream| work_run::uncommitted_stream(stream, &turn, ChatItemKind::Assistant);
+    assert_eq!(reply("먼저 구조를 보겠습니다.\n- 화면\n- 데몬"), "");
     assert_eq!(
-        act.reasoning_translated.as_deref(),
-        Some("설정 모듈을 검토하고 있습니다")
+        reply("먼저 구조를 보겠습니다.\n\n- 화면\n- 데몬\n\n이제 고칩니다"),
+        "이제 고칩니다"
+    );
+    // The log can be ahead of the last state snapshot.
+    assert_eq!(reply("먼저 구조를"), "");
+    // Only this turn's items count: the turn before also said "네".
+    assert_eq!(reply("네, 확인했습니다"), "네, 확인했습니다");
+    let thought =
+        |stream| work_run::uncommitted_stream(stream, &turn, ChatItemKind::Reasoning).to_owned();
+    assert_eq!(thought("Reading the layout."), "");
+    assert_eq!(
+        thought("Reading the layout.\nComparing files."),
+        "Comparing files."
+    );
+
+    assert!(work_run::is_live_thought(
+        &turn[2],
+        "Reading the layout.\nComparing files."
+    ));
+    assert!(!work_run::is_live_thought(&turn[2], "Comparing files."));
+    assert!(!work_run::is_live_thought(
+        &turn[3],
+        "먼저 구조를 보겠습니다."
+    ));
+}
+
+#[test]
+fn mail_that_starts_a_turn_gets_the_live_header_under_it() {
+    let item = |kind, text: &str| {
+        Arc::new(ChatItem {
+            kind,
+            text: text.into(),
+            at: "2026-12-03T10:00:00Z".into(),
+            ..Default::default()
+        })
+    };
+    let items = [
+        item(ChatItemKind::User, "시작해"),
+        item(ChatItemKind::Assistant, "시작했습니다"),
+        item(
+            ChatItemKind::User,
+            "[Krill bot mail from peer-bot] Subject: ping\ndone",
+        ),
+        item(ChatItemKind::Assistant, "보고를 확인합니다"),
+    ];
+    for skip in [0, 2] {
+        let mut log = SessionChatLog::default();
+        log.append_and_trim(items[skip..].iter().map(|i| (**i).clone()).collect(), 10);
+        log.set_turn_fold(Some((true, true)));
+        let feed = log.display_feed();
+        let live: Vec<usize> = feed
+            .rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.is_live_turn_bar())
+            .map(|(ix, _)| ix)
+            .collect();
+        assert_eq!(live.len(), 1, "exactly one live header (skip {skip})");
+        assert!(matches!(
+            feed.rows()[live[0] - 1],
+            work_run::DisplayRow::Notice { .. }
+        ));
+    }
+}
+
+#[test]
+fn sent_reply_reads_back_into_its_target_and_the_words_typed() {
+    use selection_quote::{ActiveReplyTarget, typed_words};
+    let long = "첫 줄입니다\n\n둘째 줄은 조금 더 길게 써서 배너 한 줄에 다 들어가지 않습니다";
+    for (message, label) in [
+        ("짧은 말", None),
+        (long, None),
+        ("Token refresh needs retry policy", Some("#41".to_owned())),
+        ("> 인용으로 시작하는 말", None),
+    ] {
+        let target = ActiveReplyTarget::from_message(message, label).unwrap();
+        for words in ["세 번 다시 시도해", "> 인용\n본문\n\n마지막 줄"] {
+            let sent = target.compose(words);
+            let (read, typed) = ActiveReplyTarget::split(&sent).unwrap();
+            assert_eq!(typed, words);
+            assert_eq!(read.banner_text(), target.banner_text());
+            assert_eq!(
+                read.compose(typed),
+                sent,
+                "editing a queued reply sends it back unchanged"
+            );
+        }
+    }
+    assert_eq!(
+        typed_words("> [Reply: Old words]\n\nTry again"),
+        "Try again"
+    );
+    assert_eq!(typed_words("[답글: 폰에서 쓴 답]\n다시 해"), "다시 해");
+    // A reply that was only a picture has nothing under its header once the path is lifted out.
+    let (reply, typed) = ActiveReplyTarget::split("> [답글: 화면]").unwrap();
+    assert_eq!((reply.banner_text().as_str(), typed), ("화면", ""));
+    for plain in [
+        "그냥 한 말",
+        "> 인용만 한 말\n\n본문",
+        "[메모: 답글 아님]\n본문",
+    ] {
+        assert_eq!(typed_words(plain), plain);
+    }
+}
+
+#[test]
+fn attached_image_paths_leave_the_prompt_words() {
+    use std::path::PathBuf;
+    let shot = "/var/folders/ab/T/krill-paste/clipboard-1f2e.png";
+    let lift = |text: &str| images::lift_attached_images(text);
+    assert_eq!(
+        lift(&format!("{shot} 이거 봐줘")),
+        Some((vec![PathBuf::from(shot)], "이거 봐줘".into()))
+    );
+    assert_eq!(
+        lift(&format!("왼쪽은 '{shot}' 이고 맞지?")),
+        Some((vec![PathBuf::from(shot)], "왼쪽은 이고 맞지?".into()))
+    );
+    // Behind a reply quote the path is not at the front, so krilld leaves it in the text.
+    let (paths, words) = lift(&format!("> [답글: 화면]\n\n{shot} 여기")).unwrap();
+    assert_eq!(paths, [PathBuf::from(shot)]);
+    assert_eq!(words, "> [답글: 화면]\n\n여기");
+    // A path the user wrote about stays: it is part of the sentence.
+    assert_eq!(lift("아이콘은 /Users/me/icon.png 를 써줘"), None);
+    assert_eq!(lift("krill-paste 폴더는 언제 비워져?"), None);
+
+    let feed = work_run::DisplayFeed::project(
+        0,
+        &[Arc::new(ChatItem {
+            kind: ChatItemKind::User,
+            text: format!("이거 {shot}"),
+            file_path: "/tmp/first.png".into(),
+            ..Default::default()
+        })],
+    );
+    let work_run::DisplayRow::Item { item, .. } = &feed.rows()[0] else {
+        panic!("expected the prompt row")
+    };
+    assert_eq!(item.text, "이거");
+    assert_eq!(
+        images::item_image_paths(item),
+        [PathBuf::from("/tmp/first.png"), PathBuf::from(shot)]
     );
 }

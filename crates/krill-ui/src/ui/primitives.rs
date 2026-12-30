@@ -581,7 +581,8 @@ pub fn error_banner(p: &Palette, message: impl Into<SharedString>) -> Div {
         .bg(p.destructive.opacity(0.1))
         .text_size(TEXT_XS)
         .text_color(p.destructive)
-        .child(message.into())
+        // 버튼을 곁들인 가로 배치에서도 긴 이유가 버튼을 밀어내지 않고 줄바꿈된다.
+        .child(div().min_w_0().child(message.into()))
 }
 
 /// 창 전체를 덮는 중앙 정렬 모달 오버레이(Orca `DialogOverlay` `fixed inset-0 bg-black/55` 대응).
