@@ -156,6 +156,14 @@ pub(super) struct SegmentStyle<'a> {
     pub(super) palette: &'a ui::Palette,
 }
 
+#[derive(Clone, Copy)]
+struct BotHeaderTasks {
+    open: usize,
+    needs_you: usize,
+    drawer_open: bool,
+    compact: bool,
+}
+
 impl Shell {
     pub(crate) fn open_chat_markdown_link(
         &mut self,
@@ -4056,12 +4064,16 @@ impl Shell {
         pane: super::super::PaneId,
         bot_id: krill_proto::bots::BotId,
         can_close_pane: bool,
-        task_counts: (usize, usize),
-        drawer_open: bool,
+        tasks: BotHeaderTasks,
         palette: &ui::Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (open_items_count, needs_you_count) = task_counts;
+        let BotHeaderTasks {
+            open: open_items_count,
+            needs_you: needs_you_count,
+            drawer_open,
+            compact,
+        } = tasks;
         let settings_bot = bot_id;
         let muted_fg = palette.muted_foreground;
         let tasks_label = if needs_you_count > 0 {
@@ -4081,6 +4093,17 @@ impl Shell {
         } else {
             krill_bots_ui::bots::i18n::BOT_HEADER_TASKS.get().to_owned()
         };
+        let tasks_display = if !compact {
+            tasks_label.clone()
+        } else if needs_you_count > 0 {
+            format!("{open_items_count} · {needs_you_count}")
+        } else if open_items_count > 0 {
+            open_items_count.to_string()
+        } else {
+            String::new()
+        };
+        let tasks_tip: SharedString = tasks_label.clone().into();
+        let tasks_tip_id = format!("chat-bot-items-{}", pane.get());
         let (btn_bg, btn_border, btn_fg) = if needs_you_count > 0 {
             (
                 palette.agent_question.opacity(0.16),
@@ -4124,7 +4147,14 @@ impl Shell {
                     .flex_none()
                     .text_color(btn_fg),
             )
-            .child(div().whitespace_nowrap().child(tasks_label))
+            .when(!tasks_display.is_empty(), |d| {
+                d.child(div().whitespace_nowrap().child(tasks_display))
+            })
+            .when(compact, |d| {
+                d.tooltip(move |w, cx| {
+                    ui::tooltip_view(tasks_tip_id.clone(), tasks_tip.clone(), w, cx)
+                })
+            })
             .child(
                 div()
                     .debug_selector(|| "bot-header-tasks-btn".into())
@@ -6944,12 +6974,22 @@ impl Shell {
                     && self.layout.focused() == Some(pane)
                     && self.bot_ui.panel.tab == super::super::bot_panel::BotPanelTab::Home
                     && self.bot_ui.panel.settings.is_none();
+                let compact_top_controls = window.viewport_size().width <= gpui::px(460.)
+                    || self
+                        .chat
+                        .pane_widths
+                        .get(&pane)
+                        .is_some_and(|w| *w <= gpui::px(460.));
                 Self::render_bot_chat_top_controls(
                     pane,
                     bot_id,
                     can_close_pane,
-                    (open_items_count, needs_you_count),
-                    drawer_open,
+                    BotHeaderTasks {
+                        open: open_items_count,
+                        needs_you: needs_you_count,
+                        drawer_open,
+                        compact: compact_top_controls,
+                    },
                     palette,
                     cx,
                 )
@@ -7335,7 +7375,7 @@ impl Shell {
                     })
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .overflow_hidden()
                     .gap_2()
                     // Both groups of buttons keep their width, so only the banner gives way.
                     .child(

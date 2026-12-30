@@ -7048,62 +7048,79 @@ fn bot_model_chips_stay_put_when_the_transcript_restarts(cx: &mut TestAppContext
 fn bot_header_keeps_its_name_clear_of_the_buttons(cx: &mut TestAppContext) {
     let sid = SessionId(949);
     let (shell, cx) = structured_turn(cx, "bot-header-room", sid, &[], |snap| snap.working = false);
-    let mut shown = |name: &str, (open, need_you): (usize, usize), width: f32| {
-        shell.update(cx, |s, cx| {
-            let bot = &mut s.sidebar_bots[0];
-            bot.name = name.into();
-            bot.items_open = open;
-            bot.items_need_you = need_you;
-            let log = s.chat.logs.get_mut(&local_key(sid)).unwrap();
-            log.meta.context_percent = Some(42);
-            cx.notify();
-        });
-        cx.simulate_resize(size(px(width), px(720.)));
-        cx.run_until_parked();
-        let [sidebar, mode, banner, tasks, panel] = [
-            "toggle-sidebar",
-            "chat-detail-mode",
-            "chat-bot-home-banner",
-            "bot-header-tasks-btn",
-            "toggle-panel",
-        ]
-        .map(|id| cx.debug_bounds(id).expect(id));
-        let case = format!("{name:?} {open}/{need_you} at {width}px");
-        assert!(mode.right() <= banner.left(), "{case}: {mode:?} {banner:?}");
-        assert!(
-            banner.right() <= tasks.left(),
-            "{case}: {banner:?} {tasks:?}"
-        );
-        assert!(
-            sidebar.left() >= krill_app_core::ui::TRAFFIC_LIGHT_PAD && panel.right() <= px(width),
-            "{case}: {sidebar:?} {panel:?}"
-        );
-        ["bot-header-status", "bot-header-context"].map(|id| {
-            let part = cx.debug_bounds(id).expect(id);
-            // What does not fit wraps below the name, out of sight.
-            let on = part.top() < banner.bottom();
-            assert!(!on || part.right() <= tasks.left(), "{case}: {id} {part:?}");
-            on
-        })
-    };
-    assert_eq!(shown("Shop", (0, 0), 1200.), [true, true]);
-    let crowded = [1200., 760., 640., 560., 480., 400.]
-        .map(|width| shown("Weekly storefront report assistant", (12, 3), width));
-    assert!(crowded.iter().all(|[status, context]| *status || !context));
-    assert_eq!(crowded[0], [true, true]);
-    assert_eq!(crowded[5], [false, false]);
+    let prev_lang = krill_app_core::i18n::language();
+    for lang in [
+        krill_app_core::i18n::Language::En,
+        krill_app_core::i18n::Language::Ko,
+    ] {
+        cx.update(|_, cx| krill_app_core::i18n::set_language(lang, cx));
+        let mut shown = |name: &str, (open, need_you): (usize, usize), width: f32| {
+            shell.update(cx, |s, cx| {
+                let bot = &mut s.sidebar_bots[0];
+                bot.name = name.into();
+                bot.items_open = open;
+                bot.items_need_you = need_you;
+                let log = s.chat.logs.get_mut(&local_key(sid)).unwrap();
+                log.meta.context_percent = Some(42);
+                cx.notify();
+            });
+            cx.simulate_resize(size(px(width), px(720.)));
+            cx.run_until_parked();
+            let [sidebar, mode, banner, tasks, panel] = [
+                "toggle-sidebar",
+                "chat-detail-mode",
+                "chat-bot-home-banner",
+                "bot-header-tasks-btn",
+                "toggle-panel",
+            ]
+            .map(|id| cx.debug_bounds(id).expect(id));
+            let case = format!("{lang:?} {name:?} {open}/{need_you} at {width}px");
+            assert!(mode.right() <= banner.left(), "{case}: {mode:?} {banner:?}");
+            assert!(
+                banner.right() <= tasks.left(),
+                "{case}: {banner:?} {tasks:?}"
+            );
+            assert!(
+                sidebar.left() >= krill_app_core::ui::TRAFFIC_LIGHT_PAD
+                    && panel.right() <= px(width),
+                "{case}: {sidebar:?} {panel:?}"
+            );
+            ["bot-header-status", "bot-header-context"].map(|id| {
+                let part = cx.debug_bounds(id).expect(id);
+                // What does not fit wraps below the name, out of sight.
+                let on = part.top() < banner.bottom();
+                assert!(!on || part.right() <= tasks.left(), "{case}: {id} {part:?}");
+                on
+            })
+        };
+        assert_eq!(shown("Shop", (0, 0), 1200.), [true, true]);
+        let crowded = [1200., 760., 640., 560., 480., 400.]
+            .map(|width| shown("Weekly storefront report assistant", (12, 3), width));
+        assert!(crowded.iter().all(|[status, context]| *status || !context));
+        assert_eq!(crowded[0], [true, true]);
+        assert_eq!(crowded[5], [false, false]);
 
-    // Even cut down to its avatar, the pill says whose it is.
-    let pill = cx.debug_bounds("chat-bot-home-banner").unwrap();
-    cx.simulate_mouse_move(pill.center(), None, gpui::Modifiers::default());
-    cx.executor().advance_clock(Duration::from_millis(600));
-    cx.run_until_parked();
-    assert!(
-        cx.debug_bounds(
-            "tooltip-text:chat-bot-home-banner:Weekly storefront report assistant 페이지 열기"
-        )
-        .is_some()
-    );
+        // Even cut down to its avatar, the pill says whose it is.
+        let pill = cx.debug_bounds("chat-bot-home-banner").unwrap();
+        cx.simulate_mouse_move(pill.center(), None, gpui::Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        let expected_tip = match lang {
+            krill_app_core::i18n::Language::En => {
+                "tooltip-text:chat-bot-home-banner:Open Weekly storefront report assistant's page"
+            }
+            krill_app_core::i18n::Language::Ko => {
+                "tooltip-text:chat-bot-home-banner:Weekly storefront report assistant 페이지 열기"
+            }
+        };
+        assert!(
+            cx.debug_bounds(expected_tip).is_some(),
+            "{lang:?}: {expected_tip}"
+        );
+        cx.simulate_mouse_move(point(px(0.), px(0.)), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+    cx.update(|_, cx| krill_app_core::i18n::set_language(prev_lang, cx));
 }
 
 /// The reported pile-up: one live turn showed "Working for 11s", "Activity", "Preparing the
