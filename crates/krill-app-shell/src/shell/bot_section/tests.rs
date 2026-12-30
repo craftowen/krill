@@ -6857,3 +6857,178 @@ fn header_tasks_button_shows_needs_you_badge_toggles_drawer_and_workroom_detail(
         "clicking tasks button while open on Home/Items must toggle drawer closed"
     );
 }
+
+#[gpui::test]
+fn many_local_and_remote_bot_rows_keep_natural_height_without_overlap(cx: &mut TestAppContext) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotGroupChat, BotGroupReplyAudience, BotGroupSummary};
+
+    let (view, cx) = open(cx, state_path("bot-sidebar-no-compression"));
+    // Realistic laptop window height so bots-section max_h(40%) (~288px) forces scrolling.
+    cx.simulate_resize(gpui::size(px(1280.), px(720.)));
+    let remote_host = HostId::Remote("studio-remote".to_owned());
+    let mut local_bots = Vec::new();
+    let mut remote_bots = Vec::new();
+    let mut all_sessions = Vec::new();
+    for i in 0..10usize {
+        let sid = 100 + i as u64;
+        let mut s = chat(&format!("local-{i}"), sid, "");
+        s.last_message = Some(format!("최근 활동 요약 메시지 {i}"));
+        s.last_activity_at_ms = 1_700_000_000_000 + i as u64 * 1_000;
+        let b = bot(
+            &format!("local-{i}"),
+            &format!("로컬 봇 {i}"),
+            "Local helper",
+            vec![s],
+        );
+        local_bots.push(b);
+        all_sessions.push(session(sid, AgentState::Done, Some("Idle"), None));
+    }
+    for i in 0..8usize {
+        let sid = 200 + i as u64;
+        let mut s = chat(&format!("remote-{i}"), sid, "");
+        s.last_message = Some(format!("원격 호스트에서 작업 중 {i}"));
+        s.last_activity_at_ms = 1_700_000_000_000 + i as u64 * 1_000;
+        let mut b = bot(
+            &format!("remote-{i}"),
+            &format!("원격 봇 이름이 긴 항목 {i}"),
+            "Remote helper",
+            vec![s],
+        );
+        b.host = remote_host.clone();
+        remote_bots.push(b);
+    }
+    let group = BotGroupChat {
+        id: "grp-many".to_owned(),
+        name: "Many Bots Group".to_owned(),
+        bot_ids: vec![
+            BotId::new("local-0").unwrap(),
+            BotId::new("local-1").unwrap(),
+        ],
+        description: "Group description".to_owned(),
+        created_at_ms: 1_700_000_000_010,
+        updated_at_ms: 1_700_000_000_010,
+    };
+    let group_summary = BotGroupSummary {
+        group,
+        reply_audience: BotGroupReplyAudience::Mentions,
+        threads: Vec::new(),
+        latest_message: None,
+        active_turns: Vec::new(),
+    };
+    let snapshot = sidebar::Snapshot {
+        sessions: all_sessions,
+        trees: std::collections::BTreeMap::new(),
+    };
+    let folder = krill_proto::bots::BotFolder {
+        id: "fld-many".to_owned(),
+        name: "Folder A".to_owned(),
+        color: None,
+        collapsed: false,
+        bot_ids: vec![
+            BotId::new("local-0").unwrap(),
+            BotId::new("local-1").unwrap(),
+        ],
+        group_ids: Vec::new(),
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+    };
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(Memory(snapshot)), cx);
+            });
+            s.apply_sidebar_state(0, local_bots, vec![group_summary], cx);
+            s.bot_ui.hosts.entry(HostId::Local).or_default().folders = vec![folder];
+            s.apply_sidebar_bots_for_host(&remote_host, 1, remote_bots, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let section = cx
+        .debug_bounds("bots-section")
+        .expect("bots-section bounds");
+    assert!(
+        section.size.height <= px(720. * 0.4 + 2.),
+        "bots-section must stay capped at 40% height, got {:?}",
+        section.size.height
+    );
+
+    let mut rows: Vec<(String, gpui::Bounds<gpui::Pixels>)> = Vec::new();
+    let folder_bounds = cx
+        .debug_bounds("bot-folder-row-fld-many")
+        .expect("folder header bounds");
+    assert!(
+        folder_bounds.size.height >= px(24.),
+        "folder row compressed: {:?}",
+        folder_bounds.size.height
+    );
+    rows.push(("bot-folder-row-fld-many".to_owned(), folder_bounds));
+
+    let local_sels = [
+        "bot-row-local-0",
+        "bot-row-local-1",
+        "bot-row-local-2",
+        "bot-row-local-3",
+        "bot-row-local-4",
+        "bot-row-local-5",
+        "bot-row-local-6",
+        "bot-row-local-7",
+        "bot-row-local-8",
+        "bot-row-local-9",
+    ];
+    for sel in local_sels {
+        let b = cx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("missing {sel}"));
+        assert!(
+            b.size.height >= px(42.),
+            "local bot row {sel} vertically compressed: {:?}",
+            b.size.height
+        );
+        rows.push((sel.to_owned(), b));
+    }
+    let remote_sels = [
+        "bot-row-remote-0",
+        "bot-row-remote-1",
+        "bot-row-remote-2",
+        "bot-row-remote-3",
+        "bot-row-remote-4",
+        "bot-row-remote-5",
+        "bot-row-remote-6",
+        "bot-row-remote-7",
+    ];
+    for sel in remote_sels {
+        let b = cx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("missing {sel}"));
+        assert!(
+            b.size.height >= px(52.),
+            "remote bot row {sel} (3 lines) vertically compressed: {:?}",
+            b.size.height
+        );
+        rows.push((sel.to_owned(), b));
+    }
+    let grp_bounds = cx
+        .debug_bounds("bot-group-row-grp-many")
+        .expect("group row bounds");
+    assert!(
+        grp_bounds.size.height >= px(42.),
+        "group row compressed: {:?}",
+        grp_bounds.size.height
+    );
+    rows.push(("bot-group-row-grp-many".to_owned(), grp_bounds));
+
+    rows.sort_by(|a, b| a.1.top().partial_cmp(&b.1.top()).unwrap());
+    for pair in rows.windows(2) {
+        let (prev_id, prev) = &pair[0];
+        let (curr_id, curr) = &pair[1];
+        assert!(
+            prev.bottom() <= curr.top() + px(0.5),
+            "sidebar rows overlap: {prev_id} bottom={:?} > {curr_id} top={:?}",
+            prev.bottom(),
+            curr.top()
+        );
+    }
+}

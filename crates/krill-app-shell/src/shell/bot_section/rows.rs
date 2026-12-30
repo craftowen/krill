@@ -940,6 +940,7 @@ impl Shell {
                     div()
                         .id("bots-filter-empty")
                         .debug_selector(|| "bots-filter-empty".into())
+                        .flex_shrink_0()
                         .px_4()
                         .py_1()
                         .flex()
@@ -968,6 +969,7 @@ impl Shell {
                     div()
                         .id("bots-all-hidden")
                         .debug_selector(|| "bots-all-hidden".into())
+                        .flex_shrink_0()
                         .px_4()
                         .text_size(ui::TEXT_SM)
                         .text_color(p.muted_foreground)
@@ -979,15 +981,23 @@ impl Shell {
             let sf = &self.sidebar_folders[af.index];
             let mut folder_block = div()
                 .w_full()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(self.render_folder_row(sf, af, p, cx));
             if !af.collapsed {
-                let mut members = div().pl_2().flex().flex_col().gap_0p5();
+                let mut members = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pl_2()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5();
                 if af.entries.is_empty() {
                     members = members.child(
                         div()
+                            .flex_shrink_0()
                             .px_2()
                             .py_0p5()
                             .text_size(ui::TEXT_2XS)
@@ -1166,6 +1176,7 @@ impl Shell {
             .focus_visible(|d| d.border_color(p.ring))
             .aria_label(bot.name.clone())
             // Orca workspace card surface: `ml-1 pr-1.5 rounded-lg (8px) border`, `pt/pb/pl-1.25`.
+            .flex_shrink_0()
             .ml_1()
             .pl(px(5.))
             .pr_1p5()
@@ -1238,6 +1249,7 @@ impl Shell {
                             .justify_center()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .min_w_0()
                                     .items_center()
@@ -1270,6 +1282,7 @@ impl Shell {
                             .when_some(remote_host_badge, |d, badge| {
                                 d.child(
                                     div()
+                                        .flex_shrink_0()
                                         .min_w_0()
                                         .mt(px(1.))
                                         .flex()
@@ -1394,6 +1407,7 @@ impl Shell {
         };
         Some(
             div()
+                .flex_shrink_0()
                 .flex()
                 .min_w_0()
                 .items_center()

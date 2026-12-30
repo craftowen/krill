@@ -1299,7 +1299,9 @@ impl BotChatJournal {
                 .map_err(sql_err)?
             };
 
-            let preview = single_line_preview(text);
+            let preview = (!text.trim_start().starts_with("[Krill orchestration]"))
+                .then(|| single_line_preview(text))
+                .flatten();
             let is_user_or_assistant = matches!(
                 item.kind,
                 JournalItemKind::User | JournalItemKind::Assistant
