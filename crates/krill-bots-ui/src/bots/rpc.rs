@@ -521,6 +521,7 @@ fn is_transient_stream_error(err: &io::Error) -> bool {
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
             | io::ErrorKind::TimedOut
             | io::ErrorKind::WouldBlock
     )
@@ -536,6 +537,7 @@ fn is_dead_stream_error(err: &io::Error) -> bool {
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
     )
 }
 
@@ -3217,11 +3219,46 @@ mod tests {
             }],
         )
         .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(
+            is_dead_stream_error(&err),
+            "expected dead-stream error for DeleteBot, got {err:?}"
+        );
         assert_eq!(accepts_mut.load(Ordering::SeqCst), 1);
         mut_server.join().unwrap();
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn not_connected_counts_as_transient_and_dead_stream_error() {
+        // On macOS, a Unix domain socket closed by the peer right after handshake can surface
+        // as ENOTCONN (ErrorKind::NotConnected) instead of UnexpectedEof/ConnectionReset.
+        let not_connected = io::Error::from(io::ErrorKind::NotConnected);
+        assert!(is_transient_stream_error(&not_connected));
+        assert!(is_dead_stream_error(&not_connected));
+
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            let err = io::Error::from(kind);
+            assert!(is_transient_stream_error(&err), "{kind:?}");
+            assert!(is_dead_stream_error(&err), "{kind:?}");
+        }
+
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let err = io::Error::from(kind);
+            assert!(is_transient_stream_error(&err), "{kind:?}");
+            assert!(!is_dead_stream_error(&err), "{kind:?}");
+        }
+
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData] {
+            let err = io::Error::from(kind);
+            assert!(!is_transient_stream_error(&err), "{kind:?}");
+            assert!(!is_dead_stream_error(&err), "{kind:?}");
+        }
     }
 
     #[test]
