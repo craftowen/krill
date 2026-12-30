@@ -225,11 +225,8 @@ OWE-722(MK-159)의 `SetProvisioning`·`GetProvisioning`/`UsageReply::Provisionin
 `krill_proto::control`의 Request/Reply enum은 postcard 변형 순서가 곧 와이어 번호라 **끝에 추가만** 하고, 병렬 작업 중에는 지휘자가 변형 번호를 배정한다(2026-10-15 MK-045: Request 7·8, Reply 11·12).
 
 `krill_proto::bots`의 `BotRpcRequest`·`BotRpcResponse`도 같은 규칙이다. `FEAT_BOTS`와 `BOT_REQ`·`BOT_REPLY`를 그대로 쓰고 변형만 끝에 추가한다.
-
-| Bot RPC 변형 | 번호 | 방향·용도 |
-|---|---|---|
-| `BotRpcRequest::RerouteBotItem` | `124` | 클라→데몬 (소유자 전용). 라우터가 잘못 놓은 메시지를 옮긴다. `merge_into`는 병렬 작업을 `target_item_id` 항목에, 없으면 홈 채팅에 합친다. `split_parallel`은 그 항목이 마지막으로 받은 메시지를 별도 작업으로 뗀다 |
-| `BotRpcResponse::BotItemRerouted` | `57` | 데몬→클라. `rerouted = false`는 오류가 아니라 `reason`이 담긴 정상 응답이다 |
+- `BotRpcRequest::RerouteBotItem` (변형 번호 `124`, 클라→데몬, 소유자 전용): 라우터가 잘못 놓은 메시지를 옮긴다. `merge_into`는 병렬 작업을 `target_item_id` 항목에, 없으면 홈 채팅에 합친다. `split_parallel`은 그 항목이 마지막으로 받은 메시지를 별도 작업으로 뗀다.
+- `BotRpcResponse::BotItemRerouted` (변형 번호 `57`, 데몬→클라): `rerouted = false`는 오류가 아니라 `reason`이 담긴 정상 응답이다.
 
 구 데몬은 모르는 번호를 거절하므로 데스크톱은 그때 데몬 업데이트를 안내한다. 모바일은 같은 필드를 Workflow action `bots.item.reroute`로 보내고, 스냅샷의 `capabilities.bots_parallel`이 참일 때만 버튼을 보인다. 라우터가 항목에 넘긴 메시지와 항목의 답은 홈 대화의 `ChatItem` 행이다. `tool_name`은 `krill:item:`(`CHAT_ITEM_ROW_PREFIX`) 뒤에 `parallel`·`steer`·`queue`·`result` 중 하나이고 `tool_id`는 항목 uid다.
 
