@@ -4435,7 +4435,6 @@ catalog! {
         STALE_CONFIRM_WHY => ("봇에게 보내는 이유: “{reason}” 아무것도 지워지지 않습니다.", "Reason sent to the bot: “{reason}” Nothing is deleted."),
         CHAT => ("채팅", "Chat"),
         CHAT_FALLBACK => ("채팅", "Chat"),
-        SUB_WHERE => ("항목 {n} · {chat}", "Item {n} · {chat}"),
         ITEM_NAV => ("항목 {index}/{total}", "Item {index} of {total}"),
         PREV_ITEM => ("이전 항목", "Previous item"),
         NEXT_ITEM => ("다음 항목", "Next item"),

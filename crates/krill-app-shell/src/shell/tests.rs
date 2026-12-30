@@ -7986,6 +7986,48 @@ fn bot_page_right_sidebar_has_home_connectors_chats_and_files(cx: &mut TestAppCo
     );
     assert!(cx.debug_bounds("bot-chat-archive-badge").is_some());
     assert!(cx.debug_bounds("bot-chat-archive-back").is_some());
+    // This window has no daemon connection to read the chat over.
+    assert!(
+        cx.debug_bounds("bot-chat-archive-retry").is_some(),
+        "a chat that could not be read must offer a retry, not claim it has no messages"
+    );
+    // A prompt that is only a picture stays in the transcript, on its own or as a reply.
+    let shot = "/tmp/krill-paste/clipboard-1f2e.png";
+    let prompt = |text: String, file_path: &str| krill_proto::agent_history::ChatItem {
+        kind: krill_proto::agent_history::ChatItemKind::User,
+        text,
+        file_path: file_path.into(),
+        ..Default::default()
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.apply_chat_poll_for_host(
+                SessionId(78),
+                krill_app_core::hosts::HostId::Local,
+                krill_proto::agent_history::ChatPollSnapshot {
+                    items: vec![
+                        prompt(String::new(), shot),
+                        prompt(format!("> [답글: 화면]\n\n{shot}"), ""),
+                    ],
+                    next_offset: 2,
+                    bound: true,
+                    ..Default::default()
+                },
+                None,
+            );
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bot-chat-archive-retry").is_none());
+    for message in ["bot-chat-archive-msg-0", "bot-chat-archive-msg-1"] {
+        assert!(cx.debug_bounds(message).is_some(), "{message}");
+    }
+    let reply = cx.debug_bounds("bot-chat-archive-msg-1").unwrap();
+    let quote = cx
+        .debug_bounds("chat-reply-quote")
+        .expect("a picture-only reply reads as a quote, not as its raw header");
+    assert!(reply.contains(&quote.center()));
     assert!(
         !requests.lock().unwrap().iter().any(|r| matches!(
             r,

@@ -2523,6 +2523,121 @@ fn home_item_steps_shows_its_chat_and_steps_several_questions(cx: &mut TestAppCo
     vcx.update(|_, cx| assert_eq!(view.read(cx).items.open_uid.as_deref(), Some("b")));
 }
 
+/// The desktop used to show a linked worker as "Worker #disp-7 · session ended" and say nothing
+/// about what it changed; only the phone's workroom page did.
+#[gpui::test(iterations = 8)]
+fn open_item_shows_its_worker_and_changed_files(cx: &mut TestAppContext) {
+    use krill_proto::bots::{
+        BotItemLink, BotItemWorkroom, BotWorkroomDetails, BotWorkroomFileChange,
+    };
+
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "PR Bot"));
+    let mut linked = sample_item("bot-1", "a", 1, BotItemStatus::Working);
+    linked.links = vec![BotItemLink::Dispatch("disp-7".to_owned())];
+    let mut plain = sample_item("bot-1", "b", 2, BotItemStatus::Working);
+    plain.links.clear();
+    let worker = "desktop-chat-ux-audit-with-a-long-name";
+    let mut named = sample_item("bot-1", "c", 3, BotItemStatus::Working);
+    named.links = vec![BotItemLink::Dispatch(worker.to_owned())];
+    mock.items.extend([linked.clone(), plain, named]);
+    let file = |path: &str, added, removed| BotWorkroomFileChange {
+        path: path.to_owned(),
+        status: "M".to_owned(),
+        added,
+        removed,
+    };
+    let read = BotItemWorkroom {
+        item: linked,
+        workroom: BotWorkroomDetails {
+            dispatch_id: Some("disp-7".to_owned()),
+            worker_name: Some(worker.to_owned()),
+            worker_state: Some("active".to_owned()),
+            branch: Some("feat/desktop-chat-ux-audit-with-a-long-name".to_owned()),
+            changed_files: vec![
+                file("crates/krill-app-shell/src/shell/chat/view.rs", 10, 4),
+                file("README.md", 2, 0),
+            ],
+            total_added: 12,
+            total_removed: 4,
+            ..Default::default()
+        },
+    };
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (seen, inner) = (asked.clone(), make_mock_rpc(Arc::new(Mutex::new(mock))));
+    let rpc: BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::GetBotItemWorkroom { item_id } => {
+            seen.lock().unwrap().push(item_id.clone());
+            Ok(BotRpcResponse::BotItemWorkroom(Box::new(read.clone())))
+        }
+        req => inner(req),
+    });
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(280.), px(900.)));
+    vcx.run_until_parked();
+    let open = |vcx: &mut VisualTestContext, uid: &str| {
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&BotId::new("bot-1").unwrap(), DetailTab::Items, cx);
+                v.open_home_item(uid.to_owned(), cx);
+            });
+        });
+        vcx.run_until_parked();
+    };
+
+    open(vcx, "a");
+    let card = vcx
+        .debug_bounds("bot-item-workroom")
+        .expect("the linked worker shows on the item");
+    for part in ["bot-item-workroom-state", "bot-item-workroom-files"] {
+        let part = vcx.debug_bounds(part).unwrap();
+        assert!(
+            part.left() >= card.left() && part.right() <= card.right(),
+            "long names must not push {part:?} out of {card:?}"
+        );
+    }
+    assert!(
+        vcx.debug_bounds("bot-item-link-chips").is_none(),
+        "the card stands for the worker's link"
+    );
+    assert!(vcx.debug_bounds("bot-item-workroom-file-0").is_none());
+    let files = vcx.debug_bounds("bot-item-workroom-files").unwrap();
+    vcx.simulate_click(files.center(), Modifiers::default());
+    vcx.run_until_parked();
+    for part in ["bot-item-workroom-file-0", "bot-item-workroom-file-1"] {
+        assert!(vcx.debug_bounds(part).is_some(), "{part}");
+    }
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["a"],
+        "one read per item version, not one per frame"
+    );
+
+    open(vcx, "b");
+    assert!(vcx.debug_bounds("bot-item-pane").is_some());
+    assert!(vcx.debug_bounds("bot-item-workroom").is_none());
+    assert_eq!(asked.lock().unwrap().len(), 1, "no worker, nothing to read");
+
+    // Stepping on before the first answer is in: the two may arrive in either order.
+    vcx.update(|window, cx| {
+        for uid in ["c", "a"] {
+            view.update(cx, |v, cx| v.open_home_item(uid.to_owned(), cx));
+            window.draw(cx).clear(cx);
+        }
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("bot-item-workroom").is_some(),
+        "a late answer for the item left behind must not take the open item's card"
+    );
+    assert!(vcx.debug_bounds("bot-item-link-chips").is_none());
+    assert_eq!(asked.lock().unwrap().len(), 3, "both were read again");
+}
+
 use crate::i18n::catalog::bots as text;
 
 /// Orca's settings view: each root row opens its own page, the crumb names it, Back returns to

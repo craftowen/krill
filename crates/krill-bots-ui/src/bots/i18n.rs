@@ -69,6 +69,17 @@ pub(super) const RUNTIME_SESSION_RESET_NOTICE: BotCopy = BotCopy {
     en: "Linked project changed; the active bot session was reset and will start with the new settings on the next message.",
 };
 
+/// The open item's workroom card, before its worker changed anything.
+pub const WORKROOM_NO_CHANGES: BotCopy = BotCopy {
+    ko: "변경된 파일 없음",
+    en: "No files changed",
+};
+
+pub const WORKROOM_MORE_FILES: BotCopy = BotCopy {
+    ko: "파일 {n}개 더",
+    en: "{n} more files",
+};
+
 pub const ARCHIVE_CHATS_HEADING: BotCopy = BotCopy {
     ko: "지난 채팅 아카이브",
     en: "Past chat archive",

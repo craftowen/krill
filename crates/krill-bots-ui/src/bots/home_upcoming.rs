@@ -594,6 +594,11 @@ impl View {
                     .timer(std::time::Duration::from_secs(60))
                     .await;
                 let tick = this.update(cx, |this, cx| {
+                    // The open item's worker keeps changing files between item events.
+                    if this.items.open_uid.is_some() {
+                        this.items.workroom_asked = None;
+                        cx.notify();
+                    }
                     if this.group_panel.active {
                         // Group panel has no single-bot `GetBotUpcoming`, but needs minute
                         // ticks so expired snoozes leave `Group::Snoozed` (`BOT-37`) and newly

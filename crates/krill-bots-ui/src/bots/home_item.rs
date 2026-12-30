@@ -626,6 +626,7 @@ impl View {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         self.ensure_per_item_inputs(&item.uid, window, cx);
+        self.sync_workroom(item, cx);
         // Orca `#47076`: keep an asking comment expanded even after it is answered.
         if let Some(ask) = waiting_question_with_skipped(item, &self.items.skipped_asks)
             && self.items.asked_here.insert(ask.id)
@@ -633,20 +634,11 @@ impl View {
             self.items.open_comments.insert(ask.id);
         }
         let now = now_unix_ms();
-        let (badge_tone, badge_label) = match item.status {
-            BotItemStatus::Planned => (ui::BadgeTone::Muted, text::STATUS_PLANNED.get()),
-            BotItemStatus::Working => (ui::BadgeTone::Accent, text::STATUS_WORKING.get()),
-            BotItemStatus::Waiting => (ui::BadgeTone::Muted, text::STATUS_WAITING.get()),
-            BotItemStatus::NeedsYou => (ui::BadgeTone::Warning, text::STATUS_NEEDS_YOU.get()),
-            BotItemStatus::Done => (ui::BadgeTone::Success, text::STATUS_DONE.get()),
-            BotItemStatus::Canceled => (ui::BadgeTone::Destructive, text::STATUS_CANCELED.get()),
-        };
         let back_label = if self.group_panel.active {
             text::GRP_BACK_ITEMS.get()
         } else {
             super::i18n::BOT_ITEM_BACK_TO_LIST.get()
         };
-        let header_title_short = format!("#{} {}", item.number, item.title);
         let close_drawer_btn = (self.mode == super::Mode::Panel).then(|| {
             Button::new("bot-item-close")
                 .debug_selector(|| "bot-item-close".into())
@@ -672,43 +664,18 @@ impl View {
             .pb_1p5()
             .border_b_1()
             .border_color(p.border.opacity(0.6))
+            // Only the way out: the header below names the item and holds its status.
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("bot-item-back")
-                            .debug_selector(|| "bot-item-back".into())
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::ArrowLeft).size(px(14.)))
-                            .label(back_label)
-                            .text_color(p.muted_foreground)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_home_item(cx))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(ui::TEXT_XS)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.foreground)
-                            .child(header_title_short),
-                    ),
+                Button::new("bot-item-back")
+                    .debug_selector(|| "bot-item-back".into())
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::ArrowLeft).size(px(14.)))
+                    .label(back_label)
+                    .text_color(p.muted_foreground)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_home_item(cx))),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(ui::badge(p, badge_tone, badge_label))
-                    .children(close_drawer_btn),
-            );
+            .children(close_drawer_btn);
         let mut content = div().flex().flex_col().gap_4().px(px(14.)).pt_3();
         if let Some(desc) = item.description.as_ref().filter(|d| !d.trim().is_empty()) {
             content = content.child(self.render_description(bot, desc, p, cx));
@@ -739,6 +706,7 @@ impl View {
             );
         }
         content = content.child(self.render_item_fields(bot, item, p, cx));
+        content = content.children(self.render_workroom(item, p, cx));
         content = content.child(self.render_activity(bot, item, now, p, cx));
         // ITEM-2: a NeedsYou item with no structured question gets a decision card between
         // Activity and the comment box.
@@ -916,7 +884,8 @@ impl View {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(item_status_icon(item, self.item_live(item), false, p, cx))
+                    // Still: the worker's own chip below is what spins while it runs.
+                    .child(item_status_icon(item, false, false, p, cx))
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
@@ -1028,19 +997,8 @@ impl View {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .justify_between()
                     .child(div().flex_none().ml(px(-6.)).child(status_menu))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(ui::TEXT_XS)
-                            .text_color(p.muted_foreground)
-                            .child(hm::SUB_WHERE.format(&[
-                                ("n", &item.number.to_string()),
-                                ("chat", &self.item_chat(bot, item).title),
-                            ])),
-                    )
                     .child(
                         div()
                             .flex_none()
@@ -1080,10 +1038,7 @@ impl View {
                     ),
             );
         }
-        if !item.links.is_empty() {
-            header = header.child(self.render_link_chips(bot, item, p, cx));
-        }
-        header
+        header.children(self.render_link_chips(bot, item, p, cx))
     }
 
     fn render_description(

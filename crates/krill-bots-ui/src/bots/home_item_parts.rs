@@ -1,6 +1,6 @@
 // Adapted from Orca (Copyright (c) 2026 Lovecast Inc., MIT License).
-//! Parts of Home's open item: its chat (`BotItemView`'s Chat row and the header's "Item N · chat"),
-//! the previous / next stepper and chords (`BotItemStepper`, `use-bot-item-chords`), link chips
+//! Parts of Home's open item: its chat (`BotItemView`'s Chat row), its worker's state and changed
+//! files, the previous / next stepper and chords (`BotItemStepper`, `use-bot-item-chords`), link chips
 //! with their PR and worker state (`BotItemLinkChips`), Markdown text (`BotItemMarkdown`), the
 //! Activity's field changes and worker lines (`BotItemActivityList`), an ask of several questions
 //! one line at a time (`BotItemQuestionStep`), and the comment box's Replying to, attachments and
@@ -22,7 +22,7 @@ use krill_proto::bots::{
 use super::home::grouped;
 use super::rpc::call_checked;
 use super::{OpenSession, View, now_unix_ms};
-use crate::i18n::catalog::bot_home as hm;
+use crate::i18n::catalog::{bot_home as hm, chat as ctext};
 use crate::ui;
 
 /// Events Activity shows before "Show earlier" (Orca reads a page of the newest).
@@ -596,7 +596,7 @@ impl View {
         item: &BotItem,
         p: &ui::Palette,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> Option<gpui::Div> {
         let session = |id: &str| {
             id.trim().parse::<u64>().ok().and_then(|n| {
                 self.bot_sessions
@@ -608,7 +608,21 @@ impl View {
             BotItemLink::Dispatch(id) => session(id).is_none_or(|s| !(s.live && s.working)),
             _ => false,
         };
-        let mut links: Vec<(usize, &BotItemLink)> = item.links.iter().enumerate().collect();
+        // The workroom card stands for its worker, which a link names by dispatch or by name.
+        let shown = self.workroom_of(item);
+        let in_card = |id: &str| {
+            let id = Some(id.trim().trim_start_matches("dispatch:"));
+            shown.is_some_and(|w| id == w.dispatch_id.as_deref() || id == w.worker_name.as_deref())
+        };
+        let mut links: Vec<(usize, &BotItemLink)> = item
+            .links
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !matches!(l, BotItemLink::Dispatch(id) if in_card(id)))
+            .collect();
+        if links.is_empty() {
+            return None;
+        }
         links.sort_by_key(|(_, l)| settled(l));
         let expand_key = format!("links:{}", item.uid);
         let expanded = self.items.open_changes.contains(&expand_key);
@@ -667,6 +681,7 @@ impl View {
                     let (stop_bot, stop_sid) = (bot.id.clone(), sid);
                     card(format!("bot-item-link-{i}").into())
                         .when(running, |d| d.pr(px(4.)))
+                        .when(sid.is_none(), gpui::Styled::cursor_default)
                         .child(
                             div()
                                 .size(px(14.))
@@ -807,7 +822,257 @@ impl View {
                     })),
             );
         }
-        col
+        Some(col)
+    }
+
+    /// Reads the open item's workroom once per item version. A daemon too old to answer leaves
+    /// the section out.
+    pub(super) fn sync_workroom(&mut self, item: &BotItem, cx: &mut Context<Self>) {
+        let asked = (item.uid.clone(), item.version);
+        if self.items.workroom_asked.as_ref() == Some(&asked)
+            || !item
+                .links
+                .iter()
+                .any(|l| matches!(l, BotItemLink::Dispatch(_)))
+        {
+            return;
+        }
+        self.items.workroom_asked = Some(asked.clone());
+        let rpc = self.rpc.clone();
+        let (host, host_gen) = (self.host.clone(), self.host_gen);
+        cx.spawn(async move |this, cx| {
+            let req = BotRpcRequest::GetBotItemWorkroom {
+                item_id: asked.0.clone(),
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move { call_checked(&rpc, &req) })
+                .await;
+            let Ok(krill_proto::bots::BotRpcResponse::BotItemWorkroom(read)) = res else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                // Another item may have been opened, and answered, while this one was read.
+                if this.host_gen == host_gen
+                    && this.host == host
+                    && this.items.workroom_asked.as_ref() == Some(&asked)
+                {
+                    this.items.workroom = Some((asked.0, read.workroom));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The open item's workroom, once krilld knows the worker it links.
+    fn workroom_of(&self, item: &BotItem) -> Option<&krill_proto::bots::BotWorkroomDetails> {
+        let (uid, room) = self.items.workroom.as_ref()?;
+        (*uid == item.uid && room.worker_state.is_some()).then_some(room)
+    }
+
+    /// Who works on the item, where, and what changed so far: the desktop's view of the phone's
+    /// workroom page.
+    pub(super) fn render_workroom(
+        &self,
+        item: &BotItem,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        const SHOWN_FILES: usize = 100;
+        let room = self.workroom_of(item)?;
+        let (state, color) = match room.worker_state.as_deref()? {
+            "active" => (ctext::WORKER_STATE_RUNNING.get(), p.agent_working()),
+            "failed" => (ctext::WORKER_STATE_FAILED.get(), p.destructive),
+            "stopped" | "abandoned" => (ctext::WORKER_STATE_STOPPED.get(), p.muted_foreground),
+            _ => (ctext::WORKER_STATE_DONE.get(), p.success),
+        };
+        let name = room
+            .worker_name
+            .clone()
+            .or_else(|| room.dispatch_id.clone())
+            .unwrap_or_default();
+        let key = format!("workroom:{}", item.uid);
+        let open = self.items.open_changes.contains(&key);
+        let files = &room.changed_files;
+        let counts = |added: u64, removed: u64| {
+            div()
+                .flex_none()
+                .flex()
+                .gap_1p5()
+                .font_family(ui::FONT_MONO)
+                .when(added > 0, |d| {
+                    d.child(div().text_color(p.success).child(format!("+{added}")))
+                })
+                .when(removed > 0, |d| {
+                    d.child(div().text_color(p.destructive).child(format!("-{removed}")))
+                })
+        };
+        let line = || div().min_w_0().flex().items_center().gap_2();
+        let mark = |el: AnyElement| {
+            div()
+                .size(px(14.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(el)
+        };
+        let icon = |name: IconName| {
+            Icon::new(name)
+                .size(px(12.))
+                .text_color(p.muted_foreground)
+                .into_any_element()
+        };
+        let summary = match files.len() {
+            0 => super::i18n::WORKROOM_NO_CHANGES.get().to_owned(),
+            1 => ctext::TURN_DIFF_FILES_CHANGED_ONE.get().to_owned(),
+            n => ctext::TURN_DIFF_FILES_CHANGED_MANY.format(&[("n", &n.to_string())]),
+        };
+        Some(
+            div()
+                .debug_selector(|| "bot-item-workroom".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .rounded(ui::RADIUS_SM)
+                .bg(p.muted.opacity(0.75))
+                .px(px(10.))
+                .py_2()
+                .text_size(ui::TEXT_XS)
+                .text_color(p.foreground)
+                .child(
+                    line()
+                        .child(mark(
+                            div()
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(color)
+                                .into_any_element(),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "bot-item-workroom-state".into())
+                                .flex_none()
+                                .text_color(p.muted_foreground)
+                                .child(state),
+                        ),
+                )
+                .children(room.branch.clone().map(|branch| {
+                    line()
+                        .text_color(p.muted_foreground)
+                        .child(mark(
+                            ui::icons::svg_icon(
+                                ui::icons::GIT_BRANCH_SVG,
+                                ui::ICON_XS,
+                                p.muted_foreground,
+                            )
+                            .into_any_element(),
+                        ))
+                        .child(div().flex_1().min_w_0().truncate().child(branch))
+                }))
+                .child(
+                    line()
+                        .id("bot-item-workroom-files")
+                        .debug_selector(|| "bot-item-workroom-files".into())
+                        .when(files.is_empty(), |d| d.text_color(p.muted_foreground))
+                        .when(!files.is_empty(), |d| {
+                            d.role(gpui::Role::Button)
+                                .tab_index(0)
+                                .aria_expanded(open)
+                                .cursor_pointer()
+                                .rounded(ui::RADIUS_XS)
+                                .hover(|d| d.text_color(p.muted_foreground))
+                                .focus_visible(|d| d.text_color(p.muted_foreground))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.items.open_changes.remove(&key) {
+                                        this.items.open_changes.insert(key.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                        })
+                        .child(mark(icon(if files.is_empty() {
+                            IconName::File
+                        } else if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })))
+                        .child(div().flex_1().min_w_0().truncate().child(summary))
+                        .when(!files.is_empty(), |d| {
+                            d.child(counts(room.total_added, room.total_removed))
+                        }),
+                )
+                .when(open, |d| {
+                    d.children(
+                        files
+                            .iter()
+                            .take(SHOWN_FILES)
+                            .enumerate()
+                            .map(|(ix, file)| {
+                                let (dir, base) = file
+                                    .path
+                                    .rsplit_once('/')
+                                    .map_or(("", file.path.as_str()), |(dir, base)| (dir, base));
+                                let tip: SharedString = file.path.clone().into();
+                                line()
+                                    .id(("bot-item-workroom-file", ix))
+                                    .debug_selector(move || format!("bot-item-workroom-file-{ix}"))
+                                    .pl(px(22.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .max_w_full()
+                                                    .truncate()
+                                                    .child(base.to_owned()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(p.muted_foreground)
+                                                    .child(dir.to_owned()),
+                                            ),
+                                    )
+                                    .child(counts(file.added, file.removed))
+                                    .tooltip(move |w, cx| {
+                                        ui::tooltip_view(
+                                            "bot-item-workroom-file",
+                                            tip.clone(),
+                                            w,
+                                            cx,
+                                        )
+                                    })
+                            }),
+                    )
+                    .when(files.len() > SHOWN_FILES, |d| {
+                        d.child(
+                            div().pl(px(22.)).text_color(p.muted_foreground).child(
+                                super::i18n::WORKROOM_MORE_FILES
+                                    .get()
+                                    .replace("{n}", &(files.len() - SHOWN_FILES).to_string()),
+                            ),
+                        )
+                    })
+                }),
+        )
     }
 
     /// Stops a worker session from its chip.

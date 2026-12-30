@@ -13,12 +13,13 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_component::{Icon, IconName, Sizable as _};
 use krill_app_core::hosts::HostId;
-use krill_app_core::i18n::catalog::{bot_home as hm, bots as text};
+use krill_app_core::i18n::catalog::{bot_home as hm, bots as text, chat as ctext};
 use krill_app_core::ui;
 use krill_bots_ui::bots::{DetailTab, SidebarBot};
 use krill_proto::bots::{BotId, BotRpcRequest, BotSessionSummary};
 
 use super::Shell;
+use super::chat::selection_quote::{ActiveReplyTarget, render_reply_quote};
 
 /// Compact Chats threshold (Orca `@max-[240px]`): hides New chat text label and shortens badges.
 const COMPACT_CHATS_WIDTH: f32 = 240.;
@@ -26,16 +27,6 @@ const COMPACT_CHATS_WIDTH: f32 = 240.;
 const DEFAULT_CHAT_WORKERS: usize = 5;
 /// Default older chats shown after Home Chat before "Show N older" (Orca `BotChatsPanel`).
 const DEFAULT_OLDER_CHATS: usize = 8;
-
-fn format_worker_elapsed(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m {}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
-    }
-}
 
 fn chat_origin_icon(home: bool, link_id: Option<&str>, color: gpui::Hsla) -> AnyElement {
     if home {
@@ -1955,7 +1946,7 @@ impl Shell {
                 .filter(|&s| s > 0)
                 .unwrap_or(at_ms / 1000);
             (
-                format_worker_elapsed(now.saturating_sub(started_secs)),
+                super::chat::work_run::format_elapsed_secs(now.saturating_sub(started_secs)),
                 false,
             )
         } else {
@@ -2044,8 +2035,11 @@ impl Shell {
             cx.notify();
             return;
         }
+        let load_failed = krill_bots_ui::bots::i18n::ARCHIVE_LOAD_FAILED.get();
         let Some(call) = self.workflow_call_for_key(&key) else {
+            // The host is out of reach: that is not the same as a chat with nothing in it.
             self.bot_ui.panel.archived_chat_loading = None;
+            self.bot_ui.panel.archived_chat_error = Some((key, load_failed.to_owned()));
             cx.notify();
             return;
         };
@@ -2077,12 +2071,8 @@ impl Shell {
                         );
                     }
                     None => {
-                        this.bot_ui.panel.archived_chat_error = Some((
-                            key.clone(),
-                            krill_bots_ui::bots::i18n::ARCHIVE_LOAD_FAILED
-                                .get()
-                                .to_owned(),
-                        ));
+                        this.bot_ui.panel.archived_chat_error =
+                            Some((key.clone(), load_failed.to_owned()));
                     }
                 }
                 cx.notify();
@@ -2185,7 +2175,22 @@ impl Shell {
         } else if let Some(err) = load_error
             && items.is_empty()
         {
-            body = body.child(ui::error_banner(p, err));
+            let (host, bot_id) = (bot.host.clone(), bot.id.clone());
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::error_banner(p, err).flex_1().min_w(px(160.)))
+                    .child(
+                        ui::secondary("bot-chat-archive-retry", text::RETRY.get())
+                            .debug_selector(|| "bot-chat-archive-retry".into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_bot_chat_archive(&host, bot_id.clone(), session_id, cx);
+                            })),
+                    ),
+            );
         } else if items.is_empty() {
             body = body.child(
                 div()
@@ -2212,7 +2217,8 @@ impl Shell {
                             .child(div().flex_1().h_px().bg(p.border))
                             .child(
                                 div()
-                                    .flex_none()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(ui::TEXT_2XS)
                                     .text_color(p.muted_foreground)
                                     .child(label),
@@ -2221,8 +2227,22 @@ impl Shell {
                     );
                     continue;
                 }
-                let text_body = item.text.trim();
-                if text_body.is_empty() {
+                let Some(item) = super::chat::work_run::spoken_item(item) else {
+                    continue;
+                };
+                let (reply, words) = match ActiveReplyTarget::split(item.text.trim()) {
+                    Some((reply, words)) => (Some(reply), words),
+                    None => (None, item.text.trim()),
+                };
+                let images = match item.kind {
+                    krill_proto::agent_history::ChatItemKind::User => item
+                        .file_path
+                        .lines()
+                        .filter(|path| !path.trim().is_empty())
+                        .count(),
+                    _ => 0,
+                };
+                if words.is_empty() && reply.is_none() && images == 0 {
                     continue;
                 }
                 let (role_label, bg) = match item.kind {
@@ -2257,14 +2277,54 @@ impl Shell {
                                 .text_color(p.muted_foreground)
                                 .child(role_label.to_owned()),
                         )
-                        .child(
+                        .children(reply.map(|r| render_reply_quote(&r, p)))
+                        .children((!words.is_empty()).then(|| {
                             div()
                                 .w_full()
                                 .min_w_0()
                                 .text_size(ui::TEXT_SM)
                                 .text_color(p.sidebar_foreground)
-                                .child(text_body.to_owned()),
-                        ),
+                                .child({
+                                    let shell = cx.weak_entity();
+                                    let host = bot.host.clone();
+                                    gpui_component::text::TextView::markdown(
+                                        SharedString::from(format!(
+                                            "bot-chat-archive-md-{}-{idx}",
+                                            session_id.0
+                                        )),
+                                        words.to_owned(),
+                                    )
+                                    .scrollable(false)
+                                    .selectable(true)
+                                    .on_link_click(
+                                        move |url, event, _, cx| {
+                                            shell
+                                                .update(cx, |this, cx| {
+                                                    this.open_chat_markdown_link(
+                                                        None,
+                                                        host.clone(),
+                                                        None,
+                                                        url,
+                                                        event,
+                                                        cx,
+                                                    );
+                                                })
+                                                .ok();
+                                        },
+                                    )
+                                })
+                        }))
+                        .children((images > 0).then(|| {
+                            let label = if images == 1 {
+                                ctext::QUEUED_ATTACHMENT_ONE
+                            } else {
+                                ctext::QUEUED_ATTACHMENT_MANY
+                            };
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(p.muted_foreground)
+                                .child(label.format(&[("n", &images.to_string())]))
+                        })),
                 );
             }
         }

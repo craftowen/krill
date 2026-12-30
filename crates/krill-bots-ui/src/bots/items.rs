@@ -256,6 +256,10 @@ pub(super) struct ItemsState {
     pub(super) multi_picks: BTreeMap<(String, u64, usize), std::collections::BTreeSet<usize>>,
     /// Home: each bot session's agent state, from the shell (its waiting chats are asks).
     pub(super) session_states: BTreeMap<SessionId, krill_proto::control::AgentState>,
+    /// Home: the open item's worker, branch and changed files, as krilld last read them.
+    pub(super) workroom: Option<(String, krill_proto::bots::BotWorkroomDetails)>,
+    /// Home: the item version `workroom` was last asked for, so each change reads it once.
+    pub(super) workroom_asked: Option<(String, u64)>,
     /// Home: worker sessions currently being stopped via `StopBotSession` (prevents duplicate clicks).
     pub(super) stopping_sessions: std::collections::BTreeSet<SessionId>,
 }
