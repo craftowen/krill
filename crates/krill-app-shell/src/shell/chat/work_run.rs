@@ -578,7 +578,8 @@ pub(in crate::shell) fn divider_label(item: &ChatItem, kind: DividerKind) -> gpu
         DividerKind::HarnessSwitch => ctext::HARNESS_SWITCH_DEFAULT.get(),
         DividerKind::ContextRollover => krill_bots_ui::bots::i18n::DIVIDER_CONTEXT_ROLLOVER.get(),
     };
-    super::body::divider_display_text(&item.title, &item.text, fallback)
+    let label = super::body::divider_display_text(&item.title, &item.text, fallback);
+    krill_app_core::i18n::translate_daemon_notice(&label).map_or(label, Into::into)
 }
 
 /// Extracts `(label, optional_summary)` for a `krill:divider:context_rollover` row so the

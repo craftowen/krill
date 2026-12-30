@@ -2223,6 +2223,13 @@ impl BotRuntime {
             .and_then(|m| m.cwd.clone())
     }
 
+    /// Returns `true` once `session_id` has taken a prompt since it started or was last cleared.
+    pub(crate) fn has_last_prompt(&self, session_id: SessionId) -> bool {
+        lock(&self.inner.sessions)
+            .get(&session_id)
+            .is_some_and(|b| b.last_prompt.is_some())
+    }
+
     /// Returns basic binding metadata for upgrading a legacy binding into a journal session row.
     #[must_use]
     pub(crate) fn binding_snapshot_for_journal(

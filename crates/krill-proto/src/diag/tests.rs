@@ -232,3 +232,12 @@ fn panic_hook_writes_crash_log() {
     assert!(text.contains("backtrace:"), "{text}");
     fs::remove_dir_all(&state).ok();
 }
+
+#[test]
+fn redact_secrets_masks_credentials_and_leaves_home_paths() {
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    assert_eq!(
+        redact_secrets(&format!("{token} in /Users/someone/work")),
+        format!("{MASK} in /Users/someone/work")
+    );
+}
