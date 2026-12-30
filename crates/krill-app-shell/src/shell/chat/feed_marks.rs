@@ -10,6 +10,7 @@ use krill_proto::agent_history::{ChatItem, ChatItemKind};
 use krill_proto::bots::BotItemLink;
 
 use super::body::{ChatBodySegment, parse_chat_segments_uncached};
+use super::keywords::CHANGE_REFERENCE_PREFIX_WORDS;
 use super::work_run::{DisplayRow, NoteAction, NoteActor, item_epoch_ms};
 use crate::shell::agent_link::markdown_links;
 
@@ -275,10 +276,7 @@ fn counts_changes(before: &str) -> bool {
         .next()
         .unwrap_or_default()
         .to_lowercase();
-    matches!(
-        word.as_str(),
-        "pr" | "prs" | "pull" | "request" | "mr" | "issue" | "issues" | "이슈"
-    )
+    CHANGE_REFERENCE_PREFIX_WORDS.contains(&word.as_str())
 }
 
 /// Whether the number stands in the label of a link to the web: `[#79 title](https://…)`.
