@@ -217,7 +217,17 @@ impl SshOptions {
 
     /// 소켓 포워딩 터널(`Tunnel::start`)용 ssh 인자 목록.
     pub fn tunnel_args(&self, local: &Path, remote: &Path) -> Vec<String> {
-        let mut args = self.common_args(10);
+        let effective = effective_config(&self.destination, self.port);
+        self.tunnel_args_with_config(local, remote, effective.as_deref())
+    }
+
+    fn tunnel_args_with_config(
+        &self,
+        local: &Path,
+        remote: &Path,
+        effective: Option<&str>,
+    ) -> Vec<String> {
+        let mut args = self.common_args_with_config(10, effective);
         let forward = format!("{}:{}", local.display(), remote.display());
         args.extend([
             "-o".to_owned(),
@@ -241,7 +251,12 @@ impl SshOptions {
 
     /// 원격 `$HOME`·소켓 번들 조회([`remote_query`])용 ssh 인자 목록.
     pub fn remote_home_args(&self) -> Vec<String> {
-        let mut args = self.common_args(5);
+        let effective = effective_config(&self.destination, self.port);
+        self.remote_home_args_with_config(effective.as_deref())
+    }
+
+    fn remote_home_args_with_config(&self, effective: Option<&str>) -> Vec<String> {
+        let mut args = self.common_args_with_config(5, effective);
         args.extend([self.destination.clone(), remote_query()]);
         args
     }
@@ -256,7 +271,13 @@ impl SshOptions {
     /// 연결 테스트용 ssh 인자 목록.
     #[cfg(test)]
     pub fn test_args(&self) -> Vec<String> {
-        let mut args = self.common_args(4);
+        let effective = effective_config(&self.destination, self.port);
+        self.test_args_with_config(effective.as_deref())
+    }
+
+    #[cfg(test)]
+    fn test_args_with_config(&self, effective: Option<&str>) -> Vec<String> {
+        let mut args = self.common_args_with_config(4, effective);
         args.extend([
             self.destination.clone(),
             "uname -sr && ([ -x \"$HOME/.local/bin/krill\" ] || command -v krill >/dev/null 2>&1) && echo 'krill: ready' || echo 'krill: not installed'".to_owned(),
