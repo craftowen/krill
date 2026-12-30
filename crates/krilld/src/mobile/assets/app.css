@@ -1376,6 +1376,7 @@ html.ios-home-indicator:not(.keyboard-open) .workspaces:not(:has(>.tab-bar))>.wo
 .chat-bot-note-badge{font-size:calc(11px * var(--ui-scale,1));font-weight:600;padding:1px 6px;border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--muted-foreground);flex:none}
 .chat-bot-note-title{font-weight:500;color:var(--foreground);min-width:0;overflow-wrap:anywhere}
 .chat-bot-note-detail{min-width:0;overflow-wrap:anywhere}
+.chat-orch-mail-details>summary{list-style:none}.chat-orch-mail-details>summary::-webkit-details-marker{display:none}.chat-orch-mail-raw{margin:6px 0 0;padding-top:6px;border-top:1px solid var(--border);font-size:var(--font-meta);line-height:1.4;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted-foreground)}
 .chat-memory-note-body{display:flex;flex-direction:column;gap:3px;padding-top:6px;border-top:1px solid var(--border);margin-top:6px}
 .chat-memory-line{font-size:var(--font-meta);line-height:1.4;overflow-wrap:anywhere}
 .chat-memory-line.added{color:var(--status-connected,#22c55e)}

@@ -13351,6 +13351,61 @@ async function unboundEmptyAndVisibilityTransitions() {
     }
     console.log("PASS botMobileVariantAChatRegressions: context_rollover divider, swipe guards (<pre>/cancel/mouse), retry-safe banner, slash/line-number guards, readOnly block, #71 bots_workroom prompt contract");
   }
+  {
+    const singleWake = "[Krill orchestration] Unread worker mail for coordinator:\n- item #64 (봇 재시작 시 이전 대화 이어받기) | worker_done from fix-v060 | run=run-8488 dispatch=disp-8490 msg=msg-123 | summary: Done\nRead with: krill orchestration check --to coordinator --run 'run-8488' --unread --json";
+    const multiWake = "[Krill orchestration] Unread worker mail for coordinator:\n- item #64 (첫 작업) | question from w1 | run=r1 dispatch=d1 msg=m1 | summary: Q\n- item #65 (둘째 작업) | escalation from w2 | run=r1 dispatch=d2 msg=m2 | summary: E\nRead with: krill orchestration check --to coordinator --run 'r1' --unread --json";
+    const f = fixture({
+      botSession: true,
+      botId: "b-orch",
+      capabilities: { chat_tail: true, chat_composer: true, bots_workroom: true },
+      handler: async (req) =>
+        req.action === "chat_poll"
+          ? {
+              generation: "g-orch",
+              agent: "claude",
+              bound: true,
+              page_start: 0,
+              next_offset: 2,
+              items: [
+                { id: "o1", kind: "user", text: singleWake },
+                { id: "o2", kind: "user", text: multiWake },
+              ],
+            }
+          : { sent: true },
+    });
+    await flush();
+    const feedNodes = f.find("chat-feed").descendants();
+    const orchCards = feedNodes.filter((c) => c.tag === "article" && String(c.className || "").includes("chat-orch-mail"));
+    assert.equal(orchCards.length, 2, "both orchestration wake prompts must render as chat-orch-mail rows");
+    const userBubbles = feedNodes.filter((c) => String(c.className || "").includes("chat-user-bubble"));
+    assert.equal(userBubbles.length, 0, "orchestration wake prompts must never render as user bubbles");
+    const [firstDet, secondDet] = orchCards.map((c) => c.descendants().find((ch) => ch.tag === "details"));
+    assert(firstDet && !firstDet.open, "single orchestration row must default collapsed");
+    assert(secondDet && !secondDet.open, "multi orchestration row must default collapsed");
+    const s1 = firstDet.descendants().find((ch) => ch.tag === "summary").textContent;
+    const s2 = secondDet.descendants().find((ch) => ch.tag === "summary").textContent;
+    assert(s1.includes("#64") && s1.includes("봇 재시작 시 이전 대화 이어받기"), `unexpected single summary: ${s1}`);
+    assert(s2.includes("#64") && s2.includes("2"), `unexpected multi summary: ${s2}`);
+    for (const forbidden of ["run=", "dispatch=", "msg=", "Read with:", "[Krill orchestration]"]) {
+      assert(!s1.includes(forbidden), `single summary leaked ${forbidden}: ${s1}`);
+      assert(!s2.includes(forbidden), `multi summary leaked ${forbidden}: ${s2}`);
+    }
+    const rawPre = firstDet.descendants().find((ch) => ch.tag === "pre");
+    assert(rawPre && rawPre.textContent.includes("run-8488"), "expanded details must contain raw prompt text");
+    // Swipe reply must not activate on orchestration mail cards.
+    const mkEv = (type, props = {}, target = null) => {
+      const ev = new Event(type);
+      Object.assign(ev, props);
+      if (target) Object.defineProperty(ev, "target", { value: target });
+      return ev;
+    };
+    orchCards[0].dispatchEvent(mkEv("touchstart", { touches: [{ clientX: 200, clientY: 100 }] }, orchCards[0]));
+    orchCards[0].dispatchEvent(mkEv("touchmove", { touches: [{ clientX: 80, clientY: 100 }] }, orchCards[0]));
+    orchCards[0].dispatchEvent(mkEv("touchend", { touches: [] }, orchCards[0]));
+    assert.equal(f.find("chat-reply-banner").hidden, true, "swipe on orchestration mail row must not open reply banner");
+    f.dispose();
+    console.log("PASS orchestrationMailSystemRow: collapsed summary, no user bubble, no machine tokens, no swipe reply");
+  }
 }
 main().catch((error) => {
   console.error(error);

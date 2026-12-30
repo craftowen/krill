@@ -8835,6 +8835,25 @@ const m = trimmed.match(/^\[Owner answered item #(\d+)(?::\s*([^\]]*))?\]\s*(?:D
 if (!m) return null;
 return { item_num: m[1], title: (m[2] || "").trim(), text: (m[3] || "").trim() };
 }
+function parseOrchMail(text) {
+const raw = String(text || "").trim();
+if (!raw.startsWith("[Krill orchestration]")) return null;
+const items = [];
+for (const line of raw.split(/\r?\n/)) {
+const m = /^- item #(\d+)(?:\s*\((.+)\))?\s*\|\s*([a-z_]+)\s+from\s+([^|]+?)\s*(?:\||$)/i.exec(line.trim());
+if (m) items.push({ n: m[1], title: (m[2] || "").trim(), kind: m[3].toLowerCase(), from: m[4].trim() });
+}
+return { items, raw };
+}
+function orchMailSummary(info) {
+if (info.items.length > 1) return fmtT(t, "{0} worker updates · #{1} +{2} more", info.items.length, info.items[0].n, info.items.length - 1);
+if (info.items.length === 1) {
+const it = info.items[0],
+k = it.kind === "worker_done" ? "done" : it.kind === "question" ? "question" : it.kind === "escalation" ? "escalation" : it.kind === "decision_gate" ? "decision" : "update";
+return fmtT(t, "Worker update · {0} ({1})", it.title ? `#${it.n} ${it.title}` : `#${it.n}`, t(k));
+}
+return t("Worker notification");
+}
 function renderCard(item, key) {
 const dk = dividerKind(item);
 if (dk) {
@@ -8856,15 +8875,27 @@ divider.append(el("span", label, "chat-divider-label"));
 }
 return divider;
 }
-const fallbackDecision =
+const orchMail =
 item.kind === "user" && !userAttachmentPaths(item).length
+? parseOrchMail(item.text)
+: null;
+const fallbackDecision =
+!orchMail && item.kind === "user" && !userAttachmentPaths(item).length
 ? parseOwnerDecisionFallback(item.text)
 : null;
-const kind = fallbackDecision ? "bot_decision_answer" : item.kind || "assistant",
+const kind = orchMail ? "orch_mail" : fallbackDecision ? "bot_decision_answer" : item.kind || "assistant",
 card = el("article", undefined, `chat-card chat-${kind}`),
 richOpts = richOptsFor(key);
 codeButtonsByCard.set(key, []);
-if (kind === "bot_decision_answer") {
+if (kind === "orch_mail") {
+card.className = "chat-card chat-bot-note chat-orch-mail";
+const det = el("details", undefined, "chat-orch-mail-details"),
+sum = el("summary", undefined, "chat-bot-note-summary");
+sum.append(el("span", orchMailSummary(orchMail), "chat-orch-mail-label"));
+rememberDetails(det, `orch:${key}`);
+det.append(sum, el("pre", orchMail.raw, "chat-orch-mail-raw"));
+card.append(det);
+} else if (kind === "bot_decision_answer") {
 const info = fallbackDecision || item;
 card.className = "chat-card chat-bot-note chat-decision-notice";
 const row = el("div", undefined, "chat-bot-note-row");
