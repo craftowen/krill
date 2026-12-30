@@ -53,6 +53,8 @@ mod catalog;
 mod code_view;
 mod composer;
 mod decision_card;
+#[cfg(test)]
+mod direct_home_tests;
 mod feed_marks;
 mod images;
 mod inline_visual;
@@ -382,6 +384,8 @@ pub(crate) struct SessionChatLog {
     pub context_usage: Option<ContextUsageSnapshot>,
     /// Epoch milliseconds when the latest turn finished, used for the prompt cache countdown pill.
     pub last_turn_completed_at_ms: Option<u64>,
+    /// Since when a [direct Home](Shell::is_direct_bot_home) was seen with no turn running.
+    pub direct_idle_since_ms: Option<u64>,
 }
 
 impl SessionChatLog {
@@ -1663,6 +1667,8 @@ pub(crate) struct ChatState {
     pub(super) artifact_files: artifact_cards::ArtifactFiles,
     /// Redraws a bot's chat every minute while its cards say how long ago something happened.
     pub(super) work_clock: Option<Task<()>>,
+    /// Task rows whose message is being moved, or was, by item and the time it was said.
+    pub(super) task_moves: BTreeMap<(String, String), bot_work::TaskMove>,
     /// Each bot's SOUL.md first paragraph, the persona line its empty chat says (Orca).
     pub(super) bot_souls: BTreeMap<BotKey, String>,
     /// Offer IDs currently creating a bot, to prevent duplicate creation on double click.
@@ -3634,6 +3640,53 @@ impl Shell {
             .is_some_and(|s| krill_bots_ui::bots::is_ready_bot_session(s, None))
     }
 
+    /// A structured bot's Home. krilld itself places each message sent there: into the running
+    /// turn, into a work of its own or on its queue. So the app never holds one back for a turn.
+    pub(super) fn is_direct_bot_home(&self, key: &ChatKey) -> bool {
+        use krill_proto::bots::{BotEngineMode, BotSessionLifecycle};
+        self.chat_bot_session_summary(key).is_some_and(|session| {
+            let (engine, lifecycle) = self
+                .bot_chat_state(key)
+                .map_or((session.engine_mode, session.lifecycle), |state| {
+                    (state.engine_mode, state.lifecycle)
+                });
+            engine == BotEngineMode::Structured
+                && matches!(
+                    lifecycle,
+                    BotSessionLifecycle::AtRest | BotSessionLifecycle::Live
+                )
+                && krill_bots_ui::bots::rpc::is_home_chat_session(session)
+        }) && self.bot_rpc_on(&key.0).is_some()
+    }
+
+    /// Whether this message was sent to a [direct Home](Self::is_direct_bot_home) beside a turn
+    /// that runs or starts before it: its bubble stays below that turn instead of opening one.
+    pub(super) fn waits_below_turn(&self, key: &ChatKey, pending_id: u64) -> bool {
+        self.chat
+            .pending_origin_was_working
+            .contains(&(key.clone(), pending_id))
+            && self.is_direct_bot_home(key)
+    }
+
+    /// Whether this sent message starts the next turn, which its transcript does not show yet.
+    pub(super) fn opens_turn(&self, key: &ChatKey, pending: &PendingChatPrompt) -> bool {
+        matches!(
+            pending.status,
+            PendingStatus::Sending | PendingStatus::Submitted
+        ) && !self.waits_below_turn(key, pending.id)
+    }
+
+    /// Whether a bot is still taking in a prompt, which can wait for its CLI to wake up.
+    pub(super) fn bot_prompt_in_flight(&self, key: &ChatKey) -> bool {
+        self.chat.prompt_tasks.contains_key(key)
+            || self
+                .chat
+                .pending_prompts
+                .get(key)
+                .is_some_and(|entries| entries.iter().any(|p| p.status == PendingStatus::Sending))
+                && self.is_direct_bot_home(key)
+    }
+
     /// Returns `true` when `pane` is a bot pane that is not in explicit `PtyTakeover`,
     /// so `Shell::sync()` defaults to Structured-first and never attempts a PTY `Attach`.
     pub(super) fn should_skip_pty_attach_for_pane(&self, pane: PaneId, cx: &gpui::App) -> bool {
@@ -4396,13 +4449,17 @@ impl Shell {
                 return;
             }
         }
+        // A task's answer goes with the message that task was given, and only it does.
+        let task_of = |item: &ChatItem| work_run::is_task_row(item).then(|| item.tool_id.clone());
         let retried = self.chat.logs.get(key).and_then(|log| {
             let rel = abs_idx.checked_sub(log.base_index)?;
+            let task = log.items.get(rel).and_then(|reply| task_of(reply));
             log.items[..rel.min(log.items.len())]
                 .iter()
                 .rev()
                 .find_map(|item| {
                     if item.kind != ChatItemKind::User
+                        || task_of(item) != task
                         || work_run::parse_inbound_notice(&item.text).is_some()
                         || bot_rows::is_orchestration_mail_prompt(&item.text)
                         || work_run::is_context_cleared_marker(&item.text)
@@ -4994,9 +5051,25 @@ impl Shell {
             .archived_chat_view
             .as_ref()
             .map(|(h, _, sid)| (h.clone(), *sid));
+        // A message krilld still holds keeps its bubble for when its Home is opened again.
+        let waiting: BTreeSet<ChatKey> = self
+            .chat
+            .pending_prompts
+            .keys()
+            .filter(|key| !shown.contains(key) && self.is_direct_bot_home(key))
+            .cloned()
+            .collect();
         let chat = &mut self.chat;
         let keep = |key: &ChatKey| shown.contains(key);
         let keep_log = |key: &ChatKey| shown.contains(key) || archived_key.as_ref() == Some(key);
+        for key in waiting.iter().filter(|key| !keep_log(key)) {
+            // The transcript is read anew then.
+            for entry in chat.pending_prompts.get_mut(key).into_iter().flatten() {
+                entry.origin_item = 0;
+                chat.pending_epochs.insert((key.clone(), entry.id), 0);
+                chat.rebased_pending_prompts.insert((key.clone(), entry.id));
+            }
+        }
         chat.pane_widths.retain(|pane, _| live_panes.contains(pane));
         chat.auth_prompt_screen_cache
             .borrow_mut()
@@ -5112,7 +5185,10 @@ impl Shell {
         let sending = &chat.prompt_tasks;
         let turn_tasks = &chat.turn_tasks;
         let keep_flight = |key: &ChatKey| {
-            keep(key) || sending.contains_key(key) || turn_tasks.keys().any(|(k, _)| k == key)
+            keep(key)
+                || waiting.contains(key)
+                || sending.contains_key(key)
+                || turn_tasks.keys().any(|(k, _)| k == key)
         };
         chat.prompt_review.retain(keep_flight);
         chat.draft_attachments.retain(|key, _| keep(key));
@@ -9244,10 +9320,7 @@ impl Shell {
                 .is_none_or(|pane| !self.paste_queue.has_pending_for(pane))
             && self.chat.inputs.get(key).is_some_and(|(input, _)| {
                 let text = input.read(cx).value();
-                let trimmed = text.trim();
-                !trimmed.is_empty()
-                    && !trimmed.eq_ignore_ascii_case("/clear")
-                    && !trimmed.eq_ignore_ascii_case("/new")
+                !text.trim().is_empty() && !catalog::clears_bot_chat(&text)
             }) {
             ChatSubmitMode::Steer
         } else {
@@ -9403,7 +9476,13 @@ impl Shell {
             && self.chat.prompt_tasks.contains_key(key);
         let composer_apply_in_flight =
             !self.chat.prompt_review.contains(key) && self.chat_composer_apply_in_flight(key);
-        let queue_for_working_or_delivery = (working || in_flight_delivery)
+        // A direct Home takes a message at any time, but a clear would end its turn.
+        let clears = |(input, _): &(gpui::Entity<TextareaState>, _)| {
+            catalog::clears_bot_chat(&input.read(cx).value())
+        };
+        let waits_for_turn = working
+            && (!self.is_direct_bot_home(key) || self.chat.inputs.get(key).is_some_and(clears));
+        let queue_for_working_or_delivery = (waits_for_turn || in_flight_delivery)
             && matches!(mode, ChatSubmitMode::Auto | ChatSubmitMode::Queue);
         'queue_prompt: {
             if has_pending_paste || !(queue_for_working_or_delivery || composer_apply_in_flight) {
@@ -9976,13 +10055,22 @@ impl Shell {
             return;
         }
         let agent_state = self.effective_chat_agent_state(key, cx);
+        // Only a composer change or another delivery holds a message for a direct Home, and only
+        // a clear waits for its turn.
+        let next = |log: &SessionChatLog| {
+            let next = log.queued_prompts.front()?;
+            Some(!catalog::clears_bot_chat(&next.submitted_payload))
+        };
+        let direct =
+            self.is_direct_bot_home(key) && self.chat.logs.get(key).and_then(next) == Some(true);
         if matches!(
             agent_state,
             krill_proto::control::AgentState::Working
                 | krill_proto::control::AgentState::Waiting
                 | krill_proto::control::AgentState::Blocked
-                | krill_proto::control::AgentState::Exited
-        ) {
+        ) && !direct
+            || agent_state == krill_proto::control::AgentState::Exited
+        {
             return;
         }
         let Some(pane) = self.chat_pane(key) else {
@@ -10095,6 +10183,9 @@ impl Shell {
             None,
             cx,
         );
+        if direct {
+            self.flush_queued_chat_prompt_if_ready(key, cx);
+        }
     }
 
     pub(super) fn is_chat_stop_cooldown(&self, key: &ChatKey, cx: &gpui::App) -> bool {
@@ -10187,7 +10278,7 @@ impl Shell {
         // S-09: Bound bot chats send via daemon `SendBotChatPrompt` (which can wait up to 50s);
         // allow Stop/Esc while the bot is working or its RPC prompt task is in flight, while
         // keeping raw PTY prompt paste protection intact for non-bot chats.
-        let bot_prompt_in_flight = is_bot_chat && self.chat.prompt_tasks.contains_key(key);
+        let bot_prompt_in_flight = is_bot_chat && self.bot_prompt_in_flight(key);
         if !is_working && !bot_prompt_in_flight {
             return false;
         }
@@ -11707,6 +11798,20 @@ impl Shell {
         } else {
             self.chat.pending_origin_at_ms.remove(&entry_key);
         }
+        let origin_was_working = origin_was_working
+            || self.is_direct_bot_home(key)
+                && (self
+                    .bot_chat_state(key)
+                    .is_some_and(|st| st.working || st.pending_prompt.is_some())
+                    || self.chat.pending_prompts.get(key).is_some_and(|entries| {
+                        entries.iter().any(|p| {
+                            p.id != pending_id
+                                && matches!(
+                                    p.status,
+                                    PendingStatus::Sending | PendingStatus::Submitted
+                                )
+                        })
+                    }));
         if origin_was_working {
             self.chat
                 .pending_origin_was_working
@@ -11737,8 +11842,11 @@ impl Shell {
     ) {
         self.chat.prompt_tasks.remove(key);
         self.chat.turn_tasks.remove(&(key.clone(), pending_id));
-        self.chat.prompt_failed.remove(key);
-        self.chat.prompt_error_messages.remove(key);
+        // Messages to a direct Home overlap: one arriving says nothing about one that failed.
+        if !self.is_direct_bot_home(key) {
+            self.chat.prompt_failed.remove(key);
+            self.chat.prompt_error_messages.remove(key);
+        }
         if let Some(entries) = self.chat.pending_prompts.get_mut(key)
             && let Some(entry) = entries.iter_mut().find(|p| p.id == pending_id)
             && entry.status != PendingStatus::Submitted
@@ -11837,9 +11945,21 @@ impl Shell {
     ) {
         const SUBMITTED_UNBOUND_TIMEOUT_MS: u64 = 120_000;
         let now_ms = self.chat_now_epoch_ms();
+        let direct = self.is_direct_bot_home(key);
+        // The turn that waiting messages stood below is over, and its Home takes them in order.
+        let direct_idle = direct
+            && matches!(
+                agent_state,
+                Some(
+                    krill_proto::control::AgentState::Done
+                        | krill_proto::control::AgentState::Unknown
+                )
+            )
+            && self.chat_bot(key).is_some_and(|bot| !bot.paused);
         let Some(log) = self.chat.logs.get_mut(key) else {
             return;
         };
+        log.direct_idle_since_ms = direct_idle.then(|| log.direct_idle_since_ms.unwrap_or(now_ms));
         let log_bound = log.bound;
         let Some(entries) = self.chat.pending_prompts.get_mut(key) else {
             return;
@@ -11962,6 +12082,16 @@ impl Shell {
                 }
             }
         }
+        if direct_idle
+            && let Some(next) = entries
+                .iter()
+                .find(|p| p.status != PendingStatus::ReviewRequired && !matched_ids.contains(&p.id))
+        {
+            self.chat
+                .pending_origin_was_working
+                .remove(&(key.clone(), next.id));
+        }
+        let mut unplaced_ids = Vec::new();
         // P0-1 / S-10: Evict stale `Submitted` and `Queued` entries on newer `User`/`Assistant`
         // turns (when bound), or when the session completes a turn (`Working -> Done`/`Waiting`/
         // `Unknown`) even when `!log.bound`, plus a bounded timeout for unbound `Submitted` cards.
@@ -11971,6 +12101,17 @@ impl Shell {
                 PendingStatus::Queued | PendingStatus::Submitted
             ) || matched_ids.contains(&entry.id)
             {
+                continue;
+            }
+            if direct {
+                // krilld writes a row for every message it ran, in any order, so only its own row
+                // settles a bubble. One an idle bot still has no row for never arrived.
+                if log.direct_idle_since_ms.is_some_and(|idle| {
+                    now_ms.saturating_sub(idle.max(entry.submitted_at_ms))
+                        >= SUBMITTED_UNBOUND_TIMEOUT_MS
+                }) {
+                    unplaced_ids.push(entry.id);
+                }
                 continue;
             }
             let entry_key = (key.clone(), entry.id);
@@ -12065,6 +12206,12 @@ impl Shell {
                 || unbound_submitted_timed_out
             {
                 matched_ids.push(entry.id);
+            }
+        }
+        for entry in entries.iter_mut() {
+            if unplaced_ids.contains(&entry.id) {
+                entry.status = PendingStatus::ReviewRequired;
+                self.chat.pending_revision = self.chat.pending_revision.wrapping_add(1);
             }
         }
         if matched_ids.is_empty() {
@@ -12256,7 +12403,9 @@ impl Shell {
         }
         // CHAT-26: if the agent is currently `Working`, queue the retried prompt instead of writing
         // directly to the busy PTY.
-        if self.effective_chat_agent_state(key, cx) == krill_proto::control::AgentState::Working {
+        if self.effective_chat_agent_state(key, cx) == krill_proto::control::AgentState::Working
+            && !self.is_direct_bot_home(key)
+        {
             let removed = self.chat.pending_prompts.get_mut(key).and_then(|entries| {
                 let pos = entries.iter().position(|p| p.id == pending_id)?;
                 Some(entries.remove(pos))

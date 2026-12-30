@@ -239,7 +239,7 @@ pub(super) fn active_plan(log: &SessionChatLog) -> Option<Vec<PlanStep>> {
         .iter()
         .enumerate()
         .rev()
-        .take_while(|(_, i)| i.kind != ChatItemKind::User)
+        .take_while(|(_, i)| i.kind != ChatItemKind::User || super::work_run::is_task_row(i))
         .find(|(_, i)| {
             i.kind == ChatItemKind::ToolCall
                 && (i.tool_name == "update_plan" || i.tool_name.eq_ignore_ascii_case("TodoWrite"))

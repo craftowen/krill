@@ -7,11 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use krill_proto::agent_history::{ChatItem, ChatItemKind};
-use krill_proto::bots::BotItemLink;
+use krill_proto::bots::{BotItem, BotItemLink, BotItemRerouteMode, BotItemStatus};
 
 use super::body::{ChatBodySegment, parse_chat_segments_uncached};
 use super::keywords::CHANGE_REFERENCE_PREFIX_WORDS;
-use super::work_run::{DisplayRow, NoteAction, NoteActor, item_epoch_ms};
+use super::work_run::{DisplayRow, NoteAction, NoteActor, is_task_row, item_epoch_ms};
 use crate::shell::agent_link::markdown_links;
 
 /// A pause this long ends a group of messages.
@@ -34,6 +34,23 @@ pub(crate) type ItemNames = BTreeMap<u64, ItemName>;
 pub(crate) struct ItemName {
     pub uid: String,
     pub title: String,
+    pub status: BotItemStatus,
+    pub closed_at_ms: Option<u64>,
+    /// Whether it can still be moved in or out of the chat: it is open, and no worker holds it.
+    pub movable: bool,
+}
+
+impl ItemName {
+    pub(crate) fn of(item: &BotItem) -> Self {
+        let held = |link: &BotItemLink| matches!(link, BotItemLink::Dispatch(_));
+        Self {
+            uid: item.uid.clone(),
+            title: item.title.clone(),
+            status: item.status,
+            closed_at_ms: item.closed_at_ms,
+            movable: item.status.is_open() && !item.links.iter().any(held),
+        }
+    }
 }
 
 /// What a reply shows around its words.
@@ -42,6 +59,15 @@ pub(super) struct ReplyMarks {
     /// The items it is about, by number.
     pub items: Vec<u64>,
     pub artifacts: Vec<Artifact>,
+    pub task: Option<TaskMark>,
+}
+
+/// The item whose work took this message, or brought back this answer ([`is_task_row`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TaskMark {
+    pub number: u64,
+    /// Where the message can still go instead, in case krilld put it in the wrong place.
+    pub moves: Option<BotItemRerouteMode>,
 }
 
 /// A file or link a reply hands over, or one attached to an item, shown as its own card.
@@ -191,11 +217,45 @@ pub(super) fn mark_replies(
     rows: &[DisplayRow],
     known: &ItemNames,
 ) -> (HashMap<usize, ReplyMarks>, TurnItems) {
-    let mut marks = HashMap::new();
+    let mut marks: HashMap<usize, ReplyMarks> = HashMap::new();
     let mut about = TurnItems::default();
     let mut attached: Vec<&BotItemLink> = Vec::new();
+    // The last message each item's work was given.
+    let mut joined: HashMap<u64, usize> = HashMap::new();
     for row in rows {
         match row {
+            // These stand beside the chat's own turn, which goes on around them.
+            DisplayRow::Item { abs_idx, item } if is_task_row(item) => {
+                let of = known.iter().find(|(_, name)| name.uid == item.tool_id);
+                let mut mark = ReplyMarks::default();
+                if item.kind == ChatItemKind::Assistant {
+                    mark.items = mentioned_items(&item.text, known);
+                    mark.items.retain(|n| of.is_none_or(|(own, _)| own != n));
+                    mark.artifacts = handed_over(&item.text, &attached);
+                }
+                mark.task = of.map(|(number, name)| {
+                    let moves = (item.kind == ChatItemKind::User && name.movable).then(|| {
+                        if item.tool_name.ends_with(":parallel") {
+                            return BotItemRerouteMode::MergeInto;
+                        }
+                        // krilld can only split off the last one.
+                        if let Some(task) = joined
+                            .insert(*number, *abs_idx)
+                            .and_then(|before| marks.get_mut(&before)?.task.as_mut())
+                        {
+                            task.moves = None;
+                        }
+                        BotItemRerouteMode::SplitParallel
+                    });
+                    TaskMark {
+                        number: *number,
+                        moves,
+                    }
+                });
+                if mark != ReplyMarks::default() {
+                    marks.insert(*abs_idx, mark);
+                }
+            }
             DisplayRow::TimeDivider { .. } | DisplayRow::ContextCleared { .. } => {
                 about = TurnItems::default();
                 attached.clear();
@@ -219,6 +279,7 @@ pub(super) fn mark_replies(
                 let reply = ReplyMarks {
                     items: about.of_reply(&item.text, known),
                     artifacts: handed_over(&item.text, &attached),
+                    task: None,
                 };
                 if reply != ReplyMarks::default() {
                     marks.insert(*abs_idx, reply);
@@ -422,6 +483,9 @@ mod tests {
                 let name = ItemName {
                     uid: format!("item-{n}"),
                     title: format!("Item {n}"),
+                    status: BotItemStatus::Working,
+                    closed_at_ms: None,
+                    movable: true,
                 };
                 (*n, name)
             })
@@ -537,6 +601,49 @@ mod tests {
         };
         assert_eq!(turn.of_reply("다 했어요", &known), [80]);
         assert_eq!(turn.of_reply("#79 다 했어요", &known), [79]);
+    }
+
+    #[test]
+    fn a_task_row_leaves_the_turn_around_it_alone() {
+        let task = |how: &str, n: u64, text: &str| {
+            let kind = if how == "result" { Assistant } else { User };
+            let mut row = (*said(kind, text, NOW)).clone();
+            row.tool_name = format!("krill:item:{how}");
+            row.tool_id = format!("item-{n}");
+            Arc::new(row)
+        };
+        let items = [
+            said(User, "#79 어디까지 됐어?", NOW),
+            task("parallel", 80, "로고도 그려줘"),
+            task("parallel", 81, "배포해줘"),
+            said(Assistant, "거의 끝났어요", NOW),
+            task(
+                "result",
+                80,
+                "**#80 로고**\n\n#79에 넣었어요: [시안](docs/logo.pdf)",
+            ),
+        ];
+        let mut known = names(&[79, 80, 81]);
+        known.get_mut(&81).unwrap().movable = false;
+        let feed = DisplayFeed::project(0, &items).marked(&known);
+        let task_of = |ix| {
+            feed.marks(ix)
+                .and_then(|m| m.task)
+                .map(|t| (t.number, t.moves))
+        };
+        assert_eq!(
+            [1, 2, 3, 4].map(task_of),
+            [
+                Some((80, Some(BotItemRerouteMode::MergeInto))),
+                Some((81, None)),
+                None,
+                Some((80, None)),
+            ]
+        );
+        assert_eq!(feed.marks(3).unwrap().items, [79]);
+        // The card above it names its own item, so only the other one is tagged.
+        let result = feed.marks(4).unwrap();
+        assert_eq!((&*result.items, result.artifacts.len()), (&[79][..], 1));
     }
 
     #[test]

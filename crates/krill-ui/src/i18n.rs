@@ -2891,7 +2891,7 @@ catalog! {
         PROMPT_CACHE_TIMER_TITLE => ("프롬프트 캐시 타이머", "Prompt cache timer"),
         PROMPT_CACHE_TIMER_DESC => ("턴 완료 후 프롬프트 캐시 만료까지 남은 시간을 채팅 입력창에 표시합니다. 기본 TTL은 5분입니다.", "Shows a countdown in the chat composer until the prompt cache expires after a turn. Default TTL is 5 minutes."),
         BOT_QUEUE_FOLLOW_UPS_TITLE => ("봇 작업 중 후속 메시지 대기열에 넣기", "Queue follow-ups while a bot works"),
-        BOT_QUEUE_FOLLOW_UPS_DESC => ("켜면 봇이 현재 작업을 마친 뒤 후속 메시지를 보냅니다. 끄면 다음 단계에서 바로 반영합니다.", "Wait until the bot finishes. When off, it reads follow-ups at its next step."),
+        BOT_QUEUE_FOLLOW_UPS_DESC => ("켜면 봇이 현재 작업을 마친 뒤 후속 메시지를 보냅니다. 끄면 다음 단계에서 바로 반영합니다. 터미널 없이 도는 봇의 홈 채팅에는 항상 바로 보냅니다.", "Wait until the bot finishes. When off, it reads follow-ups at its next step. Home chats of bots without a terminal always send right away."),
         YOLO_TITLE => ("에이전트 자동 승인 (YOLO 모드)", "Auto-approve (YOLO mode)"),
         YOLO_DESC => ("켜면 파일 수정, 명령 실행 전에 묻지 않습니다. 원치 않는 변경이 생길 수 있습니다.", "When on, agents edit files and run commands without asking. Unwanted changes can happen."),
         SECTION_AGENT_SAFETY => ("권한과 안전", "Permissions and safety"),
@@ -4254,6 +4254,11 @@ catalog! {
         CREDENTIALS_REJECTED => ("서비스 인증이 거부되었습니다. 로그인이나 API 키를 확인하세요", "Service rejected credentials. Check your sign-in or API key"),
         SERVICE_RATE_LIMITED => ("서비스 요청 한도에 도달했습니다. 잠시 후 다시 시도하세요", "Service rate limit reached. Try again later"),
         BOT_NOT_FOUND => ("봇을 찾을 수 없습니다", "Bot not found"),
+        TASK_BOT_PAUSED => ("봇이 일시정지되어 작업을 옮길 수 없습니다", "The bot is paused, so its work can't be moved"),
+        TASK_CLOSED => ("이미 끝난 작업입니다", "This work is already closed"),
+        TASK_HELD_BY_WORKER => ("워커가 맡은 작업은 옮길 수 없습니다", "A worker is on this, so it can't be moved"),
+        TASK_NOT_PARALLEL => ("별도로 진행 중인 작업이 아닙니다", "This isn't running as its own work"),
+        TASK_ALREADY_PARALLEL => ("이미 별도 작업으로 진행 중입니다", "This already runs as its own work"),
         BOT_NOT_SET_UP => ("봇 설정이 아직 완료되지 않았습니다", "Bot is not set up yet"),
         BOT_HISTORY_UNREADABLE => ("이전 대화 기록을 읽지 못해 이어지지 않았습니다", "Earlier conversation could not be read and was not carried over"),
         BOT_ALREADY_RUNNING => ("이미 실행 중입니다", "Already running"),
@@ -4587,6 +4592,12 @@ catalog! {
         OPEN_ITEM => ("#{n} {title}, 작업실에서 열기", "#{n} {title}, open in workroom"),
         OPEN_ITEM_STATUS => ("#{n} {title}, {status}, 작업실에서 열기", "#{n} {title}, {status}, open in workroom"),
         MORE_TAGS => ("+{n}", "+{n}"),
+        MOVE_MERGE => ("기존 작업에 합치기", "Merge into current work"),
+        MOVE_SPLIT => ("별도 작업으로 분리", "Split into its own work"),
+        MOVE_MERGED => ("메인 채팅에 합쳤습니다", "Merged into the main chat"),
+        MOVE_WAS_SPLIT => ("별도 작업으로 분리했습니다", "Now runs as its own work"),
+        MOVE_REFUSED => ("지금은 옮길 수 없는 작업입니다", "This work can't be moved now"),
+        MOVE_DAEMON_OUTDATED => ("작업을 옮기려면 데몬을 재시작해 업데이트하세요", "Restart the daemon to update it, then you can move work"),
         DECISION_TASK => ("작업", "Task"),
         DECISION_ASKED => ("요청 시각", "Asked"),
         DECISION_STEP => ("질문 {n}/{count}", "Question {n} of {count}"),
@@ -4832,6 +4843,11 @@ fn translate_daemon_notice_atom(trimmed: &str, lang: Language) -> Option<String>
             catalog::daemon_notice::COMPOSIO_KEY_MISSING
         }
         "bot is not set up" => catalog::daemon_notice::BOT_NOT_SET_UP,
+        "bot is paused" => catalog::daemon_notice::TASK_BOT_PAUSED,
+        "item is already closed" => catalog::daemon_notice::TASK_CLOSED,
+        "item is handled by an orchestration worker" => catalog::daemon_notice::TASK_HELD_BY_WORKER,
+        "item has no parallel work to merge" => catalog::daemon_notice::TASK_NOT_PARALLEL,
+        "item already has its own parallel work" => catalog::daemon_notice::TASK_ALREADY_PARALLEL,
         "earlier conversation could not be read and was not carried over" => {
             catalog::daemon_notice::BOT_HISTORY_UNREADABLE
         }

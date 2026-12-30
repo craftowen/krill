@@ -11,8 +11,8 @@ use krill_proto::SessionId;
 use krill_proto::bots::{
     BOTS_ITEM_WAITING_CAPABILITY, BOTS_STRUCTURED_CAPABILITY, BotAccessRequest,
     BotAccessRequestStatus, BotAgentModel, BotChatStateSnapshot, BotConfig, BotEngineMode,
-    BotFolder, BotId, BotItem, BotItemStatus, BotRpcRequest, BotRpcResponse, BotSessionLifecycle,
-    BotSessionSummary, FieldPatch, MAX_RPC_AVATAR_PNG_BYTES,
+    BotFolder, BotId, BotItem, BotItemRerouteMode, BotItemStatus, BotRpcRequest, BotRpcResponse,
+    BotSessionLifecycle, BotSessionSummary, FieldPatch, MAX_RPC_AVATAR_PNG_BYTES,
 };
 use krill_proto::control::{FEAT_CONTROL, Reply, Request};
 use krill_proto::daemon;
@@ -471,6 +471,7 @@ fn wakes_session(req: &BotRpcRequest) -> bool {
         BotRpcRequest::SendBotChatPrompt { .. }
             | BotRpcRequest::AnswerBotItem { .. }
             | BotRpcRequest::AnswerBotItemWithOptions { .. }
+            | BotRpcRequest::RerouteBotItem { .. }
             | BotRpcRequest::SendGroupMessage { .. }
             | BotRpcRequest::SendGroupMessageWithAudience { .. }
             | BotRpcRequest::StartBotSession { .. }
@@ -968,6 +969,40 @@ pub fn call_checked_with_capabilities_on(
 /// [`BotRpcResponse::SessionRefused`] into `Err(msg)`.
 pub fn call_checked(call: &BotRpcCall, req: &BotRpcRequest) -> Result<BotRpcResponse, String> {
     call_checked_on(call, req, Some(local_host_label()))
+}
+
+/// Moves what an item was given into the main chat, or into a work of its own. Returns what to
+/// tell the owner: `Ok`, with the item, once it moved, `Err` with why it stayed.
+pub fn reroute_item(
+    call: &BotRpcCall,
+    item_id: String,
+    mode: BotItemRerouteMode,
+) -> Result<(BotItem, String), String> {
+    use crate::i18n::catalog::chat_work as work;
+    let req = BotRpcRequest::RerouteBotItem {
+        item_id,
+        mode,
+        target_item_id: None,
+        request_id: None,
+    };
+    match call_checked_on(call, &req, None) {
+        Ok(BotRpcResponse::BotItemRerouted(moved)) if moved.rerouted => {
+            let told = match mode {
+                BotItemRerouteMode::MergeInto => work::MOVE_MERGED,
+                BotItemRerouteMode::SplitParallel => work::MOVE_WAS_SPLIT,
+            };
+            Ok((moved.item, told.get().to_owned()))
+        }
+        Ok(BotRpcResponse::BotItemRerouted(kept)) => Err(kept
+            .reason
+            .and_then(|reason| crate::i18n::translate_daemon_notice(&reason))
+            .unwrap_or_else(|| work::MOVE_REFUSED.get().to_owned())),
+        Ok(_) => Err(unexpected_response_error()),
+        Err(err) if is_unsupported_structured_error(&err) => {
+            Err(work::MOVE_DAEMON_OUTDATED.get().to_owned())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Unwraps a [`BotRpcResponse`] where only side-effect success (`Ok` / non-Error reply) matters.

@@ -2571,7 +2571,7 @@ fn chat_selection_copy_find_shortcuts_reasoning_copy_effort_and_discoverability(
     assert!(cx.debug_bounds("desktop-chat-overlay").is_some());
 }
 
-fn set_phase2b_session_state(
+pub(super) fn set_phase2b_session_state(
     view: &Entity<Shell>,
     cx: &mut VisualTestContext,
     state: krill_proto::control::AgentState,
@@ -11531,7 +11531,7 @@ fn composer_meta_parses_model_queued_and_set_queued_flags() {
     assert_eq!(meta.apply_error, None);
 }
 
-fn structured_bot_for(
+pub(super) fn structured_bot_for(
     session: SessionId,
     engine_mode: krill_proto::bots::BotEngineMode,
     lifecycle: krill_proto::bots::BotSessionLifecycle,
@@ -11548,7 +11548,7 @@ fn structured_bot_for(
     row
 }
 
-fn structured_state_snap(
+pub(super) fn structured_state_snap(
     bot_id: krill_proto::bots::BotId,
     session_id: SessionId,
     lifecycle: krill_proto::bots::BotSessionLifecycle,
@@ -12799,7 +12799,9 @@ fn structured_working_state_close_guard_queue_flush_esc_and_freeform_question(
     };
 
     let sid = SessionId(895);
-    let bot = structured_bot_for(sid, BotEngineMode::Structured, BotSessionLifecycle::Live, 0);
+    let mut bot = structured_bot_for(sid, BotEngineMode::Structured, BotSessionLifecycle::Live, 0);
+    // Its Home would take the follow-up at once.
+    bot.sessions[0].kind = krill_proto::bots::BotSessionKind::Chat;
     let bot_id = bot.id.clone();
     let rpc_log: std::sync::Arc<std::sync::Mutex<Vec<BotRpcRequest>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

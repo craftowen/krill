@@ -562,7 +562,7 @@ async function mobileAuditPairingAndShell(){
  const f=fixture('home'),E=f.root.constructor,root=new E('main');f.doc.body.append(root);let scans=0,pastes=0;const source=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8'),line=source.split('\n').find(l=>l.includes("if((!state.snapshot||state.cached")),guard=line.slice(0,line.indexOf("if(route.screen==='session'){"));
  const sandbox={root,state:{snapshot:null,connection:{message:'Not connected'}},route:{screen:'accounts'},endpoint:{profiles:()=>[]},header:()=>new E('header'),el:(...args)=>new E(...args),t:s=>'KO:'+s,button:(label,action,cls)=>{const node=new E('button',label,cls);node.action=action;return node;},scanQr:()=>scans++,pasteLink:()=>pastes++,go(){}};vm.createContext(sandbox);vm.runInContext('function draw(){'+guard+'}globalThis.draw=draw;',sandbox);sandbox.draw();assert(root.textContent.includes('KO:Not connected'));const buttons=root.querySelectorAll('button');assert.equal(buttons.length,2);assert.equal(buttons[0].className,'primary');buttons[0].action();buttons[1].action();assert.equal(scans,1);assert.equal(pastes,1);
  root.replaceChildren();sandbox.endpoint.profiles=()=>[{id:'saved'}];sandbox.draw();assert.equal(root.querySelectorAll('button').length,0,'a paired but disconnected desktop keeps its existing reconnect flow');
- const locale=vm.createContext({navigator:{language:'ko'}});vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),locale);const I=locale.KrillMobile.i18n;for(const key of ['Session not found','Send prompt','Prompt','Write a prompt…','Terminal text','Terminal keys','Latest terminal output','Touch and hold to select and copy.','Pairing link','Copy the pairing link in desktop Settings → Mobile and paste it here.','Reading photo…','Take a photo of the QR code in desktop Settings → Mobile.','Camera is unavailable. Take a photo of the QR code instead.'])assert.notEqual(I.t(key),key,key);assert.equal(I.t('Terminal #{0} will be stopped.',7),'터미널 #7이 종료됩니다.');assert.equal(I.t('Enter a new message'),'새 메시지를 입력하세요');assert.equal(I.t('Start a conversation'),'새 대화를 시작하세요');assert.equal(I.t('Model unknown'),'Model unknown');assert.equal(I.t('Effort unknown'),'Effort unknown');
+ const locale=vm.createContext({navigator:{language:'ko'}});vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),locale);const I=locale.KrillMobile.i18n;for(const key of ['Session not found','Send prompt','Prompt','Terminal text','Terminal keys','Latest terminal output','Touch and hold to select and copy.','Pairing link','Copy the pairing link in desktop Settings → Mobile and paste it here.','Reading photo…','Take a photo of the QR code in desktop Settings → Mobile.','Camera is unavailable. Take a photo of the QR code instead.'])assert.notEqual(I.t(key),key,key);assert.equal(I.t('Terminal #{0} will be stopped.',7),'터미널 #7이 종료됩니다.');assert.equal(I.t('Start a conversation'),'새 대화를 시작하세요');assert.equal(I.t('Model unknown'),'Model unknown');assert.equal(I.t('Effort unknown'),'Effort unknown');
  const assetRoot=path.join(__dirname,'../src/mobile/assets'),home=fs.readFileSync(path.join(assetRoot,'screens/home.js'),'utf8'),sw=fs.readFileSync(path.join(assetRoot,'sw.js'),'utf8'),indexHtml=fs.readFileSync(path.join(assetRoot,'index.html'),'utf8'),zlib=require('node:zlib');assert(home.includes("logo.src='icon.svg'"));assert(sw.split('\n').find(l=>l.includes('SHELL=')).includes('icon.svg'),'home logo is in the direct-origin offline shell');const inventory=indexHtml.split('<meta name="krill-update" content="1 ')[1].split('"')[0].split(' ');assert(inventory.length>=23);for(const file of inventory)assert.deepEqual(zlib.gunzipSync(fs.readFileSync(path.join(assetRoot,file+'.gz'))),fs.readFileSync(path.join(assetRoot,file)),file+' gzip mirror');f.abort.abort();
  console.log('PASS M05/M10/M13: Korean copy/interpolation, unpaired Accounts scan/paste CTA, saved-host flow, offline logo inventory and gzip mirrors');
 }
@@ -1412,7 +1412,7 @@ async function botsScreens(){
  const koBox=vm.createContext({navigator:{language:'ko'}});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),koBox);
  const K=koBox.KrillMobile.i18n;
- for(const key of ['Back to bots','Home Chat','Work','Start chat','Run now','Pause','Resume','Enable','No scheduled automations configured.','Bot status','Provider & model','Open in terminal','Switch bot','Bot panel','Bot settings','More actions','View','1 chat','Switch chat','Stop active work']){
+ for(const key of ['Back to bots','Home Chat','Work','Start chat','Run now','Pause','Resume','Enable','No scheduled automations configured.','Bot status','Provider & model','Open in terminal','Switch bot','Bot settings','More actions','View','1 chat','Switch chat','Stop active work']){
   assert.notEqual(K.t(key),key,`missing ko translation for "${key}"`);
  }
  assert.equal(K.t('Chats ({0})',2),'채팅 (2)');
@@ -2338,7 +2338,7 @@ async function voicePipitoRegressions(){
  const koBox=vm.createContext({navigator:{language:'ko'}});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),koBox);
  const K=koBox.KrillMobile.i18n;
- for(const key of ['Voice input','Stop recording','Transcribing…','Listening','Transcribing','Inserted','Cancelled','No speech','Failed','Voice / Pipito','AI Refine','Pipito not running','Pipito not installed']){
+ for(const key of ['Voice input','Stop recording','Listening','Transcribing','Inserted','Cancelled','No speech','Failed','Voice / Pipito','AI Refine','Pipito not running','Pipito not installed']){
   assert.notEqual(K.t(key),key,`missing ko translation for "${key}"`);
  }
  assert.equal(K.t('Learned words ({0})',5),'자동 학습 단어장 (5)');
@@ -8926,6 +8926,7 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
  }
  await s60MobileStabilityRegressions();
  await botMobileVariantARegressions();
+ await botRerouteActions();
 }
 async function s60MobileStabilityRegressions(){
  const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
@@ -9520,6 +9521,42 @@ async function botMobileVariantARegressions(){
   }
  }
  console.log('PASS botMobileVariantARegressions: contract fixtures, capability gating, grouped rows, persistent IME textarea, swipe guards, worker report, file patches, give-back on failure, confirmation stop, can_stop, active count, 45s timeout');
+}
+// One tap corrects where a message went, from the chat card or the item view. A refusal is a notice, not an error.
+async function botRerouteActions(){
+ const press=async(root,label)=>{const b=root.querySelectorAll('button').find(x=>x.getAttribute('aria-label')===label);assert(b,`button ${label}`);await b.action();};
+ const open=async({caps={bots_parallel:true},engine='structured',lane=true,links=[],reply={rerouted:true}}={})=>{
+  const item={uid:'i5',number:5,owner_bot_id:'b1',title:'Fix the invoice',status:'working',created_at_ms:1,updated_at_ms:1,last_activity_at_ms:1,links,events:[]},toasts=[];let chat=null;
+  const f=fixture('bots',{route:{botId:'b1'},state:{snapshot:{capabilities:{bots:true,bots_bundle:true,bots_workroom:true,...caps},sessions:[],orchestration:{dispatches:[]}}},rpc:req=>{
+   if(req.action==='bots.workspace')return {bot:{id:'b1',name:'Alpha',agent_id:'claude'},bots:[],items:[item],items_next_cursor:null,statuses:[],suggestions:[],requests:[],sessions:[{session_id:7,bot_id:'b1',kind:'home',live:true,engine_mode:engine}]};
+   if(req.action==='bots.items')return {items:[item],next_cursor:null};
+   if(req.action==='bots.item.workroom')return {ok:true,item,workroom:{can_stop:lane,can_followup:true,paused:false,changed_files:[]}};
+   if(req.action==='bots.item.reroute'){if(reply instanceof Error)throw reply;return {item,target_item_id:null,reason:null,...reply};}
+   return {};
+  }});
+  f.ctx.toast=text=>toasts.push(text);
+  f.M.chat={mount:(_node,opts)=>{chat=opts;return {setVisible(){},update(){},unmount(){},setQuestion(){},setReadOnly(){},setBotItems(){}};}};
+  await f.flush();
+  chat.onOpenBotItem(item);
+  const host=f.ctx.el('div'),ac=new AbortController();f.sheets.at(-1)[3](host,ac.signal);await f.flush();
+  const visible=n=>!n||!n.hidden&&visible(n.parentElement),shown=()=>host.querySelectorAll('button').filter(b=>['Merge into chat','Split into its own work'].includes(b.getAttribute('aria-label'))&&visible(b)).map(b=>b.getAttribute('aria-label'));
+  return {f,item,toasts,host,shown,chat:()=>chat,sent:()=>f.calls.filter(c=>c.action==='bots.item.reroute')};
+ };
+ let v=await open();
+ assert.deepEqual(v.shown(),['Merge into chat'],'a work with its own chat can go back to the main one');
+ await press(v.host,'Merge into chat');await v.f.flush();
+ assert.equal(v.sent().length,1);assert.equal(v.sent()[0].item_id,'i5');assert.equal(v.sent()[0].mode,'merge_into');assert(v.sent()[0].request_id);
+ assert.deepEqual(v.toasts,['Merged into the main chat']);
+ assert.equal(await v.chat().onRerouteBotItem(v.item,'split_parallel'),true,'the chat card uses the same call');
+ assert.equal(v.sent()[1].mode,'split_parallel');assert.notEqual(v.sent()[1].request_id,v.sent()[0].request_id);
+ v=await open({lane:false,reply:{rerouted:false,reason:'item already has its own parallel work'}});
+ assert.deepEqual(v.shown(),['Split into its own work']);
+ assert.equal(await v.chat().onRerouteBotItem(v.item,'split_parallel'),false);
+ assert.deepEqual(v.toasts,["This work can't be moved now."],'a refusal is explained, never thrown');
+ v=await open({reply:{rerouted:false,reason:'bot is paused'}});
+ await v.chat().onRerouteBotItem(v.item,'merge_into');assert.match(v.toasts[0],/paused/);
+ for(const [why,more] of [['an older daemon',{caps:{}}],['a terminal bot',{engine:'pty'}],['a worker\'s item',{links:[{dispatch:'disp-9'}]}]])assert.deepEqual((await open(more)).shown(),[],`${why} offers no move`);
+ console.log('PASS bot reroute: merge and split calls, refusal notices, and no button where the daemon cannot move work');
 }
 // The timer also keeps Node alive: with only unref'd timers left it would exit 0 halfway through.
 if(require.main===module){const watchdog=setTimeout(()=>{console.error('Screen checks did not settle');process.exit(1);},60000);main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));}

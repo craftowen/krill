@@ -1356,8 +1356,11 @@ kept.push(line);
 }
 return kept.join("\n").trimEnd();
 }
+// How a Home row belongs to a parallel work: parallel, steer, queue or result.
+const workRow = (item) => /^krill:item:(\w+)$/.exec(item?.tool_name)?.[1];
 function assistantDisplayText(item) {
-const raw = String(item?.text ?? "");
+// The card above a work's answer already names it.
+const raw = String(item?.text ?? "").replace(workRow(item) === "result" ? /^\*\*#\d+ .*\*\*\s+/ : "", "");
 if ((item?.kind || "assistant") !== "assistant") return raw;
 const stripped = stripQuietMarker(raw);
 const base = stripped === null ? raw : stripped;
@@ -2285,9 +2288,9 @@ codeButtonsByCard.clear();
 let tailRun = null,
 groupAt = 0,
 renderedCount = 0,
-renderedItems = null,
-optimisticCard = null,
-optimisticShown = "";
+renderedItems = null;
+const sentCards = new Map(),
+tailOf = (...nodes) => nodes.find((n) => n?.parentElement === feed) || null;
 function renderWorkNote(item) {
 const trimmed = assistantDisplayText(item).trim(),
 note = el("div", undefined, "chat-card chat-work-note"),
@@ -2312,7 +2315,7 @@ if (!resize) return;
 const kids = Array.from(feed.children || []);
 const keep = new Set(kids.slice(-4));
 if (streamingCard?.parentElement === feed) keep.add(streamingCard);
-if (optimisticCard?.parentElement === feed) keep.add(optimisticCard);
+for (const card of sentCards.values()) keep.add(card);
 if (structuredPromptCard?.parentElement === feed) keep.add(structuredPromptCard);
 if (fallbackPermCard?.parentElement === feed) keep.add(fallbackPermCard);
 for (const n of observedTail) {
@@ -3094,6 +3097,10 @@ const sum = currentBotSummary();
 const sess = state.sessions?.get(sessionId);
 const pid = sum?.pid ?? sess?.pid;
 return pid === 0 && (effectiveEngineMode() === "structured" || (lc === "" && sum?.live === true && !sum?.last_error));
+}
+// This Home places messages itself, even mid-turn, so none waits in the app.
+function sendsDirect() {
+return capability("bots_parallel") && botSession && opts.isHomeSession?.() !== false && effectiveEngineMode() === "structured" && effectiveLifecycle() !== "pty_takeover";
 }
 function connUnsupported(flag) {
 const gen = state.connection?.generation ?? true;
@@ -4364,7 +4371,7 @@ return { unsupported: true };
 throw err;
 }
 if (!ownsEntry()) return { ok: true };
-entry.progress = null;
+entry.progress = entry.waiting = null;
 entry.stagedSwitch = null;
 entry.queuedPrompts = [];
 entry.queuePaused = false;
@@ -5278,7 +5285,7 @@ const botItem = (match) => (opts.getBotItems?.() || []).find(match);
 // A note names an item; the loaded list knows how it stands now.
 function noteItem(note) {
 const it = botItem((x) => x.uid === note.item_uid),
-last = (note.item_uid && entry.botNotes.findLast((n) => n.item_uid === note.item_uid)) || note;
+last = (note.item_uid && entry.botNotes?.findLast((n) => n.item_uid === note.item_uid)) || note;
 return {
 uid: note.item_uid,
 number: last.item_number,
@@ -5592,7 +5599,7 @@ readOnly ||
 hasBusyOrErr ||
 state.connection?.phase !== "ready";
 const steerDisabled = queueDisabled || !!entry.modelPending;
-queueBtn.hidden = !showWorkingDraft;
+queueBtn.hidden = !showWorkingDraft || sendsDirect();
 steerBtn.hidden = !showWorkingDraft;
 queueBtn.disabled = queueDisabled;
 steerBtn.disabled = steerDisabled;
@@ -5768,6 +5775,10 @@ atts.some((a) => a.status === "pending" || a.status === "error")
 return;
 const text = input.value;
 if (!text.trim() && !atts.length) return;
+if (sendsDirect()) return dispatchPrompt({ text, photos: atts, steer: false, fromDraft: true });
+holdDraft(text, atts);
+}
+function holdDraft(text, atts) {
 const queuedReply = !isSlashCommand(text) && replyTarget ? { ...replyTarget } : null;
 if (!(entry.queuedPrompts?.length > 0)) entry.queuePaused = false;
 entry.queuedPrompts ||= [];
@@ -5802,7 +5813,8 @@ liveQuestion ||
 entry.modelPending ||
 state.connection?.phase !== "ready" ||
 !(entry.queuedPrompts?.length > 0) ||
-["Working", "Waiting", "Blocked", "Exited"].includes(sess?.state)
+sess?.state === "Exited" ||
+(["Working", "Waiting", "Blocked"].includes(sess?.state) && !sendsDirect())
 )
 return;
 const next = entry.queuedPrompts.shift();
@@ -5842,29 +5854,7 @@ return;
 if (!String(text || "").trim() && !attList.length) return;
 if (entry.modelPending) {
 if (!fromDraft) return;
-const queuedReply = !isSlashCommand(text) && replyTarget ? { ...replyTarget } : null;
-if (!(entry.queuedPrompts?.length > 0)) entry.queuePaused = false;
-entry.queuedPrompts ||= [];
-entry.queuedPrompts.push({
-id: ++queueSeq,
-text,
-attachments: attList.slice(),
-photo: attList[0] || null,
-...(queuedReply ? { replyTarget: queuedReply } : {}),
-});
-if (queuedReply) setReplyTarget(null);
-entry.draftVersion = (entry.draftVersion || 0) + 1;
-input.value = "";
-drafts.delete(sessionId);
-saveDrafts();
-if (attList.length) {
-entry.photoVersion++;
-entry.attachments = [];
-syncEntryPhoto();
-}
-closeSuggestions();
-sizeInput();
-updateComposer();
+holdDraft(text, attList);
 ctx.toast?.(t("Queued — will send once model change finishes."));
 return;
 }
@@ -5916,8 +5906,14 @@ const hadLive = !!entry.live;
 followLatest({ preserveHistory: true });
 const photoAtts = attList.filter((a) => !isFileAttachment(a));
 const fileAtts = attList.filter((a) => isFileAttachment(a));
+const direct = sendsDirect(),
+// The connection keeps the order, so plain text never waits for the message before it.
+free = direct && !steer && !attList.length && !replyTarget && !isSlashCommand(text) && !isSessionExited();
+if (entry.progress?.direct && optimisticText()) (entry.waiting ||= []).push(entry.progress);
 const progress = {
 phase: "sending",
+direct,
+after: +entry.items.at(-1)?.id || 0,
 text,
 photo: photoAtts.length > 0,
 fileLabel: fileAtts.length ? fileAtts.map((a) => a.name || t("File")).join(", ") : "",
@@ -5929,7 +5925,7 @@ stamp: state.sessions?.get(sessionId)?.state_since_unix_ns,
 ids: new Set(entry.items.map((item) => item.id)),
 };
 entry.progress = progress;
-entry.sending = true;
+if (!free) entry.sending = true;
 let clearedDraftOnSend = false;
 let sendAccepted = false;
 if (fromDraft && (entry.draftVersion || 0) === version && input.value === text) {
@@ -6035,7 +6031,7 @@ throw Object.assign(Error(t("Could not open bot chat")), { definitive: true });
 targetSessionId = nextSid;
 sendAccepted = true;
 if (!queuedItem && hasReply && replyTarget === curReply) setReplyTarget(null);
-if (entry.progress === progress) entry.progress.phase = "accepted";
+progress.phase = "accepted";
 entry.notifyComposer?.();
 if (fromDraft) {
 if (
@@ -6175,9 +6171,7 @@ subscribedConn = null;
 if (inFlight) refreshPollQueued = true;
 if (replyTarget) setReplyTarget(null);
 renderItems();
-} else if (entry.progress === progress) {
-entry.progress.phase = "accepted";
-}
+} else progress.phase = "accepted";
 entry.notifyComposer?.();
 if (fromDraft) {
 if (
@@ -6216,22 +6210,22 @@ await ctx.refresh?.();
 } catch (error) {
 const message = cleanRpcError(error, t);
 const isDefinitive = Boolean(error?.definitive && !error?.transport);
-if (entry.progress === progress && entry.progress.phase === "sending") {
-entry.progress.phase = "error";
-entry.progress.error = message;
-entry.progress.definitive = isDefinitive;
+if (progress.phase === "sending") {
+progress.phase = "error";
+progress.error = message;
+progress.definitive = isDefinitive;
 }
 if (
 clearedDraftOnSend &&
 !sendAccepted &&
 targetSessionId === sessionId &&
-text &&
-(disposed || !input.value) &&
-!drafts.get(sessionId)
+text
 ) {
+if ((disposed || !input.value) && !drafts.get(sessionId)) {
 drafts.set(sessionId, text);
 saveDrafts();
 entry.notifyComposer?.({ restore: true, text });
+} else if (free) queuedItem = { id: ++queueSeq, text };
 }
 if (targetSessionId !== sessionId) {
 const nextEntry = state.chatCache?.get?.(targetSessionId);
@@ -6285,7 +6279,7 @@ throw Object.assign(Error(message), {
 });
 } finally {
 entry.clearing = false;
-entry.sending = false;
+if (!free) entry.sending = false;
 if (lockedNextEntry) {
 lockedNextEntry.sending = false;
 lockedNextEntry.notifyComposer?.();
@@ -7138,14 +7132,7 @@ fallbackPermMode = null;
 }
 for (const child of Array.from(feed.children || []))
 if (child.className === "chat-empty") child.remove();
-const before =
-optimisticCard?.parentElement === feed
-? optimisticCard
-: streamingCard?.parentElement === feed
-? streamingCard
-: structuredPromptCard?.parentElement === feed
-? structuredPromptCard
-: null;
+const before = tailOf(...sentCards.values(), streamingCard, structuredPromptCard);
 if (fallbackPermCard.parentElement !== feed || (before && fallbackPermCard.nextSibling !== before)) {
 feed.insertBefore(fallbackPermCard, before);
 resize?.observe(fallbackPermCard);
@@ -7569,8 +7556,7 @@ restoreReader(anchor);
 if (!following) layoutShrinkUntil = Date.now() + 180;
 syncScroll();
 }
-function optimisticText() {
-const p = entry.progress;
+function optimisticText(p = entry.progress) {
 if (
 !p ||
 p.rendered ||
@@ -7583,8 +7569,13 @@ const curSessState = state.sessions?.get(sessionId)?.state;
 if (curSessState === "Working") p.sawWorking = true;
 if (p.phase !== "sending" && state.sessions?.get(sessionId)?.exited)
 return "";
+// Home can keep a message until its turn ends: only its own row settles it, or two idle minutes without one.
+if (p.phase !== "accepted" || isBotWorkingNow()) p.idleAt = 0;
+else p.idleAt ||= Date.now();
 if (
-p.phase === "accepted" &&
+p.direct
+? p.idleAt && Date.now() - p.idleAt > 12e4
+: p.phase === "accepted" &&
 p.sawWorking &&
 curSessState &&
 curSessState !== "Working"
@@ -7594,16 +7585,18 @@ return "";
 }
 const normOpt = (s) => String(s || "").trim().replace(/\s+/g, " ");
 const wantText = normOpt(p.text);
-if (
-entry.items.some((item) => {
-if (p.ids.has(item.id) || item.kind !== "user") return false;
-const got = normOpt(item.text);
-if (wantText && got === wantText) return true;
+const row = entry.items.find((item) => {
+if (p.ids.has(item.id) || item.kind !== "user" || (p.direct && +item.id <= p.after)) return false;
+// A row can begin with the attached files' paths, and a very long one is cut.
+const got = normOpt(item.text).replace(/^(['"].*?krill-paste.*?['"]( |$))+/, "");
+if (wantText && (got === wantText || (got.length > 4e3 && wantText.startsWith(got)))) return true;
 if ((p.photo || p.fileLabel) && userAttachmentPaths(item).length > 0 && (!wantText || got === wantText))
 return true;
 return !wantText && !got;
-})
-) {
+});
+if (row) {
+// One row settles one of several equal messages.
+for (const q of [...(entry.waiting || []), entry.progress]) if (q !== p) q?.ids.add(row.id);
 p.rendered = true;
 return "";
 }
@@ -8049,16 +8042,18 @@ if (following) pinLatest();
 else restoreReader(anchor);
 }
 function syncOptimistic() {
-const text = optimisticText(),
-phase = entry.progress?.phase || "";
-if (!text) {
-if (optimisticCard) {
+const sent = [...(entry.waiting || []), entry.progress].filter((p) => optimisticText(p)),
+gone = [...sentCards].filter(([p]) => !sent.includes(p));
+entry.waiting = entry.waiting?.filter((p) => !p.rendered && p.phase !== "error");
+if (gone.length) {
 const anchor = readerAnchor();
-optimisticCard.remove();
-resize?.unobserve(optimisticCard);
-optimisticCard = null;
-optimisticShown = "";
+for (const [p, card] of gone) {
+card.remove();
+resize?.unobserve(card);
+sentCards.delete(p);
+}
 if (
+!sent.length &&
 !entry.items.length &&
 entry.loaded &&
 !hasLiveStreamingPreview() &&
@@ -8073,46 +8068,34 @@ feed.append(empty);
 }
 finishCardRemoval(anchor);
 }
-return;
-}
+if (!sent.length) return;
 for (const child of Array.from(feed.children || []))
 if (child.className === "chat-empty") child.remove();
-const before =
-streamingCard?.parentElement === feed
-? streamingCard
-: structuredPromptCard?.parentElement === feed
-? structuredPromptCard
-: null;
-if (!optimisticCard || optimisticShown !== text) {
-const next = renderCard(
-{ kind: "user", text, at: entry.progress?.at },
-"optimistic",
-);
-next.className = "chat-card chat-user chat-optimistic";
-next.dataset.chatOptimistic = "true";
-if (optimisticCard?.parentElement === feed) {
-feed.insertBefore(next, optimisticCard);
-optimisticCard.remove();
-resize?.unobserve(optimisticCard);
-} else feed.insertBefore(next, before);
-resize?.observe(next);
-optimisticCard = next;
-optimisticShown = text;
-} else if (
-optimisticCard.parentElement !== feed ||
-nextSiblingOf(feed, optimisticCard) !== before
-) {
-feed.insertBefore(optimisticCard, before);
+let at = tailOf(streamingCard, structuredPromptCard);
+for (const card of sent.map(sentCard).reverse()) {
+if (card.parentElement !== feed || nextSiblingOf(feed, card) !== at) feed.insertBefore(card, at);
+at = card;
 }
-optimisticCard.dataset.phase = phase;
-const meta = optimisticCard.children?.[1];
+syncProcessToggleButton();
+}
+function sentCard(p) {
+let card = sentCards.get(p);
+if (!card) {
+card = renderCard({ kind: "user", text: optimisticText(p), at: p.at }, "optimistic");
+card.className = "chat-card chat-user chat-optimistic";
+card.dataset.chatOptimistic = "true";
+resize?.observe(card);
+sentCards.set(p, card);
+}
+card.dataset.phase = p.phase;
+const meta = card.children?.[1];
 if (meta) {
 const metaChildren = Array.from(meta.children || []),
 timeEl = metaChildren.find((n) => n.className === "chat-time");
 let statusEl = metaChildren.find(
 (n) => n.className === "chat-optimistic-status",
 );
-if (phase === "sending") {
+if (p.phase === "sending") {
 if (timeEl) timeEl.hidden = true;
 if (!statusEl) {
 statusEl = el("span", t("Sending…"), "chat-optimistic-status");
@@ -8124,7 +8107,7 @@ if (statusEl) statusEl.remove();
 if (timeEl) timeEl.hidden = false;
 }
 }
-syncProcessToggleButton();
+return card;
 }
 function parseItemMs(at) {
 if (typeof at === "number" && Number.isFinite(at)) return at;
@@ -8170,7 +8153,7 @@ return card;
 }
 // Moving a card closes its keyboard and breaks a half-typed syllable, so one in use stays put.
 const inUse = (node) => node?.parentElement === feed && Boolean(node.contains?.(globalThis.document?.activeElement));
-const feedTail = () => [fallbackPermCard, optimisticCard, streamingCard, structuredPromptCard].find((n) => n?.parentElement === feed) || null;
+const feedTail = () => tailOf(fallbackPermCard, ...sentCards.values(), streamingCard, structuredPromptCard);
 function nextSiblingOf(parent, node) {
 if ("nextSibling" in node) return node.nextSibling;
 const kids = parent?.children;
@@ -8269,6 +8252,7 @@ turns.push(curTurn);
 curTurn.firstMs = rec.minMs || rec.ms;
 }
 }
+rec.turn = turns.length - 1;
 }
 const hasFinalAssistant = turns.some((turn) => Boolean(turn.finalAssistant));
 const unloaded = (ms) =>
@@ -8286,7 +8270,7 @@ if (start > 0 && ms + 2000 >= start && (next === 0 || ms < next + 1000)) return 
 return -1;
 };
 const gapOf = (node) => node?._gap || node || null;
-const put = (id, ms, sig, build, after, sent) => {
+const put = (id, ms, sig, build, after, sent, next) => {
 visibleIds.add(id);
 let node = botNoteCards.get(id);
 if (!node || (node._sig !== sig && (sent || !inUse(node)))) {
@@ -8303,8 +8287,9 @@ node = next;
 }
 // Notes sit right before their turn's final reply; open questions and fresh answers follow it.
 const ti = turnAt(ms);
-let anchorNode;
-if (ti >= 0) anchorNode = (!after && turns[ti].finalAssistant?.node) || gapOf(turns[ti + 1]?.firstNode);
+let anchorNode = next;
+if (next !== undefined) {
+} else if (ti >= 0) anchorNode = (!after && turns[ti].finalAssistant?.node) || gapOf(turns[ti + 1]?.firstNode);
 else {
 const rec = timeline.find((r) => r.ms > 0 && r.ms >= ms - 5000) ||
 (earliestLoadedMs === 0 && !after && timeline.find((r) => r.kind === "assistant"));
@@ -8320,7 +8305,29 @@ const asks = (readOnly ? [] : opts.askCards?.() || [])
 .sort((a, b) => a.at - b.at);
 // One card per item and turn: the newest note, unless the question itself is on screen.
 const taken = new Set(asks.map((a) => `${turnAt(a.at)}:${a.uid}`));
-const shown = [];
+const shown = [],
+answers = [],
+sigOf = (item, extra) => JSON.stringify([extra, item.number, item.title, item.status, item.line, M.formatAge?.(item.at, t)]),
+itemCard = (item, ...more) => {
+const card = el("article", undefined, "chat-card chat-bot-note");
+card.append(M.botsUi.taskCard(ctx, t, item, (it) => opts.onOpenBotItem?.(it)), ...more);
+return card;
+};
+// A work's card sits under each message that went to it and above its answer.
+timeline.forEach((rec, i) => {
+const how = workRow(rec.item),
+uid = rec.item?.tool_id;
+if (!how || !uid) return;
+taken.add(`${rec.turn}:${uid}`);
+const id = `row:${rec.item.id}`,
+item = noteItem({ item_uid: uid, title: rec.item.title || firstNonEmptyLine(rec.item.text), at_ms: rec.ms }),
+// Splitting takes out the last message a work got, so only that one offers it.
+mode = how === "parallel" ? "merge_into" : timeline.findLast((r) => r.item?.tool_id === uid && /steer|queue/.test(workRow(r.item))) === rec && "split_parallel",
+can = mode && !readOnly && sendsDirect() && !movedRows.has(id) && /^(work|wait|plan|need)/.test(item.status),
+card = [id, rec.ms, sigOf(item, can), () => itemCard(item, ...(can ? [button(t(M.botsUi.MOVES[mode]), () => run(() => moveRow(id, item, mode)), "text-button bot-fold-btn")] : [])), false, false];
+if (how === "result") answers.push([...card, rec.node]);
+else put(...card, gapOf(timeline[i + 1]?.node));
+});
 for (const note of [...notes].reverse()) {
 const id = String(note.id || ""),
 ms = Number(note.at_ms) || 0;
@@ -8335,9 +8342,10 @@ key = `${ti}:${out || note.item_uid || id}`;
 if (taken.has(key) || (out && assistantDisplayText(turns[ti]?.finalAssistant?.item).includes(out))) continue;
 taken.add(key);
 const item = noteItem(note);
-shown.push([id, ms, JSON.stringify([out, item.number, item.title, item.status, item.line, M.formatAge?.(item.at, t)]), () => {
-const card = el("article", undefined, "chat-card chat-bot-note");
-card.append((out && outputCard(out, M.botsUi.itemLabel(item))) || M.botsUi.taskCard(ctx, t, item, (it) => opts.onOpenBotItem?.(it)));
+shown.push([id, ms, sigOf(item, out), () => {
+const card = itemCard(item),
+file = out && outputCard(out, M.botsUi.itemLabel(item));
+if (file) card.replaceChildren(file);
 return card;
 }]);
 }
@@ -8347,6 +8355,7 @@ for (const [num, echo] of echoes) {
 if (lastAnswerKey(num) !== echo.last) echoes.delete(num);
 else put(`echo:${num}`, echo.at, echo.info.text, () => decisionNotice(echo.info), true);
 }
+for (const args of answers) put(...args);
 for (const [id, node] of botNoteCards) {
 if (!visibleIds.has(id)) {
 node.remove();
@@ -8386,6 +8395,22 @@ before = node;
 }
 }
 let botCardsSig = "";
+const movedRows = new Set();
+// The button leaves with the tap and comes back only if nothing moved.
+async function moveRow(id, item, mode) {
+const redraw = (on) => {
+movedRows[on ? "add" : "delete"](id);
+botCardsSig = "";
+refreshBotCards();
+};
+redraw(true);
+let moved;
+try {
+moved = await opts.onRerouteBotItem(item, mode);
+} finally {
+if (!moved) redraw();
+}
+}
 function refreshBotCards() {
 if (disposed || !botSession) return;
 const sig = JSON.stringify([
@@ -9557,6 +9582,7 @@ body.append(el("pre", message, "muted"));
 });
 }
 function updateStatus() {
+if (entry.progress?.direct) syncOptimistic();
 const sess = state.sessions?.get(sessionId),
 progress = entry.progress;
 const currentItems = entry.live?.items || entry.items;
@@ -9793,8 +9819,8 @@ codeButtonsByCard.clear();
 if (clearSessionState) clearCopiedCode();
 toolRuns.clear();
 tailRun = null;
-optimisticCard = null;
-optimisticShown = "";
+sentCards.clear();
+if (clearSessionState) entry.waiting = [];
 fallbackPermCard = null;
 fallbackPermMode = null;
 fallbackPermBusy = false;
@@ -10046,7 +10072,7 @@ if (
 res.reset &&
 entry.progress &&
 entry.progress.phase !== "sending" &&
-(generationSwitched || rItems.length > 0)
+(generationSwitched || (rItems.length > 0 && !entry.progress.direct))
 )
 entry.progress.rendered = true;
 if (reset) {

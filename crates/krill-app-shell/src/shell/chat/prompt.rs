@@ -757,7 +757,12 @@ impl Shell {
                 }
             }
         });
-        self.chat.prompt_tasks.insert(key, task);
+        if self.is_direct_bot_home(&key) {
+            // Each bubble tells how its own message went, so the next one need not wait for it.
+            task.detach();
+        } else {
+            self.chat.prompt_tasks.insert(key, task);
+        }
         cx.notify();
     }
 }

@@ -1283,11 +1283,12 @@ card.replaceChildren(...cardBody(el, el("span", type, "bot-tile"), name, [type, 
 return card;
 }
 const itemLabel = (item) => [item.number && `#${item.number}`, cleanLegacyWorkerTitle(item.title)].filter(Boolean).join(" ");
+const MOVES = { merge_into: "Merge into chat", split_parallel: "Split into its own work" };
 const TASK_ICON = { needs_you: "info", working: "activity", done: "check", canceled: "close" };
 // One item on one card: state, number, title, age, and a tap to its detail.
 function taskCard(ctx, t, item, onOpen, title = itemLabel(item)) {
 const { el } = ctx;
-const state = item.status === "working" ? t("In Progress") : statusLabel(item.status, t);
+const state = item.status === "working" ? t("In Progress") : item.status && statusLabel(item.status, t);
 const line = [state, M.formatAge?.(Number(item.at), t), item.line].filter(Boolean).join(" · ");
 const card = ctx.button("", () => onOpen(item), "bot-card bot-task");
 const tile = el("span", undefined, `bot-tile ${statusTone(item.status)}`);
@@ -5027,6 +5028,7 @@ const on = isActivelySnoozed(cur);
 return updateItem(cur, { snoozed_until_ms: on ? "clear" : { set: Date.now() + 4 * 3600 * 1000 } }, on ? "Unsnooze" : "Snooze 4h");
 });
 const wrLinkBtn = wrAct("Add link", () => setWrMode("link"));
+const wrMoveBtn = wrAct("Merge into chat", (cur) => rerouteItem(cur, wrMove(cur)), "text-button bot-fold-btn");
 const wrCancelBtn = wrAct("Cancel item", (cur) => updateItem(cur, { status: "canceled" }, "Canceled"), "secondary small danger");
 const wrMore = el("div", undefined, "bot-wr-actions");
 wrMore.append(wrSnoozeBtn, wrLinkBtn, wrCancelBtn, wrAct("Back", () => setWrMode(""), "icon-button bot-wr-more", "close"));
@@ -6009,6 +6011,7 @@ return !target.link_id && (!target.kind || target.kind === "home");
 getBotItems: () => items,
 askCards,
 onOpenBotItem: openFromChat,
+onRerouteBotItem: rerouteItem,
 belowComposer: () => (mainNav.bar.offsetHeight ? screen.getBoundingClientRect().bottom - mainNav.bar.getBoundingClientRect().top : 0),
 onBotItemUpdated: (updated) => {
 if (!updated?.uid) return;
@@ -8225,6 +8228,18 @@ const queued = tone === "queued";
 const head = to ? t(queued ? "Queued for {0}" : "Delivered to {0}", to) : t(queued ? "Queued" : "Delivered");
 return { tone, text: [head, why].filter(Boolean).join(". ") };
 }
+// One tap corrects where the bot put a message. Resolves to whether anything moved.
+async function rerouteItem(cur, mode) {
+if (!ready()) throw Error(t("Reconnect to desktop first"));
+let moved;
+await runItemAction(cur, async () => {
+const res = await rpcHost(ctx, cur._hostId, { action: "bots.item.reroute", item_id: cur.uid, mode, request_id: newWrRequestId() });
+moved = res?.rerouted;
+ctx.toast?.(moved ? t(mode === "merge_into" ? "Merged into the main chat" : MOVES[mode]) : /paused/.test(res?.reason) ? workroomReason(res.reason) : t("This work can't be moved now."));
+return res;
+});
+return moved;
+}
 const stopWorkroomWorker = (cur) =>
 runItemAction(cur, async () => {
 const res = await rpcHost(ctx, cur._hostId, { action: "bots.item.stop_worker", item_id: cur.uid, request_id: newWrRequestId() });
@@ -8490,6 +8505,11 @@ if (row.root.open && row.sig !== `${file.added}:${file.removed}`) loadFileDiff(c
 return row.root;
 }
 const roomCaps = (cur) => resolveHostConn(ctx, cur._hostId)?.snapshot?.capabilities || (!cur._hostId && ctx.state?.snapshot?.capabilities) || {};
+// A work with a chat of its own can go back to the main one, any other can get its own. A worker's cannot move.
+const wrMove = (cur) => {
+const w = roomWorker(cur);
+return roomCaps(cur).bots_parallel === true && isStructuredBotSession(botSessions.find(isHomeBotSession)) && !itemWorkerIds(cur).length && (w?.can_stop ? "merge_into" : "split_parallel");
+};
 function renderChanges(cur, w, off) {
 const nodes = [];
 const say = (text, cls = "muted") => nodes.push(el("p", t(text), cls));
@@ -8551,7 +8571,7 @@ const said = asking && gateText(cur);
 repaint(wrGate, [asking, off, asking && decisionSig(cur), said], () => (asking ? renderGate(cur, off, said) : []));
 const rows = heroRows(cur, w, step);
 const age = M.formatAge?.(Number(cur.closed_at_ms || cur.last_activity_at_ms || cur.updated_at_ms), t) || "";
-repaint(wrHero, [cur.status, cur.title, cur.description, cur.links, rows, age, bot?.paused, isActivelySnoozed(cur)], () => renderHero(cur, rows, age));
+repaint(wrHero, [cur.status, cur.title, cur.description, cur.links, rows, age, bot?.paused, isActivelySnoozed(cur)], () => [...renderHero(cur, rows, age), wrMoveBtn]);
 const changed = workroomData?.changed_files?.length;
 for (const [id, tb] of wrTabButtons) {
 const on = workroomTab === id;
@@ -8576,9 +8596,12 @@ wrDoneBtn.className = `${asking && !wrGate.querySelector(".bot-decision-box") ? 
 wrReopenBtn.hidden = !closed;
 wrWaitBtn.hidden = closed || asking;
 wrSnoozeBtn.hidden = wrCancelBtn.hidden = closed;
+const move = !closed && wrMove(cur);
+wrMoveBtn.hidden = !move;
+relabel(wrMoveBtn, t(MOVES[move] || ""));
 relabel(wrSnoozeBtn, t(isActivelySnoozed(cur) ? "Unsnooze" : "Snooze 4h"));
 relabel(wrWaitBtn, t(cur.status === "waiting" ? "Waiting on" : "Mark waiting"));
-for (const b of [wrDoneBtn, wrReopenBtn, wrWaitBtn, wrSnoozeBtn, wrLinkBtn, wrCancelBtn, wrAuxSave, wrSendBtn]) b.disabled = off;
+for (const b of [wrDoneBtn, wrReopenBtn, wrWaitBtn, wrMoveBtn, wrSnoozeBtn, wrLinkBtn, wrCancelBtn, wrAuxSave, wrSendBtn]) b.disabled = off;
 const hint = t(asking ? "Type your answer…" : "Follow up in this workroom…");
 wrInput.placeholder = hint;
 wrInput.setAttribute("aria-label", hint);
@@ -8814,7 +8837,6 @@ offerBox.append(...offerCards);
 offerSec.append(offerHead, offerBox);
 nodes.push(offerSec);
 }
-// Suggestions section with Look Around trigger
 const lookBtn = button(
 t("Look Around"),
 async () => {
@@ -8872,7 +8894,6 @@ function renderAutomationsNodes() {
 const nodes = [];
 if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
 if (failure) nodes.push(el("p", failure, "account-error"));
-// Proactive Look Around card
 const laSec = el("section", undefined, "bots-section");
 laSec.append(el("h2", t("Look Around"), "section-title"));
 const laBox = el("div", undefined, "inset-group");
@@ -8910,7 +8931,6 @@ laRow.append(laMain, laBtn);
 laBox.append(laRow);
 laSec.append(laBox);
 nodes.push(laSec);
-// Full Scheduled Automations list (failed + running + active + paused)
 const autoSec = el("section", undefined, "bots-section");
 const cfgSchedules = Array.isArray(bot?.schedules) ? bot.schedules : [];
 const upMap = new Map((upcoming?.schedules || []).map((u) => [u.id, u]));
@@ -9214,7 +9234,6 @@ group.append(row);
 }
 autoSec.append(group);
 nodes.push(autoSec);
-// Event Rules section
 const evSec = el("section", undefined, "bots-section");
 const evHead = el("div", undefined, "home-section-heading");
 const addEvBtn = button(`+ ${t("Add rule")}`, () => openEventRuleSheet(null, -1), "filter-chip");
@@ -9286,7 +9305,6 @@ if (bot) {
 const cfgSec = el("section", undefined, "bots-section");
 cfgSec.append(el("h2", t("Settings"), "section-title"));
 const cfgGroup = el("div", undefined, "inset-group");
-// Edit Bot profile & permissions
 const profileRow = el("div", undefined, "bots-row");
 const profileMain = el("div", undefined, "bots-row-main");
 const permLbl = bot.permission_mode === "manual" ? t("Ask before acting (Manual)") : t("Autonomous (YOLO)");
@@ -9298,7 +9316,6 @@ const editBotBtn = button(t("Edit"), openEditBotSheet, "secondary small");
 editBotBtn.disabled = !ready();
 profileRow.append(profileMain, editBotBtn);
 cfgGroup.append(profileRow);
-// Bot Status + Pause / Resume
 const statusRow = el("div", undefined, "bots-row");
 const statusMain = el("div", undefined, "bots-row-main");
 statusMain.append(
@@ -9331,7 +9348,6 @@ bot.paused ? "primary small" : "secondary small",
 pauseBtn.disabled = !ready() || pauseBusy;
 statusRow.append(statusMain, pauseBtn);
 cfgGroup.append(statusRow);
-// Provider & Model (supports agy / Antigravity, claude, codex, etc.)
 const agentRow = el("div", undefined, "bots-row");
 const agentMain = el("div", undefined, "bots-row-main");
 const canonAgent = bot.agent_id === "antigravity" ? "agy" : bot.agent_id || "";
@@ -9365,7 +9381,6 @@ const agentBtn = button(t("Agent"), openEditAgentSheet, "secondary small");
 agentBtn.disabled = !ready();
 agentRow.append(agentMain, agentBtn);
 cfgGroup.append(agentRow);
-// Linked Project
 const projRow = el("div", undefined, "bots-row");
 const projMain = el("div", undefined, "bots-row-main");
 const activeRepos = (ctx.state.snapshot?.repositories || []).filter((r) => r && !r.removed && r.path);
@@ -9537,7 +9552,6 @@ connGroup.append(row);
 }
 connSec.append(connGroup);
 nodes.push(connSec);
-// MCP Tools & Composio section
 const loadToolsList = async () => {
 if (!ready() || toolsLoading) return;
 toolsLoading = true;
@@ -9693,7 +9707,6 @@ mcpSec.append(mcpGroup);
 nodes.push(mcpSec);
 nodes.push(accessCtrl.update({ requests, bots: bot ? [bot] : [], ready, reload: () => load(true), multiHost: false }));
 if (bot) {
-// Delete Bot
 const delRow = el("div", undefined, "bots-row");
 const delMain = el("div", undefined, "bots-row-main");
 delMain.append(
@@ -9756,7 +9769,6 @@ saveMem.disabled = !ready() || memoryTruncated || saveMemAction.isBusy();
 memHistoryBtn.disabled = !ready();
 memForgetBtn.disabled = !ready() || memoryTruncated;
 docNodes.push(docCard);
-// Topic Memory & Memory Tidy card
 const openTopicSheet = async (topicName) => {
 let initial = "";
 if (topicName) {
@@ -10079,5 +10091,5 @@ unmountChat();
 },
 };
 }
-M.botsUi = { waitingQuestion, buildDecisionNodes, outputLink, outputCard, taskCard, itemLabel };
+M.botsUi = { waitingQuestion, buildDecisionNodes, outputLink, outputCard, taskCard, itemLabel, MOVES };
 })();

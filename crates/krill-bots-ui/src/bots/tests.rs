@@ -2666,6 +2666,135 @@ fn open_item_shows_its_worker_and_changed_files(cx: &mut TestAppContext) {
     assert_eq!(asked.lock().unwrap().len(), 3, "both were read again");
 }
 
+/// An item krilld works on beside the bot's Home can be taken into it from the item's own page,
+/// and one the Home holds can get work of its own. Where krilld could do neither, nothing offers it.
+#[gpui::test]
+fn open_item_moves_in_and_out_of_the_main_chat(cx: &mut TestAppContext) {
+    use krill_proto::bots::{
+        BotEngineMode, BotItemLink, BotItemRerouteMode, BotItemRerouteResult, BotItemWorkroom,
+        BotSessionKind, BotSessionLifecycle, BotWorkroomDetails,
+    };
+
+    use crate::i18n::catalog::{chat_work as work, daemon_notice as reasons};
+
+    let mut lane = sample_item("bot-1", "a", 1, BotItemStatus::Working);
+    lane.links.clear();
+    let mut held = lane.clone();
+    held.uid = "b".to_owned();
+    held.links = vec![BotItemLink::Dispatch("disp-7".to_owned())];
+    let mut done = lane.clone();
+    (done.uid, done.status) = ("c".to_owned(), BotItemStatus::Done);
+    let bot = sample_bot("bot-1", "PR Bot");
+    let home = BotSessionSummary {
+        session_id: SessionId(7),
+        bot_id: bot.id.clone(),
+        link_id: None,
+        pid: 0,
+        live: true,
+        working: true,
+        label: String::new(),
+        created_at_ms: bot.created_at_ms,
+        kind: BotSessionKind::Home,
+        last_error: None,
+        last_message: None,
+        last_activity_at_ms: 0,
+        engine_mode: BotEngineMode::Structured,
+        lifecycle: BotSessionLifecycle::Live,
+        active_agent_id: None,
+        staged_agent_id: None,
+    };
+    let mock = Arc::new(Mutex::new(MockState {
+        bots: vec![bot],
+        items: vec![lane.clone(), held, done],
+        sessions: vec![home],
+        ..MockState::default()
+    }));
+    // Whether item `a` runs as its own work, and why krilld leaves it as it is.
+    let krilld = Arc::new(Mutex::new((true, None::<&str>)));
+    let moves = Arc::new(Mutex::new(Vec::new()));
+    let (inner, now, seen) = (make_mock_rpc(mock.clone()), krilld.clone(), moves.clone());
+    let rpc: BotRpcCall = Arc::new(move |req| match req {
+        BotRpcRequest::GetBotItemWorkroom { .. } => {
+            Ok(BotRpcResponse::BotItemWorkroom(Box::new(BotItemWorkroom {
+                item: lane.clone(),
+                workroom: BotWorkroomDetails {
+                    can_stop: now.lock().unwrap().0,
+                    ..Default::default()
+                },
+            })))
+        }
+        BotRpcRequest::RerouteBotItem { item_id, mode, .. } => {
+            seen.lock().unwrap().push((item_id.clone(), *mode));
+            let mut now = now.lock().unwrap();
+            if now.1.is_none() {
+                now.0 = *mode == BotItemRerouteMode::SplitParallel;
+            }
+            Ok(BotRpcResponse::BotItemRerouted(Box::new(
+                BotItemRerouteResult {
+                    item: lane.clone(),
+                    rerouted: now.1.is_none(),
+                    target_item_id: None,
+                    reason: now.1.map(str::to_owned),
+                },
+            )))
+        }
+        req => inner(req),
+    });
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(340.), px(900.)));
+    vcx.run_until_parked();
+    let open = |vcx: &mut VisualTestContext, uid: &str| {
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.show_in_panel(&BotId::new("bot-1").unwrap(), DetailTab::Items, cx);
+                v.open_home_item(uid.to_owned(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        let item = |v: &View| v.items.items.iter().find(|i| i.uid == uid).cloned();
+        view.read_with(vcx, |v, _| v.move_of(&item(v).unwrap()))
+    };
+    // The status menu's row after the five statuses the item is not in.
+    let press = |vcx: &mut VisualTestContext| {
+        let status = vcx.debug_bounds("bot-item-status").unwrap();
+        vcx.simulate_click(status.center(), Modifiers::default());
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("down down down down down down enter");
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            assert!(v.error.is_none() && !v.items.busy);
+            v.notice.clone().unwrap().to_string()
+        })
+    };
+    let asked = |mode| ("a".to_owned(), mode);
+    let (merge, split) = (
+        BotItemRerouteMode::MergeInto,
+        BotItemRerouteMode::SplitParallel,
+    );
+
+    assert_eq!(open(vcx, "a"), Some(merge));
+    assert!(vcx.debug_bounds("bot-item-workroom").is_none());
+    krilld.lock().unwrap().1 = Some("bot is paused");
+    assert_eq!(press(vcx), reasons::TASK_BOT_PAUSED.get());
+    krilld.lock().unwrap().1 = None;
+    assert_eq!(press(vcx), work::MOVE_MERGED.get());
+    assert_eq!(press(vcx), work::MOVE_WAS_SPLIT.get());
+    assert_eq!(
+        *moves.lock().unwrap(),
+        [asked(merge), asked(merge), asked(split)]
+    );
+
+    assert_eq!(open(vcx, "b"), None, "its worker holds it");
+    assert_eq!(open(vcx, "c"), None, "it is over");
+    let lifecycle = BotSessionLifecycle::PtyTakeover;
+    vcx.update(|_, cx| view.update(cx, |v, _| v.bot_sessions[0].lifecycle = lifecycle));
+    assert_eq!(open(vcx, "a"), None, "a terminal has one turn at a time");
+}
+
 use crate::i18n::catalog::bots as text;
 
 /// Orca's settings view: each root row opens its own page, the crumb names it, Back returns to

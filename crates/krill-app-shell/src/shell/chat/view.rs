@@ -1653,6 +1653,7 @@ impl Shell {
             .cloned()
             .unwrap_or_default();
         let tags = self.render_item_tags(pane, &key, &abs_idx.to_string(), &marks.items, cx);
+        let task_card = self.render_task_card(pane, &key, abs_idx, item, cx);
         let artifact_cards = self.render_reply_artifacts(pane, &key, abs_idx, &marks.artifacts, cx);
         let time_badge = Self::chat_message_time(pane, abs_idx, &item.at, muted_fg);
         let latest_response = self
@@ -1746,6 +1747,7 @@ impl Shell {
         let meta_group = SharedString::from(format!("chat-assistant-row-{}-{abs_idx}", pane.get()));
         let turn_settled = !is_last_row || agent_state != krill_proto::control::AgentState::Working;
         let turn_diff_card = (turn_settled
+            && !work_run::is_task_row(item)
             && krill_app_core::settings::native_chat_turn_diff_summary(cx))
         .then(|| self.render_turn_diff_card(pane, &key, abs_idx, palette, cx))
         .flatten();
@@ -1823,6 +1825,7 @@ impl Shell {
             .pb_4()
             .flex()
             .flex_col()
+            .children(task_card.map(|card| div().w_full().min_w_0().mb_2().child(card)))
             .when(item.is_error, |d| {
                 d.child(
                     div()
@@ -2260,6 +2263,7 @@ impl Shell {
                     || rewind_button.is_some();
                 let meta_group =
                     SharedString::from(format!("chat-user-row-{}-{abs_idx}", pane.get()));
+                let task_card = self.render_task_card(pane, &key, abs_idx, item, cx);
                 // Orca's `UserMessageMeta`: Copy, the time, then its own action, shown on hover.
                 let user_col = div()
                     .group(meta_group.clone())
@@ -2291,7 +2295,8 @@ impl Shell {
                             .children(open_file_button)
                             .children(reuse_button)
                             .children(rewind_button)
-                    }));
+                    }))
+                    .children(task_card);
 
                 return div()
                     .w_full()
@@ -3504,7 +3509,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let card = if note.card {
-            Some(self.render_work_card(pane, row_ix, note, cx))
+            Some(self.render_work_card(pane, &row_ix.to_string(), note, cx))
         } else {
             self.render_linked_card(pane, row_ix, note, cx)
         };
@@ -4803,12 +4808,7 @@ impl Shell {
                 items
                     .iter()
                     .rev()
-                    .find(|item| {
-                        matches!(
-                            item.status,
-                            super::PendingStatus::Sending | super::PendingStatus::Submitted
-                        ) && item.submitted_at_ms > 0
-                    })
+                    .find(|item| self.opens_turn(key, item) && item.submitted_at_ms > 0)
                     .map(|item| item.submitted_at_ms)
             })
         {
@@ -5899,14 +5899,11 @@ impl Shell {
         let agent_state = self.effective_chat_agent_state(&key, cx);
         let detailed = self.chat.logs.get(&key).is_some_and(|l| l.detailed_view);
         let has_sending_pending = self.chat.prompt_tasks.contains_key(&key)
-            || self.chat.pending_prompts.get(&key).is_some_and(|items| {
-                items.iter().any(|item| {
-                    matches!(
-                        item.status,
-                        super::PendingStatus::Sending | super::PendingStatus::Submitted
-                    )
-                })
-            });
+            || self
+                .chat
+                .pending_prompts
+                .get(&key)
+                .is_some_and(|items| items.iter().any(|item| self.opens_turn(&key, item)));
         // CHAT-2: When a new turn has been dispatched (`Sending`, or a freshly `Queued` prompt
         // positioned after an already-answered turn) and hasn't appeared in the polled transcript
         // yet, keep the previous settled turn folded instead of reopening its `TurnBar`/`WorkRun`.
@@ -5914,6 +5911,7 @@ impl Shell {
             let end_abs = log.base_index.saturating_add(log.items.len());
             let last_user_pos = log.items.iter().rposition(|item| {
                 item.kind == ChatItemKind::User
+                    && !work_run::is_task_row(item)
                     && work_run::parse_inbound_notice(&item.text).is_none()
                     && !super::bot_rows::is_orchestration_mail_prompt(&item.text)
                     && !work_run::is_context_cleared_marker(&item.text)
@@ -5922,6 +5920,7 @@ impl Shell {
                 log.items[pos + 1..].iter().any(|item| {
                     item.kind == ChatItemKind::Assistant
                         && !work_run::is_divider_item(item)
+                        && !work_run::is_task_row(item)
                         && !item.text.trim().is_empty()
                 })
             });
@@ -5935,6 +5934,7 @@ impl Shell {
                             item.status,
                             super::PendingStatus::Submitted | super::PendingStatus::Queued
                         ) && item.origin_item >= log_end_abs
+                            && !self.waits_below_turn(&key, item.id)
                     })
                 }));
         let show_live_tail =
@@ -6055,12 +6055,10 @@ impl Shell {
         let mut post_activity = Vec::new();
         for item in pending_slice {
             let belongs_before_activity = !has_live_turn_bar
-                && (matches!(
-                    item.status,
-                    super::PendingStatus::Sending | super::PendingStatus::Submitted
-                ) || (has_unmerged_new_turn
-                    && item.status == super::PendingStatus::Queued
-                    && item.origin_item >= log_end_abs));
+                && (self.opens_turn(&key, item)
+                    || (has_unmerged_new_turn
+                        && item.status == super::PendingStatus::Queued
+                        && item.origin_item >= log_end_abs));
             if belongs_before_activity {
                 pre_activity.push(item.clone());
             } else {
@@ -6558,7 +6556,7 @@ impl Shell {
             let rows = Arc::clone(&display_feed);
             let pre_rows = Arc::clone(&pre_activity_cards);
             let post_rows = Arc::clone(&post_activity_cards);
-            let row_count = rows.len();
+            let row_count = rows.own_len();
             let list_state_for_rows = list_state.clone();
             let pending_key = key.clone();
             let live_rows = live_turn.clone().map(|turn| LiveRows {
@@ -7359,7 +7357,7 @@ impl Shell {
                         } else if (this.effective_chat_agent_state(&esc_key, cx)
                             == krill_proto::control::AgentState::Working
                             || (this.bound_bot_id_for_chat(&esc_key, cx).is_some()
-                                && this.chat.prompt_tasks.contains_key(&esc_key)))
+                                && this.bot_prompt_in_flight(&esc_key)))
                             && this.interrupt_chat_turn(&esc_key, cx)
                         {
                             cx.stop_propagation();

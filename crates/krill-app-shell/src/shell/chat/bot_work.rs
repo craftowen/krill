@@ -7,17 +7,18 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, SharedString, div};
-use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{Disableable as _, Sizable as _};
 use gpui_kit_assets::IconName;
 use krill_app_core::hosts::HostId;
 use krill_app_core::i18n::catalog::{bots as text, chat_work as work};
 use krill_app_core::ui;
 use krill_bots_ui::bots::{DetailTab, LiveCounts, LiveStatus, PendingDecision};
-use krill_proto::bots::{BotItem, BotItemStatus};
+use krill_proto::agent_history::ChatItem;
+use krill_proto::bots::{BotItem, BotItemRerouteMode, BotItemStatus};
 
 use super::feed_marks::{ItemName, ItemNames};
-use super::work_run::{ItemNote, NoteAction};
+use super::work_run::{ItemNote, NoteAction, NoteActor, item_epoch_ms};
 use super::{BOT_ITEMS_REFRESH, BotKey, BotNote, ChatKey};
 use crate::shell::bot_panel::BotPanelTab;
 use crate::shell::{PaneId, Shell};
@@ -60,13 +61,7 @@ impl BotWork {
             names: Arc::new(
                 items
                     .iter()
-                    .map(|item| {
-                        let name = ItemName {
-                            uid: item.uid.clone(),
-                            title: item.title.clone(),
-                        };
-                        (item.number, name)
-                    })
+                    .map(|item| (item.number, ItemName::of(item)))
                     .collect(),
             ),
             counts: LiveCounts::of(items, now_ms),
@@ -105,6 +100,13 @@ pub(super) fn show_work_cards(notes: &mut [BotNote], items: &[BotItem], now_ms: 
             note.status = status;
         }
     }
+}
+
+/// Where a press on a task row's move button got to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskMove {
+    Asked,
+    Done,
 }
 
 /// A place in the workroom.
@@ -352,12 +354,13 @@ impl Shell {
     }
 
     /// The item a note is about as one press-to-open card: what it is, how it stands and since
-    /// when. A narrow pane moves the last two to a second line.
+    /// when. A narrow pane moves the last two to a second line. `scope` tells apart the same
+    /// item's cards in one chat.
     #[inline(never)]
     pub(super) fn render_work_card(
         &mut self,
         pane: PaneId,
-        row_ix: usize,
+        scope: &str,
         note: &ItemNote,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -380,7 +383,7 @@ impl Shell {
             .child(format!("{status} · {ago}"));
         div()
             .id(SharedString::from(format!(
-                "chat-work-card-{}-{row_ix}",
+                "chat-work-card-{}-{scope}",
                 pane.get()
             )))
             .debug_selector(|| "chat-work-card".into())
@@ -456,6 +459,128 @@ impl Shell {
                 }
             }))
             .into_any_element()
+    }
+
+    /// The card of the task a message went to or an answer came from ([`is_task_row`]), and a
+    /// button that puts the message right when krilld sent it to the wrong place.
+    #[inline(never)]
+    pub(super) fn render_task_card(
+        &mut self,
+        pane: PaneId,
+        key: &ChatKey,
+        abs_idx: usize,
+        item: &ChatItem,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let log = self.chat.logs.get(key)?;
+        let task = log.cached_feed.as_ref()?.marks(abs_idx)?.task?;
+        let name = log.item_names.as_ref()?.get(&task.number)?.clone();
+        let note = ItemNote {
+            at_ms: name
+                .closed_at_ms
+                .or_else(|| item_epoch_ms(item))
+                .unwrap_or_else(|| self.chat_now_epoch_ms()),
+            actor: NoteActor::Bot,
+            action: NoteAction::Status(name.status),
+            item_uid: Some(name.uid.clone()),
+            number: Some(task.number),
+            title: name.title,
+            status: name.status,
+            detail: String::new(),
+            card: true,
+        };
+        let card = self.render_work_card(pane, &format!("task-{abs_idx}"), &note, cx);
+        // A transcript read anew counts its rows from elsewhere; what was said when does not move.
+        let row = (name.uid, item.at.clone());
+        let moving = self.chat.task_moves.get(&row).copied();
+        let mode = task
+            .moves
+            .filter(|_| moving != Some(TaskMove::Done) && self.is_direct_bot_home(key));
+        let compact = self.pane_is_compact(pane);
+        let muted = ui::palette(cx).muted_foreground;
+        let button = mode.map(|mode| {
+            let (icon, label) = match mode {
+                BotItemRerouteMode::MergeInto => (IconName::GitMerge, work::MOVE_MERGE.get()),
+                BotItemRerouteMode::SplitParallel => (IconName::GitFork, work::MOVE_SPLIT.get()),
+            };
+            let key = key.clone();
+            Button::new(SharedString::from(format!(
+                "chat-task-move-{}-{abs_idx}",
+                pane.get()
+            )))
+            .debug_selector(|| "chat-task-move".into())
+            .icon(icon)
+            .map(|b| {
+                if compact {
+                    b.tooltip(label)
+                } else {
+                    b.label(label)
+                }
+            })
+            .accessibility_label(label)
+            .ghost()
+            .xsmall()
+            .flex_none()
+            .text_color(muted)
+            .disabled(moving.is_some())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.move_task(key.clone(), row.clone(), mode, cx);
+            }))
+        });
+        Some(
+            div()
+                .debug_selector(|| "chat-task-row".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(card)
+                .children(button)
+                .into_any_element(),
+        )
+    }
+
+    /// Moves the message of a task row, `(item, when it was said)`, to where `mode` says.
+    fn move_task(
+        &mut self,
+        key: ChatKey,
+        row: (String, String),
+        mode: BotItemRerouteMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rpc) = self.bot_rpc_on(&key.0) else {
+            return;
+        };
+        if self.chat.task_moves.contains_key(&row) {
+            return;
+        }
+        self.chat.task_moves.insert(row.clone(), TaskMove::Asked);
+        cx.notify();
+        let uid = row.0.clone();
+        cx.spawn(async move |this, cx| {
+            let moved = cx
+                .background_executor()
+                .spawn(async move { krill_bots_ui::bots::rpc::reroute_item(&rpc, uid, mode) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.notice = Some(match moved {
+                    Ok((_, told)) => {
+                        this.chat.task_moves.insert(row, TaskMove::Done);
+                        this.reread_bot_items(&key.0);
+                        this.poll_visible_chats(cx);
+                        told
+                    }
+                    Err(why) => {
+                        this.chat.task_moves.remove(&row);
+                        why
+                    }
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(super) fn pane_is_compact(&self, pane: PaneId) -> bool {

@@ -15,7 +15,7 @@ use gpui_component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use krill_proto::bots::{
     BotConfig, BotItem, BotItemActor, BotItemDecision, BotItemEvent, BotItemEventKind,
-    BotItemStatus,
+    BotItemRerouteMode, BotItemStatus,
 };
 
 use super::home::{
@@ -23,7 +23,7 @@ use super::home::{
 };
 use super::home_time::activity_timestamp;
 use super::{OpenSession, View, avatar, now_unix_ms};
-use crate::i18n::catalog::{bot_home as hm, bot_item_ux as bi, bots as text};
+use crate::i18n::catalog::{bot_home as hm, bot_item_ux as bi, bots as text, chat_work as work};
 use crate::ui;
 
 const STATUSES: [BotItemStatus; 6] = BotItemStatus::ALL;
@@ -891,6 +891,7 @@ impl View {
             },
         )]);
         let this = cx.weak_entity();
+        let moves = self.move_of(item);
         let (bot_id, uid, current) = (bot.id.clone(), item.uid.clone(), item.status);
         let snoozed = is_snoozed(item, now);
         let is_waiting = item.status == BotItemStatus::Waiting
@@ -982,6 +983,19 @@ impl View {
                                 }),
                         );
                     }
+                }
+                if let Some(mode) = moves {
+                    let (this, uid) = (this.clone(), uid.clone());
+                    let label = match mode {
+                        BotItemRerouteMode::MergeInto => work::MOVE_MERGE.get(),
+                        BotItemRerouteMode::SplitParallel => work::MOVE_SPLIT.get(),
+                    };
+                    menu = menu.separator().item(PopupMenuItem::new(label).on_click(
+                        move |_, _, cx| {
+                            this.update(cx, |v, cx| v.reroute_item(uid.clone(), mode, cx))
+                                .ok();
+                        },
+                    ));
                 }
                 if current.is_open() {
                     menu = Self::snooze_menu_for(

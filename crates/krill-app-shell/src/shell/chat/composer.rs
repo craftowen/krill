@@ -2574,13 +2574,14 @@ impl Shell {
                             .map(|pill| div().flex_none().child(pill)),
                     )
                     .children(
-                        matches!(
+                        // A direct Home sorts out by itself what waits and what joins its turn.
+                        (matches!(
                             primary_action,
                             super::ComposerPrimaryAction::SendAndStop {
                                 send_enabled: true,
                                 ..
                             }
-                        )
+                        ) && !self.is_direct_bot_home(&key))
                         .then(|| {
                             let queue_key = key.clone();
                             let steer_key = key.clone();
@@ -3620,7 +3621,7 @@ impl Shell {
                         || ((this.effective_chat_agent_state(&escape_key, cx)
                             == krill_proto::control::AgentState::Working
                             || (this.bound_bot_id_for_chat(&escape_key, cx).is_some()
-                                && this.chat.prompt_tasks.contains_key(&escape_key)))
+                                && this.bot_prompt_in_flight(&escape_key)))
                             && this.interrupt_chat_turn(&escape_key, cx))
                     {
                         window.prevent_default();
@@ -3657,7 +3658,7 @@ impl Shell {
                         || ((this.effective_chat_agent_state(&escape_key, cx)
                             == krill_proto::control::AgentState::Working
                             || (this.bound_bot_id_for_chat(&escape_key, cx).is_some()
-                                && this.chat.prompt_tasks.contains_key(&escape_key)))
+                                && this.bot_prompt_in_flight(&escape_key)))
                             && this.interrupt_chat_turn(&escape_key, cx))
                     {
                         window.prevent_default();

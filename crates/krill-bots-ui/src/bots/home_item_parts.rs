@@ -15,8 +15,9 @@ use gpui_component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use krill_proto::SessionId;
 use krill_proto::bots::{
-    BotConfig, BotItem, BotItemActor, BotItemDecision, BotItemEvent, BotItemEventKind, BotItemLink,
-    BotRpcRequest, BotSessionSummary,
+    BotConfig, BotEngineMode, BotItem, BotItemActor, BotItemDecision, BotItemEvent,
+    BotItemEventKind, BotItemLink, BotItemRerouteMode, BotRpcRequest, BotSessionLifecycle,
+    BotSessionSummary,
 };
 
 use super::home::grouped;
@@ -32,6 +33,11 @@ pub(super) const ACTIVITY_PAGE: usize = 30;
 const LINKS_UNFOLDED: usize = 2;
 /// The open list's height cap: four and a half 28px rows, so a cut row shows there is more.
 const LINKS_MAX_HEIGHT: f32 = 142.;
+
+fn held_by_worker(item: &BotItem) -> bool {
+    let worker = |link: &BotItemLink| matches!(link, BotItemLink::Dispatch(_));
+    item.links.iter().any(worker)
+}
 
 /// The chat an item is from: the session whose bot made it, else the bot's Home Chat.
 #[derive(Debug, Clone)]
@@ -864,11 +870,9 @@ impl View {
     /// the section out.
     pub(super) fn sync_workroom(&mut self, item: &BotItem, cx: &mut Context<Self>) {
         let asked = (item.uid.clone(), item.version);
+        // Without a worker, it tells [`Self::move_of`] whether the item runs as its own work.
         if self.items.workroom_asked.as_ref() == Some(&asked)
-            || !item
-                .links
-                .iter()
-                .any(|l| matches!(l, BotItemLink::Dispatch(_)))
+            || !(held_by_worker(item) || self.is_movable(item))
         {
             return;
         }
@@ -899,6 +903,73 @@ impl View {
             .ok();
         })
         .detach();
+    }
+
+    /// Whether krilld can move this item's work in or out of its bot's Home, which only a Home
+    /// without a terminal allows.
+    fn is_movable(&self, item: &BotItem) -> bool {
+        item.status.is_open()
+            && !held_by_worker(item)
+            && self.bot_sessions.iter().any(|s| {
+                s.bot_id == item.owner_bot_id
+                    && s.engine_mode == BotEngineMode::Structured
+                    && matches!(
+                        s.lifecycle,
+                        BotSessionLifecycle::AtRest | BotSessionLifecycle::Live
+                    )
+                    && super::rpc::is_home_chat_session(s)
+            })
+    }
+
+    /// Where the open item's work can move, once its workroom says where it runs now.
+    pub(super) fn move_of(&self, item: &BotItem) -> Option<BotItemRerouteMode> {
+        let (uid, room) = self.items.workroom.as_ref()?;
+        (*uid == item.uid && self.is_movable(item)).then_some(if room.can_stop {
+            BotItemRerouteMode::MergeInto
+        } else {
+            BotItemRerouteMode::SplitParallel
+        })
+    }
+
+    pub(super) fn reroute_item(
+        &mut self,
+        uid: String,
+        mode: BotItemRerouteMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.items.busy {
+            return;
+        }
+        let rpc = self.rpc.clone();
+        let (host, rpc_gen) = (self.host.clone(), self.items.rpc_gen);
+        let busy = self.items.begin_busy();
+        self.error = None;
+        self.notice = None;
+        self.item_task = Some(cx.spawn(async move |this, cx| {
+            let moved = cx
+                .background_executor()
+                .spawn(async move { super::rpc::reroute_item(&rpc, uid, mode) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.items.finish_busy(busy);
+                if this.host == host && this.items.rpc_gen == rpc_gen {
+                    let told = moved.map_or_else(
+                        |why| why,
+                        |(item, told)| {
+                            let bot_id = item.owner_bot_id.clone();
+                            this.upsert_item(item, &bot_id);
+                            this.emit_badge(cx);
+                            told
+                        },
+                    );
+                    this.items.workroom_asked = None;
+                    this.notice = Some(told.into());
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     /// The open item's workroom, once krilld knows the worker it links.

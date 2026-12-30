@@ -506,6 +506,12 @@ pub(super) fn is_clear_slash_command_for_agent(agent: &str, payload: &str) -> bo
     false
 }
 
+/// Whether krilld clears a bot's chat on this message, which ends the turn that runs.
+pub(super) fn clears_bot_chat(payload: &str) -> bool {
+    let trimmed = payload.trim();
+    trimmed.eq_ignore_ascii_case("/clear") || trimmed.eq_ignore_ascii_case("/new")
+}
+
 /// Returns the native CLI slash command that resets conversation context for `agent`.
 /// Claude Code, Antigravity (`agy`), and Codex use `/clear` (Codex `/new` opens a git worktree modal);
 /// `OpenCode`, omp, and Pi use `/new`.

@@ -436,7 +436,9 @@ pub(super) fn turn_slice_for_assistant(
     let mut start = rel_end;
     while start > 0 {
         let prev = items.get(start - 1)?;
-        if matches!(prev.kind, ChatItemKind::User | ChatItemKind::Assistant) {
+        if matches!(prev.kind, ChatItemKind::User | ChatItemKind::Assistant)
+            && !super::work_run::is_task_row(prev)
+        {
             break;
         }
         start -= 1;

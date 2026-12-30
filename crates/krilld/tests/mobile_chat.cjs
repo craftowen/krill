@@ -230,6 +230,7 @@ function fixture(options = {}) {
     getBotItems: options.getBotItems,
     askCards: options.askCards,
     onOpenBotItem: options.onOpenBotItem,
+    onRerouteBotItem: options.onRerouteBotItem,
     belowComposer: options.belowComposer,
     onBotItemUpdated: options.onBotItemUpdated,
     visible: options.visible,
@@ -4976,6 +4977,8 @@ async function main() {
   await agyStartupAndModelApplyUx();
   await unboundEmptyAndVisibilityTransitions();
   await botChatCards();
+  await botParallelSends();
+  await botWorkRows();
 }
 
 async function agyStartupAndModelApplyUx() {
@@ -13616,6 +13619,265 @@ async function botChatCards() {
   assert.deepEqual(all("chat-divider-time", night.root).map((n) => n.textContent), ["12. 27. 오후 11:58", "오전 12:02"]);
   night.dispose();
   console.log("PASS bot chat cards: time dividers, #79 tags, task and output cards, focus-safe questions and one answer pill");
+}
+const hasClass = (cls) => (n) => String(n.className || "").split(" ").includes(cls);
+// A bot's Home that runs parallel work, in the middle of a turn. `more` changes one thing about it.
+function busyHome(more = {}) {
+  const { session, ...options } = more;
+  let now = new Date(2026, 11, 28, 9, 30).getTime();
+  class Clock extends Date {
+    constructor(...args) {
+      if (args.length) super(...args);
+      else super(now);
+    }
+    static now() {
+      return now;
+    }
+  }
+  const chat = [{ id: "1", kind: "user", text: "Start the report", at: new Date(now - 60000).toISOString() }],
+    home = { session_id: 7, kind: "home", live: true, working: true, pid: 0, engine_mode: "structured", lifecycle: "live", ...session },
+    prompts = [],
+    f = fixture({
+      Date: Clock,
+      botSession: true,
+      botId: "b1",
+      session: { id: 7, state: "Working", cwd: "/work" },
+      capabilities: { chat_tail: true, chat_composer: true, chat_interrupt: true, bots_parallel: true },
+      isHomeSession: () => home.kind === "home",
+      getBotSession: () => home,
+      handler: async (req) => {
+        if (req.action === "chat_poll")
+          return {
+            generation: "g1",
+            agent: "claude",
+            bound: true,
+            page_start: req.latest ? 0 : req.offset,
+            next_offset: chat.length,
+            items: chat.slice(req.latest ? 0 : req.offset),
+          };
+        if (req.action !== "prompt") return {};
+        const answer = deferred();
+        prompts.push({ text: req.text, mode: req.mode, ...answer });
+        return answer.promise;
+      },
+      ...options,
+    });
+  return Object.assign(f, {
+    chat,
+    home,
+    prompts,
+    bubbles: () => f.find("chat-feed").children.filter(hasClass("chat-optimistic")).map((n) => n.children[0].textContent),
+    send: async (text) => {
+      f.input(text);
+      f.submit();
+      await flush();
+    },
+    row: async (...rows) => {
+      chat.push(...rows.map((r) => ({ kind: "user", at: new Date(now).toISOString(), ...r })));
+      await f.entry.pollNow();
+      await flush();
+    },
+    later: async (ms) => {
+      now += ms;
+      await f.entry.pollNow();
+      await flush();
+    },
+    turn: async (state) => {
+      home.working = state === "Working";
+      f.state.sessions.set(7, { id: 7, state, cwd: "/work" });
+      f.update();
+      await flush();
+    },
+  });
+}
+// A Home with parallel work takes every message at once and keeps each bubble until its own row.
+async function botParallelSends() {
+  {
+    const f = busyHome();
+    await flush();
+    f.input("One");
+    const queue = f.find("chat-composer").descendants().find(hasClass("composer-queue")),
+      steer = f.find("chat-composer").descendants().find(hasClass("composer-steer"));
+    assert.equal(queue.hidden, true, "nothing waits in the app, so there is no queue button");
+    assert.equal(steer.hidden, false, "interrupting on purpose stays possible");
+    await f.send("One");
+    await f.send("Same");
+    await f.send("Same");
+    assert.deepEqual(f.prompts.map((p) => [p.text, p.mode]), [["One", undefined], ["Same", undefined], ["Same", undefined]], "all three left at once, without steer, before any was answered");
+    assert.equal(f.entry.queuedPrompts?.length || 0, 0);
+    assert.deepEqual(f.bubbles(), ["One", "Same", "Same"]);
+    f.prompts.forEach((p) => p.resolve({ sent: true }));
+    await flush();
+    assert.deepEqual(f.bubbles(), ["One", "Same", "Same"], "accepted messages without a row stay on screen");
+    // Rows arrive in the order the daemon ran them, not in the order they were sent.
+    await f.row({ id: "2", text: "Same", tool_name: "krill:item:parallel", tool_id: "i5" });
+    assert.deepEqual(f.bubbles(), ["One", "Same"], "one row settles one of two equal messages");
+    // The turn ends with one message still in Home's queue: an answer or a pause must not take it away.
+    await f.row({ id: "3", kind: "assistant", text: "Report done" });
+    await f.turn("Done");
+    await f.later(60000);
+    assert.deepEqual(f.bubbles(), ["One", "Same"]);
+    await f.row({ id: "4", text: "One" });
+    assert.deepEqual(f.bubbles(), ["Same"]);
+    // A page re-read from the start must not match an old row.
+    f.chat.unshift({ id: "0", kind: "user", text: "Same", at: f.chat[0].at });
+    f.update();
+    await flush();
+    assert.deepEqual(f.bubbles(), ["Same"]);
+    // Two idle minutes without a row: the daemon has nothing left to run.
+    await f.later(61000);
+    await f.later(121000);
+    assert.deepEqual(f.bubbles(), []);
+    assert.deepEqual(f.errors, []);
+    f.dispose();
+  }
+  {
+    // A failed message goes back to the composer, or beside a newer draft into the strip. It is never lost.
+    const f = busyHome();
+    await flush();
+    await f.send("First");
+    f.prompts[0].reject(Error("connection lost"));
+    await flush();
+    assert.equal(f.find("chat-input").value, "First");
+    assert.deepEqual(f.bubbles(), []);
+    await f.send("First");
+    f.input("Newer draft");
+    f.prompts[1].reject(Error("connection lost"));
+    await flush();
+    assert.equal(f.find("chat-input").value, "Newer draft");
+    assert.deepEqual(Array.from(f.entry.queuedPrompts, (q) => q.text), ["First"]);
+    assert.equal(f.entry.queuePaused, true, "a failed message waits for its owner");
+    f.dispose();
+  }
+  {
+    // Messages an older session held in the app leave as soon as the Home takes them.
+    const f = busyHome();
+    await flush();
+    f.entry.queuedPrompts = [{ id: 1, text: "Held", attachments: [] }];
+    f.update();
+    await flush();
+    assert.deepEqual(f.prompts.map((p) => [p.text, p.mode]), [["Held", undefined]]);
+    f.dispose();
+  }
+  {
+    // A photo's row starts with where the host put it, and a very long message's row is cut short.
+    const f = busyHome();
+    await flush();
+    const long = "가나다라 ".repeat(1500).trim();
+    for (const text of ["", "Look at this", long]) {
+      if (text !== long) f.entry.attachments = [{ status: "ready", name: "a.png", prepared: { mime: "image/png", data: "AA==" } }];
+      await f.send(text);
+      f.prompts.at(-1).resolve({ sent: true });
+      await flush();
+    }
+    assert.equal(f.prompts.length, 3);
+    assert.equal(f.bubbles().length, 3);
+    await f.row({ id: "2", text: "Look elsewhere" }, { id: "3", text: "'/tmp/a b/krill-paste/mobile-0a.png' '/tmp/a b/krill-paste/mobile-0b/O'\"'\"'Brien 1.pdf' Look at this" });
+    assert.equal(f.bubbles().length, 2);
+    assert.equal(f.bubbles()[0], "Photo", "only its own row settles a photo message");
+    await f.row({ id: "4", text: "'/tmp/a b/krill-paste/mobile-0c.png'" });
+    assert.equal(f.bubbles().length, 1);
+    await f.row({ id: "5", text: long.slice(0, 6000) });
+    assert.deepEqual(f.bubbles(), []);
+    f.dispose();
+  }
+  // Everything else keeps its queue: an older daemon, a terminal bot, a bot's other chats and plain agent chats.
+  for (const [name, more] of [
+    ["an older daemon", { capabilities: { chat_tail: true, chat_composer: true, chat_interrupt: true } }],
+    ["a terminal bot", { session: { engine_mode: "pty", pid: 42 } }],
+    ["a chat in terminal takeover", { session: { lifecycle: "pty_takeover", pid: 42 } }],
+    ["a bot's other chat", { session: { kind: "chat" } }],
+    ["a plain agent chat", { botSession: false, getBotSession: undefined, isHomeSession: undefined }],
+  ]) {
+    const f = busyHome(more);
+    await flush();
+    f.input("Later");
+    const queue = f.find("chat-composer").descendants().find(hasClass("composer-queue"));
+    assert.equal(queue.hidden, false, `${name} keeps the queue button`);
+    queue.click();
+    await flush();
+    assert.deepEqual(Array.from(f.entry.queuedPrompts, (q) => q.text), ["Later"], `${name} holds the message`);
+    assert.equal(f.prompts.length, 0);
+    await f.turn("Done");
+    assert.deepEqual(f.prompts.map((p) => p.text), ["Later"], `${name} sends it once the turn ends`);
+    f.dispose();
+  }
+  console.log("PASS bot home parallel sends: instant prompts, one bubble per message until its row, failed text kept, other chats keep their queue");
+}
+// Messages the daemon sent to a work, and the work's answer, each carry that work's card.
+async function botWorkRows() {
+  const items = [{ uid: "i5", number: 5, title: "Fix the invoice", status: "working", last_activity_at_ms: 0 }],
+    opened = [],
+    moves = [];
+  let moving = deferred();
+  const f = busyHome({
+    getBotItems: () => items,
+    onOpenBotItem: (item) => opened.push(item.uid),
+    onRerouteBotItem: (item, mode) => {
+      moves.push([item.uid, mode]);
+      return moving.promise;
+    },
+  });
+  await flush();
+  await f.row(
+    { id: "2", text: "Fix the invoice total", tool_name: "krill:item:parallel", tool_id: "i5", title: "" },
+    { id: "3", kind: "tool_call", tool_name: "Bash", tool_id: "t1", text: "ls" },
+    { id: "4", text: "Use the new rate", tool_name: "krill:item:steer", tool_id: "i5" },
+    { id: "5", text: "And the footer", tool_name: "krill:item:queue", tool_id: "i5" },
+    { id: "6", kind: "assistant", text: "**#5 Fix the invoice**\n\nThe total is fixed.", title: "Fix the invoice", tool_name: "krill:item:result", tool_id: "i5" },
+    { id: "7", kind: "tool_call", tool_name: "Bash", tool_id: "t2", text: "pwd" },
+  );
+  const feed = f.find("chat-feed"),
+    cards = () => feed.children.filter((n) => n.dataset?.botNoteId?.startsWith("row:")),
+    card = (id) => cards().find((n) => n.dataset.botNoteId === `row:${id}`),
+    label = (id) => card(id).children.slice(1).map((n) => n.textContent),
+    order = () => feed.children.map((n) => n.dataset?.botNoteId || n._item?.id || n.className).filter((id) => !String(id).includes("divider"));
+  assert.deepEqual(order(), ["1", "2", "row:2", "chat-tool-run", "4", "row:4", "5", "row:5", "row:6", "6", "chat-tool-run"], "a card follows each routed message and opens each answer");
+  const rowOf = (id) => feed.children.find((n) => n._item?.id === id);
+  assert(hasClass("chat-user")(rowOf("2")) && rowOf("2").textContent.includes("Fix the invoice total"), "the owner's words stay the owner's bubble");
+  assert(rowOf("6").textContent.startsWith("The total is fixed."), "the answer does not repeat its card's title");
+  assert(!f.root.textContent.includes("krill:item"), "no internal name reaches the screen");
+  assert(card("2").textContent.startsWith("#5 Fix the invoice"));
+  card("6").children[0].click();
+  assert.deepEqual(opened, ["i5"], "a tap opens the work");
+
+  // A new work can go back to the chat. Of the messages added to a work only the last one can leave.
+  assert.deepEqual(["2", "4", "5", "6"].map(label), [["Merge into chat"], [], ["Split into its own work"], []]);
+  card("2").children[1].click();
+  await flush();
+  assert.deepEqual(moves, [["i5", "merge_into"]]);
+  assert.deepEqual(label("2"), [], "the button leaves with the tap");
+  moving.resolve(false);
+  await flush();
+  assert.deepEqual(label("2"), ["Merge into chat"], "and comes back when nothing moved");
+  moving = deferred();
+  card("5").children[1].click();
+  await flush();
+  assert.deepEqual(moves.at(-1), ["i5", "split_parallel"]);
+  moving.resolve(true);
+  await flush();
+  assert.deepEqual(label("5"), []);
+
+  // The cards follow the work, and a finished one cannot move.
+  items[0] = { ...items[0], status: "done", closed_at_ms: 1 };
+  f.setBotItems(items);
+  assert.deepEqual(["2", "4", "5", "6"].flatMap(label), []);
+  assert(["2", "6"].every((id) => card(id).textContent.includes("Done")));
+  assert.deepEqual(f.errors, []);
+  f.dispose();
+
+  // Without parallel work on the host the cards still read well and offer nothing the host cannot do.
+  const old = busyHome({ getBotItems: () => [], capabilities: { chat_tail: true }, onOpenBotItem: (item) => opened.push(item.uid) });
+  await flush();
+  await old.row({ id: "2", text: "Fix the invoice total", tool_name: "krill:item:parallel", tool_id: "i5" });
+  const only = old.find("chat-feed").children.find((n) => n.dataset?.botNoteId === "row:2");
+  assert.equal(only.children.length, 1);
+  assert(only.textContent.startsWith("Fix the invoice total"), "a work the phone has not loaded is named by its message");
+  assert(!/undefined|Unknown/.test(only.textContent), only.textContent);
+  only.children[0].click();
+  assert.equal(opened.at(-1), "i5");
+  old.dispose();
+  console.log("PASS bot work rows: owner bubbles, status and answer cards, merge and split on the right rows only");
 }
 main().catch((error) => {
   console.error(error);

@@ -16,8 +16,8 @@ use super::ui_tests::{SESSION, active_spinners, bot_for, fixture, poll_items, sn
 use super::*;
 
 /// 2026-12-30 03:30 UTC.
-const NOW: u64 = 1_798_601_400;
-const MINUTE: u64 = 60;
+pub(super) const NOW: u64 = 1_798_601_400;
+pub(super) const MINUTE: u64 = 60;
 
 /// An answer krilld was sent: the item, and the option's position or the words.
 type Answer = (String, Option<u32>, Option<String>);
@@ -74,7 +74,7 @@ impl Daemon {
     }
 }
 
-fn bot_id() -> BotId {
+pub(super) fn bot_id() -> BotId {
     BotId::new("orca-like").unwrap()
 }
 
@@ -94,7 +94,7 @@ fn event(item: &BotItem, kind: BotItemEventKind, text: &str, at_secs: u64) -> Bo
 }
 
 /// An item that reached `status` at `at_secs`, a minute after it was added.
-fn item(number: u64, title: &str, status: BotItemStatus, at_secs: u64) -> BotItem {
+pub(super) fn item(number: u64, title: &str, status: BotItemStatus, at_secs: u64) -> BotItem {
     let at_ms = at_secs * 1_000;
     let mut item = BotItem {
         uid: format!("item-{number}"),
@@ -124,7 +124,7 @@ fn item(number: u64, title: &str, status: BotItemStatus, at_secs: u64) -> BotIte
     item
 }
 
-fn working(number: u64, title: &str) -> BotItem {
+pub(super) fn working(number: u64, title: &str) -> BotItem {
     item(number, title, BotItemStatus::Working, NOW - 5 * MINUTE)
 }
 
@@ -155,7 +155,7 @@ fn asking(
     item
 }
 
-fn said(kind: ChatItemKind, text: &str, at_secs: u64) -> ChatItem {
+pub(super) fn said(kind: ChatItemKind, text: &str, at_secs: u64) -> ChatItem {
     ChatItem {
         kind,
         text: text.into(),
@@ -189,7 +189,7 @@ fn work_chat<'a>(
 }
 
 /// Reads the bot's items again, as the next poll does.
-fn reread(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+pub(super) fn reread(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     shell.update(cx, |s, cx| {
         s.reread_bot_items(&krill_app_core::hosts::HostId::Local);
         cx.notify();
@@ -197,19 +197,22 @@ fn reread(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+pub(super) fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
     cx.debug_bounds(selector)
         .unwrap_or_else(|| panic!("{selector} is drawn"))
 }
 
-fn click(cx: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let at = bounds(cx, selector).center();
     cx.simulate_click(at, Modifiers::default());
     cx.run_until_parked();
 }
 
 /// What the right panel shows: whether an item's page is open, and the list's filter.
-fn workroom(shell: &Entity<Shell>, cx: &VisualTestContext) -> (bool, Option<LiveStatus>) {
+pub(super) fn workroom(
+    shell: &Entity<Shell>,
+    cx: &VisualTestContext,
+) -> (bool, Option<LiveStatus>) {
     shell.read_with(cx, |s, cx| {
         assert!(!s.panel_collapsed, "the workroom is open");
         let view = s.bot_ui.panel.view.as_ref().unwrap().read(cx);
@@ -220,7 +223,7 @@ fn workroom(shell: &Entity<Shell>, cx: &VisualTestContext) -> (bool, Option<Live
     })
 }
 
-fn close_panel(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+pub(super) fn close_panel(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     shell.update(cx, |s, cx| {
         s.toggle_panel(cx);
         assert!(s.panel_collapsed);

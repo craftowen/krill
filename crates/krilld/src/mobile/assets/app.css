@@ -129,7 +129,6 @@ button.account-row:disabled{opacity:1}
 .workspace-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--surface-panel)}
 .workspace-filters>select{flex:1;min-width:0;width:calc(50% - 4px);padding:6px 8px}
 .workspace-filters>.text-button{flex:none;min-height:32px;margin:0;padding:4px 8px}
-/* Orca 작업 공간 옵션 패널(프로젝트·묶음·정렬·필터, PC와 공유). */
 .workspace-options{display:block;padding:4px 0 8px;max-height:min(70svh,560px);overscroll-behavior:contain}
 .options-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 16px}
 .options-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
@@ -228,7 +227,6 @@ button.account-row:disabled{opacity:1}
 .chat-tool-call[open]>*+*,.chat-tool-result[open]>*+*,.chat-reasoning[open]>*+*{margin-top:4px}
 .chat-status>[data-state=Waiting]{color:var(--status-waiting)}.chat-status>[data-state=Blocked]{color:var(--status-blocked)}.chat-status>[data-state=Working]{color:var(--status-working)}.chat-composer button{min-height:32px}
 .chat-composer{padding:6px 8px calc(6px + max(0px, env(safe-area-inset-bottom) - var(--keyboard-inset,0px)));gap:6px}.chat-input{min-height:44px;max-height:140px;resize:none;padding:8px 10px}
-/* Shared desktop connections and compact Orca-style account rows. */
 .home-section-heading>small{font-size:calc(11px * var(--ui-scale,1));font-weight:600;color:var(--text-muted)}
 .home-section-heading h2{margin:0}.home-desktops{display:flex;flex-direction:column;gap:var(--space-sm)}
 .host-main>svg{width:14px;flex:none;margin-left:auto;color:var(--text-muted)}
@@ -328,7 +326,6 @@ button.account-row:disabled{opacity:1}
 }
 .large-workspace-list .tree-node{content-visibility:auto;contain-intrinsic-block-size:auto calc(3 * var(--space-xl))}
 .large-workspace-list .tree-node:focus-within{content-visibility:visible}
-/* Orca식 세션 헤더·탭바·하단 도크·빠른 명령·Chat 컴포저. */
 .session .command-dock{padding-bottom:max(4px,calc(env(safe-area-inset-bottom) - var(--keyboard-inset,0px)));-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 .session .command-dock textarea{-webkit-user-select:text;user-select:text}
 #mobile-app .session.screen>.page-header{position:relative;z-index:1;min-height:44px;padding:0 4px}
@@ -475,7 +472,6 @@ html.keyboard-open #mobile-app .chat-composer-box>.chat-input{max-height:min(96p
 .status-dot.blocked{background:var(--status-blocked)}
 @media(prefers-reduced-motion:reduce){.status-dot.working,.spinner{animation:none}.status-dot.working::before,.spinner::before{background:var(--spin-fg)}.status-dot.working::after,.spinner::after{display:none}}
 .activity-line>.agent-icon{vertical-align:middle;margin-right:4px}
-/* Orca Create worktree sheet & floating action button. */
 .workspaces.screen{position:relative}
 .workspaces:has(.workspace-options:not([hidden]))>.new-workspace-fab{display:none}
 .new-workspace-fab{position:fixed;right:max(18px,calc(env(safe-area-inset-right) + 18px));bottom:max(20px,calc(env(safe-area-inset-bottom) + 16px));z-index:12;width:54px;height:54px;border-radius:27px;border:1px solid var(--border);background:var(--surface-raised);color:var(--foreground);box-shadow:0 8px 24px rgba(0,0,0,.38);display:grid;place-items:center;padding:0}
@@ -587,7 +583,6 @@ button.quick-action-insert:active{background:var(--surface-raised)}
 #mobile-app .session .command-dock>.accessory-row>.live-focus-target>svg{width:20px;height:20px}
 #mobile-app .session .command-dock>.accessory-row>.live-focus-target:focus-visible{outline:2px solid var(--foreground);outline-offset:-2px}
 #mobile-app .session .command-dock>.accessory-row>.live-focus-target[aria-pressed=true]{background:var(--surface-raised);color:var(--foreground)}
-/* Installed command discovery shares the saved quick-action controls. */
 .quick-actions-header{flex-wrap:wrap}
 .quick-catalog{display:flex;flex-direction:column;gap:var(--space-sm);min-width:0}
 .quick-catalog>.quick-actions-header{align-items:center;justify-content:space-between}
@@ -597,7 +592,6 @@ button.quick-action-insert:active{background:var(--surface-raised)}
 .quick-catalog-status{min-height:3em;font-size:var(--font-meta)}
 .quick-catalog .quick-action-card>button{min-height:44px;max-width:40%;flex:none;white-space:normal;overflow-wrap:anywhere;padding:var(--space-sm)}
 .quick-catalog .quick-action-insert p{padding:0;font-size:var(--font-meta);overflow-wrap:anywhere}
-/* Keep discovery beside the draft, using the shared mobile tokens. */
 .chat-composer-box{position:relative}
 .chat-composer-suggestions{position:absolute;inset-inline:0;bottom:calc(100% + var(--space-sm));z-index:3;max-height:min(calc(var(--vv-height,100svh) * .46),23rem);overflow:auto;overscroll-behavior:contain;padding:var(--space-xs) var(--space-md) var(--space-md);border:1px solid var(--border);border-radius:14px;background:var(--surface-panel);box-shadow:0 12px 32px rgb(0 0 0 / 36%);color:var(--foreground);font-size:var(--font-meta)}
 .chat-composer-suggestions>.chat-actions{justify-content:space-between;flex-wrap:nowrap;min-height:var(--touch-target);padding-left:var(--space-xs);font-weight:600}
@@ -665,7 +659,6 @@ button.quick-action-insert:active{background:var(--surface-raised)}
 /* Extends down to the screen edge and up to the input row, preserving touch target without overlapping adjacent buttons. */
 #mobile-app .composer-pill::after{content:"";position:absolute}
 #mobile-app .composer-leading>.composer-icon::after{content:"";position:absolute}
-/* Orca chat empty, jump-to-latest, and modal Model & Effort sheet. */
 .chat-view{position:relative}
 .chat-jump-bottom,.chat-process-toggle{position:absolute;right:10px;z-index:2;display:grid;place-items:center;width:38px;height:38px;min-width:38px;min-height:38px;border-radius:50%;border:1px solid var(--floating-border);background:var(--composer-surface);color:var(--foreground);box-shadow:0 4px 16px rgba(0,0,0,.32)}
 .chat-jump-bottom{bottom:calc(var(--chat-float-bottom,var(--chat-composer-h,116px)) + 12px)}
@@ -705,7 +698,6 @@ dialog.chat-model-sheet::backdrop{background:rgb(0 0 0 / 55%)}
 .chat-picker-note{margin:0;padding:2px 4px;font-size:var(--font-meta);line-height:1.45}
 .context-sheet-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;min-height:46px}
 .context-sheet-row+.context-sheet-row{background-image:linear-gradient(var(--border),var(--border));background-size:calc(100% - 16px) 1px;background-position:right top;background-repeat:no-repeat}
-/* Orca Session Tabs (count pill + grouped Tabs Sheet) + New Tab grid + Workspaces agent pills. */
 #mobile-app .session-tabs :is(.tab-count-btn,.tab-add){align-self:center;width:36px;min-width:36px;height:36px;min-height:36px;margin:0 4px;border-radius:var(--radius-pill);display:grid;place-items:center;flex:none}
 #mobile-app .session-tabs .tab-count-btn{position:relative;color:var(--foreground);background:transparent}
 .tab-count-box{height:19px;border:1.8px solid currentColor;border-radius:6px;display:grid;place-items:center;font-size:calc(11px * var(--ui-scale,1));font-weight:700;line-height:1}
@@ -728,7 +720,6 @@ dialog.chat-model-sheet::backdrop{background:rgb(0 0 0 / 55%)}
 .workspace-agent-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:var(--radius-pill);background:var(--surface-raised);font-size:calc(11px * var(--ui-scale,1));color:var(--foreground);max-width:100%}
 .workspace-agent-pill>.status-dot{width:8px;height:8px;--spin-w:1.6px}
 .workspace-agent-pill>svg{width:12px;height:12px}
-/* Orca MobileHomeTabBar 1:1 parity: 5 equal tabs, 52px bar + safe area, icon-only press scale, amber badges. */
 .tab-bar{order:100;flex:none;display:flex;flex-direction:row;border-top:1px solid var(--border-subtle);background:var(--bg-base);padding:6px max(4px,env(safe-area-inset-right)) max(env(safe-area-inset-bottom),16px) max(4px,env(safe-area-inset-left))}
 html.ios-home-indicator .tab-bar{padding-bottom:max(env(safe-area-inset-bottom),34px)}
 html.ios-tablet-home-indicator .tab-bar{padding-bottom:max(env(safe-area-inset-bottom),21px)}
@@ -765,7 +756,6 @@ html.keyboard-open:has(input:focus,textarea:focus,[contenteditable]:focus) .scre
 .home-desktop-group .host-identity>strong{font-size:calc(16px * var(--ui-scale,1));font-weight:500;line-height:1.35}
 .home-desktop-group .host-status,.home-desktop-group .session-summary{font-size:calc(13px * var(--ui-scale,1));line-height:1.45;color:var(--muted-foreground)}
 .home-desktop-group .host-main{align-items:flex-start}.home-desktop-group .host-main>svg{align-self:center}
-/* Orca host page: circular back control over a large host title, light project headers, and options/search/new in a bottom bar. */
 .page-header.host-header>.icon-button:first-child{width:44px;height:44px;min-width:44px;min-height:44px;border-radius:22px;background:var(--surface-raised);display:grid;place-items:center}
 .page-header.host-header{flex-wrap:wrap;border:0;background:transparent;padding:8px 16px 4px;gap:8px}
 .page-header.host-header .header-copy{order:3;flex-basis:100%;padding:6px 4px 0}.page-header.host-header>.reconnect-chip{margin-left:auto}
@@ -803,14 +793,12 @@ html.keyboard-open:has(input:focus,textarea:focus,[contenteditable]:focus) .scre
 #mobile-app .session .command-dock :is(.accessory-key){padding:0 12px;border-radius:10px;font-family:inherit;font-size:calc(14px * var(--ui-scale,1));color:var(--foreground);background:var(--surface-raised)}
 #mobile-app .session .accessory-row{border-top:0}#mobile-app .session .accessory-row>.photo-attach{border-radius:22px;color:var(--foreground)}
 #mobile-app .session.screen>.page-header>.icon-button svg{stroke-width:2.4}#mobile-app .session .command-dock .accessory-key:has(svg){padding:0 10px}
-/* Orca settings menu and Usage tab: one-line icon rows inside rounded groups. */
 .settings-list{padding:8px 16px calc(24px + env(safe-area-inset-bottom))}.settings-menu{padding:0}
 .settings-menu>.setting-link{min-height:52px;margin:0;padding:0 16px;gap:16px;border:0;border-radius:0;background-color:transparent}
 .settings-menu>*+*:before{left:52px;right:0}.settings-group.settings-menu{border-radius:16px}
 .settings-menu>.setting-link strong{font-size:calc(16px * var(--ui-scale,1));font-weight:400}.settings-menu>.setting-link small{display:none}
 .settings-menu>.setting-link>svg:first-child{width:20px;height:20px;color:var(--muted-foreground)}
 .page-header.large.title-header{padding:8px 20px 4px}.page-header.title-header .header-sub{font-size:calc(13px * var(--ui-scale,1))}
-/* Orca settings subpages: circular back over a centered title; choices are checkmarked rows in a rounded group under a small label. */
 #mobile-app :is(.settings,.details).screen>.page-header:not(.title-header){min-height:60px;padding:8px 12px;gap:8px;background:var(--surface-base)}
 #mobile-app :is(.settings,.details).screen>.page-header:not(.title-header)>.icon-button:first-child{width:44px;height:44px;min-width:44px;min-height:44px;border-radius:22px;background:var(--surface-raised);color:var(--foreground)}
 #mobile-app :is(.settings,.details).screen>.page-header:not(.title-header) .header-copy{text-align:center;padding-right:52px}#mobile-app :is(.settings,.details).screen>.page-header:not(.title-header) h1{font-size:calc(17px * var(--ui-scale,1));font-weight:700}
@@ -924,7 +912,6 @@ mark.chat-search-mark-active{background:var(--search-mark-active-bg);color:var(-
 .bot-group-msg{min-width:0;max-width:100%;overflow-wrap:anywhere;padding:8px 0;display:flex;flex-direction:column;gap:4px}
 .bot-group-msg p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .sheet-field-label{font-size:calc(12px * var(--ui-scale,1));font-weight:600;color:var(--text-muted);margin-top:4px}
-/* Device filter pill and device badges. */
 .device-filter-pill{display:inline-flex;align-items:center;gap:6px;min-height:var(--touch-target);max-width:52%;padding:0 12px;border:1px solid var(--border);border-radius:var(--radius-pill);background:var(--surface-raised);color:var(--foreground);font-size:var(--font-meta);font-weight:600;flex:0 1 auto;min-width:var(--touch-target)}
 .device-filter-pill>svg{width:14px;height:14px;color:var(--muted-foreground);flex:none}
 .device-filter-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -942,7 +929,6 @@ mark.chat-search-mark-active{background:var(--search-mark-active-bg);color:var(-
 .workspaces:has(>.tab-bar)>.workspace-bottom-bar{order:90;padding-bottom:8px}
 .bots .filter-chip,.up-next .filter-chip,.bots .small{min-height:var(--touch-target);min-width:var(--touch-target)}
 .bots .home-section-heading{margin-top:4px;align-items:center}
-/* Bot avatars and the bot session screen (#/bots/:id). */
 .bot-avatar.has-color{color:var(--on-accent)}
 .bot-avatar-xs{width:20px;height:20px;border-radius:6px;font-size:calc(11px * var(--ui-scale,1))}
 .bot-avatar-sm{width:28px;height:28px;border-radius:8px;font-size:calc(13px * var(--ui-scale,1))}
@@ -954,7 +940,6 @@ mark.chat-search-mark-active{background:var(--search-mark-active-bg);color:var(-
 
 .bot-seg-badge{flex:none;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--status-waiting);color:var(--surface-base);font-size:calc(10px * var(--ui-scale,1));font-weight:700;line-height:16px;text-align:center;font-variant-numeric:tabular-nums}
 .bot-seg-badge.blocked{background:var(--status-blocked)}
-/* Orca 1.4.274 bot session header (48px), single-row tab bar and panel sheet. */
 .bot-workspace.screen{max-width:none;background:var(--grouped-page)}
 #mobile-app .bot-workspace.screen>.page-header.bot-session-header{min-height:48px;height:auto;padding:2px 6px;gap:2px;flex-wrap:nowrap;background:var(--surface-panel);border-bottom:1px solid var(--border)}
 #mobile-app .bot-workspace.screen>.page-header.bot-session-header>.icon-button,#mobile-app :is(.settings,.details).bot-workspace.screen>.page-header.bot-session-header:not(.title-header)>.icon-button:first-child{position:relative;width:44px;min-width:44px;height:44px;min-height:44px;border-radius:22px;background:transparent;color:var(--foreground);flex:none}
@@ -1089,7 +1074,6 @@ body[data-has-composer=true] .voice-pill{bottom:min(calc(var(--vv-height,100svh)
 .voice-status-pill[data-status=ready]{color:var(--status-done)}
 .voice-status-pill[data-status=loading]{color:var(--status-working)}
 .voice-status-pill[data-status=not_running],.voice-status-pill[data-status=not_installed]{color:var(--status-blocked)}
-/* Orca Bots Hub rows (Wy/Ry/Pc layout) */
 .orca-bots-list{flex-shrink:0;border-radius:16px;background:var(--group-surface);overflow:hidden}
 .orca-bots-list>*+*{background-image:linear-gradient(var(--border),var(--border));background-size:calc(100% - 68px) 1px;background-position:right top;background-repeat:no-repeat}
 .orca-bot-row,#mobile-app .orca-bot-row{display:flex;align-items:center;gap:12px;width:100%;flex-shrink:0;min-height:64px;padding:10px 16px;text-align:left;background-color:transparent;color:var(--foreground)}
@@ -1116,7 +1100,6 @@ body[data-has-composer=true] .voice-pill{bottom:min(calc(var(--vv-height,100svh)
 .orca-bot-preview.is-waiting{color:var(--status-waiting)}
 .orca-bot-preview.is-error{color:var(--status-blocked)}
 .orca-bot-hint{flex:none;font-size:calc(11px * var(--ui-scale,1));color:var(--text-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
-/* Orca Agents tab */
 .agents-options-btn{position:relative}
 .agents-options-dot{position:absolute;top:9px;right:9px;width:7px;height:7px;border-radius:50%;background:var(--accent);pointer-events:none}
 .agents-search-wrap{flex:none;padding:6px 16px 8px}
@@ -1173,7 +1156,6 @@ body[data-has-composer=true] .voice-pill{bottom:min(calc(var(--vv-height,100svh)
 .ios-switch-track::before{content:"";position:absolute;top:2px;left:2px;width:24px;height:24px;border-radius:50%;background:#ffffff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:transform 180ms cubic-bezier(.23,1,.32,1)}
 .agents-opt-switch[aria-checked=true] .ios-switch-track{background:var(--status-green)}
 .agents-opt-switch[aria-checked=true] .ios-switch-track::before{transform:translateX(20px)}
-/* Refined iOS/Orca Settings page, collapsible Voice/Pipito card, and native iOS switches */
 .settings-group{background:var(--group-surface);border-radius:16px;overflow:hidden}
 .settings-group>*+*:before{left:16px;right:0}
 .settings-group.settings-menu>*+*:before{left:52px;right:0}
@@ -1281,7 +1263,6 @@ html,body{overscroll-behavior:none;touch-action:pan-y}
 .voice-chips{max-height:220px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;touch-action:pan-y;padding:2px 0 18px;-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 20px),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 20px),transparent)}
 @media(min-width:600px){#sheet-content{border-bottom:1px solid var(--floating-border)}}
 @media(orientation:landscape) and (max-height:500px){.sheet:has(.bot-panel-sheet){max-height:max(44px,calc(100% - 12px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - var(--keyboard-inset,0px)))}.sheet:has(.bot-panel-sheet)>#sheet-content{padding:8px 12px;gap:6px}.sheet:has(.bot-panel-sheet) h2{font-size:var(--font-body);padding:0 2px}.bot-panel-sheet{gap:6px}.bot-panel-body{gap:8px}#mobile-app .chat-composer{padding:2px 8px calc(4px + max(0px,env(safe-area-inset-bottom) - var(--keyboard-inset,0px)))}html.keyboard-open #mobile-app .chat-composer{padding-bottom:4px}.chat-composer-box{padding:6px 10px;gap:4px}}
-/* Orca 1.4.288 mobile polish: surfaces, reading rhythm, press feedback, hairlines and motion. */
 :is(.sheet-action,.sheet-cancel,.setting-link,.workspace-row,.host-main,.worktree-picker-row,.worktree-source-row,.project-choice-row,.chat-composer-option,.orca-bot-row,.agent-row-main,.settings-disclosure-trigger):active{opacity:1}
 :is(.sheet-action,.sheet-cancel,.setting-link,.workspace-row,.host-main,.worktree-picker-row,.worktree-source-row,.project-choice-row,.chat-composer-option):not(:disabled):active{background-color:var(--pressed-fill)}
 .chat-view,#mobile-app .chat-composer{background:var(--chat-canvas)}
@@ -1469,7 +1450,6 @@ html.ios-home-indicator body:is([data-screen=session],[data-screen=bots])[data-h
 .chat-reply-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #mobile-app .chat-reply-cancel{min-width:38px;min-height:34px;padding:0 6px}
 .bot-archive-banner{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;border-bottom:1px solid var(--border);background:var(--surface-raised);font-size:var(--font-meta);color:var(--muted-foreground)}
-/* Work list and item view. */
 .bot-item-group{display:flex;gap:6px;margin:6px 2px 0;font-size:var(--font-meta);font-weight:600}
 .bot-item-card{flex-direction:row;gap:0;padding:0}
 #mobile-app .bot-workroom-open-btn{flex:1;min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:4px;padding:12px 0 12px 14px;text-align:start}
@@ -1637,6 +1617,7 @@ html.keyboard-open .bot-group-mentions{display:none}
 .chat-card.chat-bot-note:has(>.bot-card){padding:0}
 #mobile-app .bot-card{display:flex;align-items:center;gap:12px;width:100%;min-height:56px;padding:10px 12px;border-radius:18px;background:var(--sheet-group);color:var(--foreground);text-align:start;text-decoration:none}
 #mobile-app .bot-workspace .bot-card{background:var(--composer-surface)}
+#mobile-app .bot-card+.bot-fold-btn{margin:-12px 0 -6px 60px}
 .bot-tile{flex:none;display:grid;place-items:center;width:36px;height:36px;border-radius:10px;background:var(--translucent-fill);color:var(--muted-foreground);font-size:10px;font-weight:700}
 .bot-tile.waiting{color:var(--status-waiting)}
 .bot-tile.working{color:var(--status-working)}
