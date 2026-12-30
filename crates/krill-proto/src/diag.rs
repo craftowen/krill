@@ -239,6 +239,19 @@ fn rule(pattern: &str) -> Regex {
 /// Windows(`C:\Users\<이름>`)·macOS(`/Users/<이름>`)·Linux(`/home/<이름>`) 홈 경로의 사용자명.
 #[must_use]
 pub fn redact(text: &str) -> String {
+    apply_rules(text, usize::MAX)
+}
+
+/// [`redact`]와 같은 규칙으로 비밀값만 가리고 홈 경로는 그대로 둔다. 에이전트가 계속 읽을 글에 쓴다.
+#[must_use]
+pub fn redact_secrets(text: &str) -> String {
+    apply_rules(text, SECRET_RULES)
+}
+
+/// `apply_rules` 규칙 중 앞에서부터 비밀값을 다루는 개수. 나머지는 홈 경로 규칙이다.
+const SECRET_RULES: usize = 4;
+
+fn apply_rules(text: &str, limit: usize) -> String {
     static RULES: LazyLock<[(Regex, &str); 8]> = LazyLock::new(|| {
         [
             (
@@ -288,7 +301,7 @@ pub fn redact(text: &str) -> String {
         ]
     });
     let mut out = text.to_owned();
-    for (i, (re, with)) in RULES.iter().enumerate() {
+    for (i, (re, with)) in RULES.iter().enumerate().take(limit) {
         let passes = if i == 4 || i == 5 { 2 } else { 1 };
         for _ in 0..passes {
             if let std::borrow::Cow::Owned(s) = re.replace_all(&out, *with) {
