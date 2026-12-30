@@ -1142,18 +1142,18 @@ async function botsScreens(){
  assert(!df.find('.bot-thread-bar'),'thread chip bar removed from #/bots/:id');
  assert(!df.find('.bot-worker-strip'),'worker banner removed from #/bots/:id');
  assert(!df.find('.bot-decision-deck'),'decision deck removed from #/bots/:id chat top');
- // Orca 1.4.274 header: centered bot title button + checklist button with badge + more button
+ // Header: centered bot title and more button. Work lives in the thumb bar, one tap away.
  assert(df.find('.bot-session-header'),'Orca session header renders');
  assert(df.find('.bot-header-title-btn').textContent.includes('Triage Bot'),'header title shows bot name');
- assert.equal(df.find('.bot-header-badge').textContent,'1','header checklist badge shows needsCount');
- assert(!df.find('.bot-header-badge').hidden,'header checklist badge visible when needsCount > 0');
+ assert.equal(df.find('.bot-nav-badge').textContent,'1','the Work badge shows needsCount');
+ assert(!df.find('.bot-nav-badge').hidden,'the Work badge is visible when needsCount > 0');
  // Header title tap opens Switch bot sheet
  await df.find('.bot-header-title-btn').action();
  assert.equal(df.sheets.at(-1)[0],'Switch bot');
  const switchSheetBody=df.ctx.el('div');
  df.sheets.at(-1)[3](switchSheetBody);
  assert(switchSheetBody.textContent.includes('Agy Bot'),'bot switcher sheet lists other bots');
- // Minimal mobile chat: no permanently pinned needs strip above the chat feed; header badge + right slide-over drawer carry it.
+ // The old multi-line needs strip stays gone; one slim row of counts sits above the chat.
  assert(!df.find('.bot-needs-strip'),'minimal mobile chat omits pinned needs strip above chat feed');
  await df.find('.bot-panel-btn').action();
  assert.equal(df.sheets.at(-1)[4]?.side,undefined,'Bot Panel opens as bottom sheet (Variant A)');
@@ -1196,7 +1196,7 @@ async function botsScreens(){
   assert(moreItems.includes(reqLabel),`More menu missing ${reqLabel}`);
  }
 
- // Bot Panel Right Slide-Over Drawer (Work / Automations / Settings) via header checklist button
+ // Bot Panel sheet (Work / Outputs & docs / Settings) from the thumb bar
  await df.find('.bot-panel-btn').action();
  const panelSheet=df.sheets.at(-1);
  assert.equal(panelSheet[0],'Triage Bot');
@@ -1205,7 +1205,7 @@ async function botsScreens(){
  const panelAbort=new AbortController();
  panelSheet[3](panelHost,panelAbort.signal);
  const panelTabs=panelHost.descendants().filter(n=>n.dataset?.botTab);
- assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['items','chats','settings'],'Bot Panel sheet has Items, Chats, and Settings gear button (Orca MobileBotPanel)');
+ assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['chat','items','docs','settings'],'the sheet keeps the same four tabs under the thumb');
  const findInPanel=(lbl)=>panelHost.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===lbl);
  // Items tab inside Bot Panel: one-tap rows + inline Automations + Look Around + External reply
  assert(!panelHost.querySelectorAll('.bot-item-card').some(c=>c.querySelector('textarea,input')),'list rows carry no input fields');
@@ -1231,17 +1231,15 @@ async function botsScreens(){
  await findInPanel('Pause').action();
  assert(df.calls.some(c=>c.action==='bots.schedule.toggle'&&c.bot_id==='b1'&&c.schedule_id==='nightly'&&c.enabled===false));
 
- // Chats tab inside Bot Panel: Home + read-only archive (no New chat action)
- await panelTabs.find(n=>n.dataset.botTab==='chats').action();
- assert(!panelHost.textContent.includes('New chat'),'Chats tab removes + New chat entry point (single chat)');
- assert(panelHost.textContent.includes('Past chat archive'),'Chats tab labels historical chats as archive');
-
- // Settings gear button in Bot Panel header opens Settings view (SOUL & MEMORY auto-loaded)
- await panelTabs.find(n=>n.dataset.botTab==='settings').action();
+ // Outputs & docs: read-only chat archive (no New chat action), SOUL and MEMORY load by themselves
+ await panelTabs.find(n=>n.dataset.botTab==='docs').action();
+ assert(!panelHost.textContent.includes('New chat'),'the archive has no + New chat entry point (single chat)');
+ assert(panelHost.textContent.includes('Past chat archive'),'historical chats are labeled as archive');
  await df.flush();
- assert(panelHost.textContent.includes('SOUL.md'),'Settings tab loads SOUL.md');
+ assert(panelHost.textContent.includes('SOUL.md'),'the docs tab loads SOUL.md');
  await findInPanel('Save Soul').action();
  assert(df.calls.some(c=>c.action==='bots.soul.set'&&c.content==='# Soul'));
+ await panelTabs.find(n=>n.dataset.botTab==='settings').action();
  await findInPanel('Agent').action();
  assert.equal(df.sheets.at(-1)[0],'Agent');
  const agentBody=df.ctx.el('div');
@@ -1341,12 +1339,13 @@ async function botsScreens(){
   await dl.flush();
   assert(!dl.find('.bot-session-tabbar'),'tab bar is hidden when 0 live sessions exist');
   assert(!dl.find('.bot-needs-strip'),'needs strip is omitted from DOM when needsCount === 0');
-  assert(dl.find('.bot-header-badge').hidden,'header badge hidden when needsCount === 0');
+  assert(dl.find('.bot-nav-badge').hidden,'the Work badge hides when nothing is open');
+  assert(!dl.find('.bot-strip'),'no live work means no strip');
   assert(dl.sheets.length>0,'botPendingTab=settings automatically opens Bot Panel sheet');
   const dlBody=dl.ctx.el('div');
   dl.sheets.at(-1)[3](dlBody);
   const settingsBtn=dlBody.descendants().find(n=>n.dataset?.botTab==='settings');
-  assert.equal(settingsBtn.getAttribute('aria-pressed'),'true','deep-link opens Bot Panel on Settings view');
+  assert.equal(settingsBtn.getAttribute('aria-current'),'page','deep-link opens Bot Panel on Settings view');
   dl.abort.abort();
  }
 
@@ -1861,6 +1860,8 @@ async function mobileAuditWave2Regressions(){
   for(const raw of ['signed_out','usage_limit','not_set_up','folder_missing','agent_error']){
    assert(!panelHost.textContent.includes(raw),`M-15: raw enum "${raw}" must not appear in UI`);
   }
+  await panelHost.descendants().find(n=>n.dataset?.botTab==='docs').action();
+  await df.flush();
   const [soulArea,memArea]=panelHost.querySelector('.bot-docs-card').querySelectorAll('textarea');
   soulArea.focus();soulArea.value='# Edited Soul';emit(soulArea,'input');
   df.view.update();
@@ -2469,7 +2470,7 @@ async function sweepW2MobileRegressions(){
   df.view.update();
   assert(df.state.sessions.has(77),'MB-27: synthetic bot session re-ensured on update() after snapshot wipe');
   // MB-52: Header badge and Bot Panel Work badge count only unsnoozed needs_you (1, not 2), with no top banner cluttering chat.
-  assert.equal(df.find('.bot-header-badge').textContent,'1','MB-52: header badge excludes actively snoozed needs_you items');
+  assert.equal(df.find('.bot-nav-badge').textContent,'1','MB-52: the Work badge excludes actively snoozed needs_you items');
   assert(!df.find('.bot-needs-strip'),'MB-52: needs strip stays omitted to keep mobile chat minimal');
   await df.find('.bot-panel-btn').action();
   assert.equal(df.sheets.at(-1)[4]?.side,undefined,'MB-52: Bot Panel opens as bottom sheet (Variant A)');
@@ -2668,7 +2669,7 @@ async function sweepW2MobileRegressions(){
  // MB-56: i18n.js has zero duplicate keys and consistent translations.
  {
   const koStart=i18nSrc.indexOf('const ko = {');
-  const koEnd=i18nSrc.indexOf('\n  };\n',koStart);
+  const koEnd=i18nSrc.indexOf('\n};\n',koStart);
   const lines=i18nSrc.slice(koStart,koEnd).split('\n');
   const seen=new Map();
   lines.forEach((line,idx)=>{
@@ -2897,7 +2898,7 @@ async function sweepR2MobileRegressions(){
    },
   });
   await df.flush();
-  assert(df.find('.bot-header-badge').hidden,'R2M-27: header badge stays hidden when only snoozed needs_you exists');
+  assert(df.find('.bot-nav-badge').hidden,'R2M-27: the Work badge stays hidden when only snoozed needs_you exists');
   assert(!df.find('.bot-needs-strip'),'R2M-27: needs strip stays omitted when only snoozed needs_you exists');
   await df.find('.bot-header-title-btn').action();
   const sw1=df.ctx.el('div');
@@ -2908,7 +2909,7 @@ async function sweepR2MobileRegressions(){
   await df.find('.bot-more-btn').action();
   await df.sheets.at(-1)[1].find(a=>a.label==='Refresh').action();
   await df.flush();
-  assert(df.find('.bot-header-badge').hidden,'R2M-27: header badge excludes snoozed items after fallback refresh');
+  assert(df.find('.bot-nav-badge').hidden,'R2M-27: the Work badge excludes snoozed items after fallback refresh');
   await df.find('.bot-header-title-btn').action();
   const sw2=df.ctx.el('div');
   df.sheets.at(-1)[3](sw2);
@@ -3023,7 +3024,7 @@ async function mobileI18nAuditRegressions(){
 
  // 1. Zero duplicate keys in i18n.js ko dictionary (token-level check, not Object.keys which hides overwrites).
  const koStart=i18nSrc.indexOf('const ko = {');
- const koEnd=i18nSrc.indexOf('\n  };\n',koStart);
+ const koEnd=i18nSrc.indexOf('\n};\n',koStart);
  assert(koStart>=0&&koEnd>koStart,'i18n.js const ko = { ... } block present');
  const seenKeys=new Map(),dupKeys=[];
  {
@@ -4501,7 +4502,7 @@ async function uiMobileAuditRegressions(){
   pBody.scrollTop=280;
   f.view.update();
   assert.equal(pBody.scrollTop,280,'Bug 2b: same-tab background update preserves panelBody.scrollTop');
-  await sheetBody.descendants().find(n=>n.dataset?.botTab==='chats').action();
+  await sheetBody.descendants().find(n=>n.dataset?.botTab==='docs').action();
   assert.equal(pBody.scrollTop,0,'Bug 2b: switching Bot Panel tab resets panelBody.scrollTop to 0');
   pBody.scrollTop=190;
   await f.find('.bot-panel-btn').action();
@@ -5159,8 +5160,7 @@ async function botsSheetUxAuditRegressions(){
  f.sheets.at(-1)[3](pBody,panelAc.signal);
  const scrollBody=pBody.descendants().find(n=>n.className==='bot-panel-body');
  scrollBody.scrollLeft=18;
- const chatsTab=pBody.descendants().find(n=>n.dataset?.botTab==='chats');
- await chatsTab.action();
+ await pBody.descendants().find(n=>n.dataset?.botTab==='docs').action();
  assert.equal(scrollBody.scrollLeft,0,'BC-02: tab switch resets panelBody.scrollLeft to 0');
  await pBody.descendants().find(n=>n.dataset?.botTab==='items').action();
  const closedChip=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Include closed');
@@ -5915,16 +5915,19 @@ async function botUxFinishRegressions(){
  assert(f.calls.some(c=>c.action==='bots.offers.resolve'&&c.offer_id==='off-1'&&c.created===undefined),'Not now dismisses the offer');
 
  // MOB-1: truncated SOUL.md is read-only and cannot be saved.
- await panel.descendants().find(n=>n.dataset?.botTab==='settings').action();
+ await panel.descendants().find(n=>n.dataset?.botTab==='docs').action();
  await f.flush();
  const soulArea=panel.querySelectorAll('textarea').find(n=>n.getAttribute('aria-label')==='Soul');
  assert.equal(soulArea.readOnly,true,'MOB-1: truncated SOUL.md is read-only');
  assert.equal(panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Save Soul').disabled,true,'MOB-1: Save Soul disabled when truncated');
  assert.equal(panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Save Memory').disabled,false,'untruncated MEMORY.md stays editable');
- // Settings: profile first, Delete Bot last (after Soul & Memory).
+ // Settings: profile first, Delete Bot last. Soul & Memory moved to its own tab.
+ await panel.descendants().find(n=>n.dataset?.botTab==='settings').action();
+ await f.flush();
  const labels=panel.descendants().filter(n=>n.tagName==='STRONG'||n.tagName==='H2').map(n=>n.textContent);
  assert(labels.indexOf('Bot profile')<labels.indexOf('Bot status'),'Bot profile row leads Settings');
- assert(labels.indexOf('Delete Bot')>labels.indexOf('Soul & Memory'),'Delete Bot sits at the end of Settings');
+ assert(labels.indexOf('MCP Tools & Composio')>0&&labels.indexOf('Delete Bot')>labels.indexOf('MCP Tools & Composio'),'Delete Bot sits at the end of Settings');
+ assert(!labels.includes('Soul & Memory'),'Settings no longer repeats Soul & Memory');
  assert.equal(labels.filter(l=>l==='Linked project').length,1,'Linked project row appears once');
  f.abort.abort();
  console.log('PASS bot UX finish regressions: MOB-1/2/3/4/7 needs-you answers, fallback choices, send anyway, offers, truncated docs, settings order');
@@ -5999,6 +6002,7 @@ async function a2zPrDMobileBotRegressions(){
  // H-05 & H-10(a): readonly_too_large blocks Save Soul; Memory history/undo & Forget fact work
  const panel3=f.ctx.el('div');
  f.sheets.at(-1)[3](panel3,new AbortController().signal);
+ await panel3.descendants().find(n=>n.dataset?.botTab==='docs').action();
  await f.flush();
  const soulArea=panel3.querySelectorAll('textarea').find(n=>['Soul','소울'].includes(n.getAttribute('aria-label')));
  assert.equal(soulArea.readOnly,true,'H-05: readonly_too_large locks SOUL.md read-only');
@@ -6899,19 +6903,21 @@ async function wave2bRegressions(){
   if(typeof lastSheet?.[3]==='function')lastSheet[3](panelHost);
   else if(lastSheet?.body)panelHost.append(lastSheet.body);
   await f.flush();
-  const itemsTab=panelHost.descendants().find(n=>n.dataset?.botTab==='items');
+  const panelTab=id=>panelHost.querySelector('.bot-panel-sheet').descendants().find(n=>n.dataset?.botTab===id);
+  const itemsTab=panelTab('items');
   assert(itemsTab,'Items tab present (with inline automations)');
   await itemsTab.action();await f.flush();
   assert(panelHost.textContent.includes('One-shot'),'one-shot badge missing');
   assert(panelHost.textContent.includes('Event Rules'),'Event Rules section missing');
   assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ New schedule'),'Add schedule button missing');
   assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ Add rule'),'Add event rule button missing');
-  const setTab=panelHost.descendants().find(n=>n.dataset?.botTab==='settings');
+  const setTab=panelTab('settings');
   assert(setTab,'Settings tab present');
   await setTab.action();await f.flush();await f.flush();
   assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='Configure'),'Connector Configure button missing');
   assert(panelHost.textContent.includes('MCP Tools & Composio'),'MCP Tools section missing');
   assert(panelHost.textContent.includes('New OAuth sign-ins are completed on Krill desktop.'),'honest OAuth note missing');
+  await panelTab('docs').action();await f.flush();await f.flush();
   assert(panelHost.textContent.includes('memory/deploy.md'),'topic memory row missing');
   const tidyBtn=panelHost.descendants().find(b=>b.tagName==='BUTTON'&&b.textContent==='Run tidy');
   assert(tidyBtn,'Run tidy button missing');
@@ -8152,7 +8158,116 @@ async function orcaParityMobileBotsAuditRegressions(){
  }
  console.log('PASS orcaParityMobileBotsAuditRegressions: Group Chat overhaul, Empty Bot composer, #connection-banner on subpages, More Search, no duplicate drawer back, hoisted MkKeyboard & lightbox pinch guard');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0527BenchMobileScreensRegressions();await v0528PipitoGuardAndUnifiedPillRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+// The bot screen as one thumb drives it: four tabs, live counts, answers in the chat, outputs in one place.
+async function botThumbNavigation(){
+ const now=Date.now(),workroom=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/bot_workroom_mobile_fixtures.json'),'utf8'));
+ const job=(n,status,more)=>({uid:'i'+n,number:n,owner_bot_id:'b1',title:'Job '+n,status,version:1,last_activity_at_ms:now,links:[],events:[],...more});
+ const question={id:501,kind:'commented',actor:{bot:{bot_id:'b1'}},text:'Staging passed.',decisions:[{question:'Roll out how?',options:['Canary 10%','Everyone'],recommended:0,multi:false}],created_at_ms:now-60000};
+ const pull='https://github.com/acme/shop/pull/412';
+ let items=[job(79,'needs_you',{done_means:'One paid order',events:[question]}),job(80,'working',{links:[{dispatch:'disp-1'},{pr:pull}]}),job(81,'working'),job(82,'waiting')],answer=deferred(),chat=null,takenBack=0,closed=0;
+ const done=job(78,'done',{closed_at_ms:now,links:[{file:'/tmp/report.md'},{file:'/tmp/chart.png'},{pr:pull},{branch:'fix/session'}]}),echoes=[],viewed=[];
+ let skew=0;class Clock extends Date{constructor(...a){if(a.length)super(...a);else super(Clock.now());}static now(){return Date.now()+skew;}}
+ const f=fixture('bots',{
+  globals:{Date:Clock},
+  route:{botId:'b1'},
+  state:{snapshot:{capabilities:{bots:true,bots_bundle:true,bots_workroom:true},sessions:[],orchestration:{dispatches:[]}}},
+  rpc:req=>{
+   if(req.action==='bots.workspace')return {bot:{id:'b1',name:'Alpha',agent_id:'claude'},bots:[],items,items_next_cursor:null,statuses:[],suggestions:[],requests:[],sessions:[{session_id:7,bot_id:'b1',kind:'home',live:true}]};
+   if(req.action==='bots.items')return {items:[...items,...(req.include_closed?[done]:[])],next_cursor:null};
+   if(req.action==='bots.item.workroom')return {ok:true,item:[...items,done].find(i=>i.uid===req.item_id),workroom:workroom.workroom_active.response.workroom};
+   if(req.action==='bots.item.workroom.diff')return workroom.workroom_diff.response;
+   if(req.action==='bots.item.answer')return answer.promise;
+   if(req.action==='bots.soul.get'||req.action==='bots.memory.get')return {content:'# Kept'};
+   return {};
+  },
+ });
+ f.M.openImageViewer=o=>viewed.push(o.path);
+ f.M.chat={mount:(_node,opts)=>{chat=opts;return {setVisible(){},update(){},unmount(){},setQuestion(){},setReadOnly(){},setBotItems(){},echoAnswer(info){echoes.push(info);return ()=>{takenBack++;};}};}};
+ f.ctx.closeSheet=()=>{closed++;};
+ await f.flush();
+ const show=()=>{const host=f.ctx.el('div'),ac=new AbortController();host.close=()=>ac.abort();f.sheets.at(-1)[3](host,ac.signal);return host;};
+ const tabs=root=>root.querySelectorAll('.bot-nav-btn'),current=root=>tabs(root).filter(b=>b.getAttribute('aria-current')==='page').map(b=>b.dataset.botTab);
+
+ // One bar under the chat: chat, work with its badge, outputs and settings.
+ const bar=f.find('.bot-nav');
+ assert.equal(f.find('.bot-workspace').children.at(-1),bar,'the bar is the last thing on the screen, below the composer');
+ assert.deepEqual(tabs(f.root).map(b=>[b.dataset.botTab,b.querySelector('.tab-label').textContent]),[['chat','Chat'],['items','Work'],['docs','Outputs & docs'],['settings','Settings']]);
+ assert.deepEqual(current(f.root),['chat']);
+ const work=f.find('.bot-panel-btn'),badge=work.querySelector('.bot-nav-badge');
+ assert.equal(badge.textContent,'1');assert(work.classList.contains('is-ask'));assert.equal(work.getAttribute('aria-label'),'Work 4, 1 need you');
+ // The open sheet covers the screen, so it carries the same bar and switches in place.
+ await tabs(f.root).find(b=>b.dataset.botTab==='docs').action();
+ const sheet=show(),opened=f.sheets.length;await f.flush();
+ assert.deepEqual(current(sheet),['docs']);assert.deepEqual(current(f.root),['docs']);
+ // Outputs of open and finished work, newest first, each target once; branches and worker ids are not outputs.
+ assert(f.calls.some(c=>c.action==='bots.items'&&c.include_closed===true));
+ assert.deepEqual(sheet.querySelectorAll('.bot-output').map(n=>n.querySelector('strong').textContent).sort(),['PR #412','chart.png','report.md']);
+ emit(sheet.querySelectorAll('.bot-output').find(n=>n.textContent.includes('chart.png')),'click');await f.flush();
+ assert.deepEqual(viewed,['/tmp/chart.png'],'an image output opens in the viewer');
+ assert(sheet.querySelectorAll('textarea').some(n=>n.value==='# Kept'),'documents sit beside the outputs');
+ for(const id of ['settings','items'])await tabs(sheet).find(b=>b.dataset.botTab===id).action();
+ assert.deepEqual(current(sheet),['items']);assert.equal(f.sheets.length,opened,'switching tabs never stacks a sheet');
+ await tabs(sheet).find(b=>b.dataset.botTab==='chat').action();assert.equal(closed,1,'Chat closes the sheet');
+ sheet.close();assert.deepEqual(current(f.root),['chat']);
+
+ // The strip counts live work above the chat. A chip opens what it counts: a filtered list, or the only match itself.
+ const strip=f.find('.bot-strip'),chip=key=>strip.querySelectorAll('.bot-strip-chip').find(b=>b.dataset.missions===key),kids=f.find('.bot-workspace').children;
+ assert(kids.indexOf(strip)>=0&&kids.indexOf(strip)<kids.indexOf(f.find('.bot-chat-stage')));
+ assert.deepEqual(strip.querySelectorAll('.bot-strip-chip').map(b=>b.textContent),['Decisions 1','Running 2','On hold 1']);
+ await chip('working').action();
+ const running=show();
+ assert.deepEqual(running.querySelectorAll('.bot-item-card').map(n=>n.dataset.item),['i80','i81']);
+ assert.equal(running.querySelectorAll('button').find(b=>b.dataset.statusFilter==='working').getAttribute('aria-pressed'),'true');
+ running.close();
+ await chip('needs_you').action();
+ const only=show();
+ assert(seen(only.querySelector('.bot-wr-view'))&&!seen(only.querySelector('.bot-nav')),'a single decision opens at once, full height');
+ await tap(only,'List');assert(seen(only.querySelector('.bot-nav')));assert.deepEqual(only.querySelectorAll('.bot-item-card').map(n=>n.dataset.item),['i79'],'the list behind it shows what the chip counted');
+ only.close();
+
+ // A card in the chat goes straight to the item, finished ones included, with its diff one tab away.
+ chat.onOpenBotItem({uid:'i78',number:78,title:'Job 78',status:'done'});
+ const detail=show();await f.flush();
+ assert(seen(detail.querySelector('.bot-wr-view'))&&detail.querySelector('.bot-wr-title').textContent.includes('#78'));
+ assert(f.calls.some(c=>c.action==='bots.item.workroom'&&c.item_id==='i78'));
+ await detail.querySelectorAll('button').find(b=>b.textContent.startsWith('Changes & session')).action();await f.flush();
+ assert(detail.querySelector('.bot-wr-view').textContent.includes('chat.js'),'changed files show in the same view');
+ detail.close();
+
+ // The question in the chat: title, summary box and full-width options, answered with one tap.
+ const card=()=>chat.askCards()[0].build(),option=(c,label)=>c.querySelectorAll('.bot-opt-btn').find(b=>b.getAttribute('aria-label')===label);
+ let c=card();
+ assert.equal(chat.askCards().length,1);assert.equal(c.querySelector('strong').textContent,'Roll out how?');assert(c.querySelector('svg'),'the card opens with a state icon');
+ assert.deepEqual(c.querySelector('dl').children.map(r=>r.children.map(n=>n.textContent)),[['Task','#79 Job 79'],['Done means','One paid order']]);
+ assert(c.textContent.includes('Staging passed.'));assert(!c.querySelector('.bot-decision-q'),'the question is not repeated under its title');
+ assert.deepEqual(c.querySelectorAll('.bot-opt-btn').map(b=>[b.getAttribute('aria-label'),b.classList.contains('is-rec')]),[['Canary 10%',true],['Everyone',false]]);
+ const answers=()=>f.calls.filter(x=>x.action==='bots.item.answer');
+ const first=option(c,'Canary 10%').action();
+ assert.deepEqual(answers().map(x=>({...x})),[{action:'bots.item.answer',item_id:'i79',option_index:0,decision_id:'501:0',answer_text:'Canary 10%'}]);
+ assert.deepEqual(echoes.map(x=>({...x})),[{item_num:79,title:'Job 79',text:'Canary 10%'}],'the choice shows before the reply arrives');
+ await option(c,'Canary 10%').action();assert.equal(echoes.length,1,'a double tap on the card it replaced does nothing');
+ c=card();
+ assert(option(c,'Canary 10%').classList.contains('is-picked')&&option(c,'Canary 10%').textContent.startsWith('✓ '));
+ assert(c.querySelectorAll('.bot-opt-btn').every(b=>b.disabled));
+ await option(c,'Everyone').action();assert.equal(answers().length,1,'a second tap cannot answer twice');
+ answer.reject(Error('Lost connection'));await assert.rejects(first,/Lost connection/);
+ assert.equal(takenBack,1,'a failed answer is taken back');
+ c=card();assert(!option(c,'Canary 10%').disabled&&!c.querySelector('.is-picked'),'and can be tried again');
+ const reply=events=>{items=items.map(i=>i.uid==='i79'?{...i,...(events.at(-1).decisions.length?{}:{status:'working'}),events:[...i.events,...events]}:i);answer.resolve({ok:true,item:items[0]});},said={id:502,kind:'commented',actor:'owner',text:'Everyone',decisions:[],created_at_ms:now};
+ answer=deferred();const second=option(c,'Everyone').action();
+ reply([said,{...question,id:503,text:'Ready.',decisions:[{question:'Tell the users?',options:['Yes','No'],multi:false}],created_at_ms:now+1}]);await second;await f.flush();
+ // The next question lands under the same finger, so a tap right after an answer does not count.
+ c=card();assert.equal(c.querySelector('strong').textContent,'Tell the users?');
+ await option(c,'Yes').action();assert.equal(answers().length,2,'a bounced tap never answers the next question');
+ skew=500;answer=deferred();const third=option(c,'Yes').action();assert.equal(answers().length,3);
+ reply([{...said,id:504,text:'Yes',created_at_ms:now+2}]);await third;await f.flush();
+ assert.equal(takenBack,1);assert.equal(chat.askCards().length,0,'an answered question leaves the chat');
+ assert(!work.classList.contains('is-ask'));assert.equal(badge.textContent,'3','the badge falls back to running work');
+ assert.deepEqual(strip.querySelectorAll('.bot-strip-chip').filter(b=>!b.hidden).map(b=>b.textContent),['Running 3','On hold 1']);
+ f.abort.abort();
+ console.log('PASS bot thumb navigation: four tabs, mission strip filters, one-tap answers with rollback, item detail from the chat and outputs');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0527BenchMobileScreensRegressions();await v0528PipitoGuardAndUnifiedPillRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();await botThumbNavigation();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 async function v0525AuditAndUxFixesRegressions(){
  // 1) Part B #1 (P0): onBotItemUpdated persists via M.localDb without ReferenceError: saveWorkspaceToLocalDb is not defined
  {
@@ -8247,10 +8362,10 @@ async function v0525AuditAndUxFixesRegressions(){
   assert.equal(needView.querySelector('.bot-decision-open-form')?.querySelector('input'),openIn,'a later bot message keeps the answer field');
   assert.equal(f.doc.activeElement,openIn,'a later bot message keeps the typing focus');
   await tap(panelBody,'List');
-  // Switch to Settings tab: button gets active class and failed loadToolsList is called once (no infinite retry)
-  const settingsBtn=panelBody.querySelector('.bot-panel-settings-btn');
+  // Switch to Settings tab: the tab is marked current and failed loadToolsList is called once (no infinite retry)
+  const settingsBtn=panelBody.descendants().find(n=>n.dataset?.botTab==='settings');
   settingsBtn.action();await f.flush();
-  assert(settingsBtn.classList.contains('active'),'Part C #9: Settings gear tab receives active state');
+  assert.equal(settingsBtn.getAttribute('aria-current'),'page','Part C #9: the Settings tab is marked current');
   f.view.update();await f.flush();
   assert.equal(toolsCalls,1,'Part B #5: failed loadToolsList does not retry infinitely on every redraw');
   f.abort.abort();
@@ -8301,7 +8416,7 @@ async function v0525AuditAndUxFixesRegressions(){
   assert(css.includes('#notice[data-tone=error]{')&&app.includes("tone='info'")&&app.includes("5000,'error')"),'Part C #4: success toasts use neutral styling while errors carry data-tone=error');
   assert(['.project-filter-search','.chat-search-input','.agents-search-input','.workspace-search input'].every(x=>css.includes(x+'::-webkit-search-cancel-button')),'Part C #13: duplicate native WebKit search clear button hidden');
   assert(css.includes('#mobile-app .bot-group-msg-copy{width:34px;height:34px;'),'Part C #11: group copy button >= 32x32 touch target');
-  assert(css.includes('.bot-panel-settings-btn.active'),'Part C #9: Bot Drawer Settings tab has active highlight rule');
+  assert(css.includes('.bot-nav-btn[aria-current=page]{'),'Part C #9: the current tab in the thumb bar has a highlight rule');
   assert(css.includes(':root[data-theme=light] .session .terminal-pane .terminal-mount{')&&!css.includes(':root[data-theme=light] .session .terminal-mount{'),'#320-1: Light dark-terminal tokens scoped strictly to .terminal-pane (never chatMount)');
   assert(css.includes('.bot-decision-box .bot-decision-options{flex-direction:column;align-items:stretch}')&&!css.includes('\n.bot-decision-options{flex-direction:column;align-items:stretch}'),'#320-2: vertical decision option layout scoped to .bot-decision-box so Bot Drawer filter chips stay horizontal');
   assert(app.includes("Object.create(state.ui||null)"),'#320-3: syncTablet sidebar inherits live state.ui.activeSessionId via prototype chain');
@@ -9054,9 +9169,9 @@ async function botMobileVariantARegressions(){
   f.M.chat={mount:(_el,opts)=>{readOnlyStates.push(Boolean(opts?.readOnly));return {setVisible(){},update(){},unmount(){},setBotItems(){},setQuestion(){},setReadOnly:(v)=>readOnlyStates.push(Boolean(v)),setReplyTarget:(r)=>replyTargets.push(r)};}};
   await f.flush();
   const pBtn=f.find('.bot-panel-btn');
-  assert(pBtn.classList.contains('is-ask'),'Variant A: header Work button highlights orange when needs_you > 0');
-  assert.equal(pBtn.querySelector('.bot-panel-label').textContent,'Work 2','Must-Fix 5: header Work N excludes done items (currentActiveWorkCount)');
-  assert.equal(pBtn.querySelector('.bot-header-badge').textContent,'1','Variant A: header badge shows needs_you count');
+  assert(pBtn.classList.contains('is-ask'),'Variant A: the Work tab highlights orange when needs_you > 0');
+  assert.equal(pBtn.getAttribute('aria-label'),'Work 2, 1 need you','Must-Fix 5: the Work count excludes done items');
+  assert.equal(pBtn.querySelector('.bot-nav-badge').textContent,'1','Variant A: the Work badge shows needs_you count');
   // More menu omits New chat
   await f.find('.bot-more-btn').action();
   assert(!f.sheets.at(-1)[1].some(a=>a.label==='New chat'),'Variant A: More menu removes New chat');

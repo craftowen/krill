@@ -4,9 +4,9 @@ use super::*;
 use crate::shell::tests::{open, state_path};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext, point, px, size};
 
-const SESSION: SessionId = SessionId(771);
+pub(super) const SESSION: SessionId = SessionId(771);
 
-fn snapshot(items: Vec<ChatItem>) -> ChatPollSnapshot {
+pub(super) fn snapshot(items: Vec<ChatItem>) -> ChatPollSnapshot {
     ChatPollSnapshot {
         agent: "claude".into(),
         bound: true,
@@ -17,7 +17,7 @@ fn snapshot(items: Vec<ChatItem>) -> ChatPollSnapshot {
     }
 }
 
-fn fixture<'a>(
+pub(super) fn fixture<'a>(
     cx: &'a mut TestAppContext,
     name: &str,
     items: Vec<ChatItem>,
@@ -3510,7 +3510,7 @@ fn auto_continue_survives_restart_once_and_respects_explicit_false(cx: &mut Test
     }
 }
 
-fn bot_for(session: SessionId, paused: bool) -> krill_bots_ui::bots::SidebarBot {
+pub(super) fn bot_for(session: SessionId, paused: bool) -> krill_bots_ui::bots::SidebarBot {
     let id = krill_proto::bots::BotId::new("orca-like").unwrap();
     let mut cfg =
         krill_proto::bots::BotConfig::new(id.clone(), "Shop", "claude", 1_700_000_000_000).unwrap();
@@ -4168,6 +4168,8 @@ fn chat_activity_rows_even_spacing_wide_chips_and_expandable_agent_message(
                 actor: work_run::NoteActor::Bot,
                 action: work_run::NoteAction::Status(krill_proto::bots::BotItemStatus::Working),
                 item_uid: Some("uid-started".into()),
+                number: None,
+                card: false,
                 status: krill_proto::bots::BotItemStatus::Working,
                 title: long_title.into(),
                 detail: String::new(),
@@ -4180,6 +4182,8 @@ fn chat_activity_rows_even_spacing_wide_chips_and_expandable_agent_message(
                 actor: work_run::NoteActor::Bot,
                 action: work_run::NoteAction::Commented,
                 item_uid: Some("uid-commented".into()),
+                number: None,
+                card: false,
                 status: krill_proto::bots::BotItemStatus::Working,
                 title: "Refactor authentication middleware pipeline".into(),
                 detail: "Long comment detail that should yield space first before crushing the item chip".into(),
@@ -6933,7 +6937,7 @@ fn chat_live_working_shows_its_state_on_the_turn_bar_above_the_work(cx: &mut Tes
 
 /// Spinners turning in the window right now. The clock drops the ones no frame drew at its next
 /// tick, so let a few pass first.
-fn active_spinners(cx: &mut VisualTestContext) -> usize {
+pub(super) fn active_spinners(cx: &mut VisualTestContext) -> usize {
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     for _ in 0..4 {
@@ -6984,7 +6988,7 @@ fn structured_turn<'a>(
 }
 
 /// The transcript as the next poll reads it.
-fn poll_items(
+pub(super) fn poll_items(
     shell: &gpui::Entity<Shell>,
     cx: &mut VisualTestContext,
     sid: SessionId,

@@ -103,3 +103,8 @@ pub(super) const TEST_FAIL_REPLY_KEYWORDS: &[&str] = &[
 ];
 
 pub(super) const TEST_PASS_REPLY_KEYWORDS: &[&str] = &["passed", "fixed", "통과", "해결"];
+
+/// Words right before `#N` that mark a PR or issue reference rather than a bot item number.
+pub(super) const CHANGE_REFERENCE_PREFIX_WORDS: &[&str] = &[
+    "pr", "prs", "pull", "request", "mr", "issue", "issues", "이슈",
+];

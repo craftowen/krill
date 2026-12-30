@@ -1256,6 +1256,46 @@ ctx.toast?.(t("Path copied"));
 }));
 return btn;
 };
+// A path, PR or URL someone can open. Worker ids and branch names are not.
+const outputLink = (raw) => {
+const s = String(raw || "").trim();
+if (/^https?:\/\//i.test(s)) return { [/\/pull\/\d+/.test(s) ? "pr" : "url"]: s };
+return /^(?:[~/]|file:|[a-z]:[\\/])|\.[a-z]\w{0,4}$/i.test(s) ? { file: M.stripFileUri?.(s) || s } : null;
+};
+function cardBody(el, tile, title, line) {
+tile.setAttribute("aria-hidden", "true");
+const copy = el("span", undefined, "bot-card-copy");
+copy.append(el("strong", title), el("small", line));
+return [tile, copy];
+}
+// One output as its own card. It opens the way its link chip does.
+function outputCard(ctx, t, link, from, openImage) {
+const card = formatItemLinkNode(ctx, t, link || {}, true, openImage);
+if (!card?.title) return null;
+const { el } = ctx;
+const [kind, raw] = Object.entries(link)[0];
+const type = (kind === "file" && /\.(\w{1,5})$/.exec(raw)?.[1] || t(LINK_KIND_LABEL[kind])).toUpperCase();
+const path = raw.replace(/^https?:\/\/[^/]+/i, "").split(/[\\/]/).filter(Boolean);
+const name = kind === "file" ? path.pop() : card.textContent;
+from ||= kind === "file" ? path.pop() : path.slice(0, 2).join("/");
+card.className = "bot-card bot-output";
+card.replaceChildren(...cardBody(el, el("span", type, "bot-tile"), name, [type, from].filter(Boolean).join(" · ")));
+return card;
+}
+const itemLabel = (item) => [item.number && `#${item.number}`, cleanLegacyWorkerTitle(item.title)].filter(Boolean).join(" ");
+const TASK_ICON = { needs_you: "info", working: "activity", done: "check", canceled: "close" };
+// One item on one card: state, number, title, age, and a tap to its detail.
+function taskCard(ctx, t, item, onOpen, title = itemLabel(item)) {
+const { el } = ctx;
+const state = item.status === "working" ? t("In Progress") : statusLabel(item.status, t);
+const line = [state, M.formatAge?.(Number(item.at), t), item.line].filter(Boolean).join(" · ");
+const card = ctx.button("", () => onOpen(item), "bot-card bot-task");
+const tile = el("span", undefined, `bot-tile ${statusTone(item.status)}`);
+tile.append(ctx.icon(TASK_ICON[item.status] || "listChecks"));
+card.append(...cardBody(el, tile, title, line), ctx.icon("chevronRight"));
+card.setAttribute("aria-label", `${title}, ${line}`);
+return card;
+}
 const formatEventText = (ev, t) => {
 const raw = String(ev?.text || "").trim();
 if (ev?.kind === "status") {
@@ -1752,7 +1792,11 @@ return { answer_text: rawText };
 }
 function buildDecisionNodes(ctx, t, opts) {
 const { el, button } = ctx;
-const { item, disabled, ready, onSubmitAnswer, onRerender } = opts;
+const { item, disabled, ready, onSubmitAnswer, onRerender, titled, picked: sent } = opts;
+const optLabel = (b, text, answer) => {
+if (sent === answer) b.classList.add("is-picked");
+b.append(el("span", `${sent === answer ? "✓ " : ""}${text}`));
+};
 const waiting = waitingQuestion(item);
 if (!waiting) {
 if (item?.status !== "needs_you") return [];
@@ -1775,7 +1819,7 @@ finally { if (!disabled) { b.disabled = false; b.setAttribute("aria-busy", "fals
 `${ch.recommended ? "primary is-rec" : "secondary"} small bot-opt-btn`,
 );
 b.setAttribute("aria-label", ch.label);
-b.append(el("span", ch.label));
+optLabel(b, ch.label, ch.label);
 if (ch.recommended) b.append(el("span", t("Recommended"), "bot-rec-badge"));
 b.disabled = disabled;
 btns.append(b);
@@ -1794,7 +1838,7 @@ nodes.push(group);
 return;
 }
 const qHead = el("div", undefined, "bot-item-head");
-qHead.append(el("p", d.question, "bot-decision-q"));
+if (!titled || dIdx !== waiting.openIndices[0]) qHead.append(el("p", d.question, "bot-decision-q"));
 if (d.multi) qHead.append(el("span", t("Multi-select"), "bot-status-pill"));
 group.append(qHead);
 const optsList = Array.isArray(d.options) ? d.options : [];
@@ -1885,6 +1929,7 @@ group.append(submitBtn);
 } else {
 optsList.forEach((opt, idx) => {
 const isRec = d.recommended === idx;
+const answer = multiQ ? `${questionLine(d.question)} → ${opt}` : opt;
 const b = button(
 "",
 async () => {
@@ -1895,7 +1940,7 @@ try {
 await onSubmitAnswer({
 option_index: idx,
 decision_id: `${event.id}:${dIdx}`,
-answer_text: multiQ ? `${questionLine(d.question)} → ${opt}` : opt,
+answer_text: answer,
 });
 } finally {
 if (!disabled) { b.disabled = false; b.setAttribute("aria-busy", "false"); }
@@ -1904,7 +1949,7 @@ if (!disabled) { b.disabled = false; b.setAttribute("aria-busy", "false"); }
 `${isRec ? "primary is-rec" : "secondary"} small bot-opt-btn`,
 );
 b.setAttribute("aria-label", opt);
-b.append(el("span", opt));
+optLabel(b, opt, answer);
 if (isRec) b.append(el("span", t("Recommended"), "bot-rec-badge"));
 b.disabled = disabled;
 btns.append(b);
@@ -4689,16 +4734,40 @@ const headerTitleBtn = button("", () => openBotSwitcherSheet(), "bot-header-titl
 headerTitleBtn.setAttribute("aria-label", `${botId} · ${t("Switch bot")}`);
 headerTitleBtn.append(headerTitleRow, headerMetaRow);
 headerCopy?.replaceChildren(headerTitleBtn);
-const panelBtn = button("", () => openBotPanelSheet("work"), "bot-panel-btn");
-panelBtn.dataset.botPanelTrigger = "true";
-const panelBtnLabel = el("span", t("Work {0}", 0), "bot-panel-label");
-const panelBtnBadge = el("span", "", "bot-header-badge");
-panelBtnBadge.hidden = true;
-panelBtnBadge.setAttribute("aria-hidden", "true");
-panelBtn.append(panelBtnLabel, panelBtnBadge);
 const moreBtn = button(t("More actions"), () => openBotMoreSheet(), "icon-button bot-more-btn", "more");
 moreBtn.dataset.botMoreTrigger = "true";
-header.append(panelBtn, moreBtn);
+header.append(moreBtn);
+// One tap between chat, work, outputs and settings. The open sheet is modal, so it carries its own bar.
+const [mainNav, panelNav] = [openBotPanelSheet, openBotTab].map((open, inSheet) => {
+const bar = el("nav", undefined, "bot-nav"), tabs = {};
+bar.setAttribute("aria-label", t("Bot menu"));
+for (const [id, label, glyph] of [["chat", "Chat", "chat"], ["items", "Work", "listChecks"], ["docs", "Outputs & docs", "file"], ["settings", "Settings", "settings"]]) {
+const b = (tabs[id] = button(t(label), () => (id === "chat" ? ctx.closeSheet?.() : open(id)), "bot-nav-btn"));
+const wrap = el("span", undefined, "tab-icon-wrap");
+wrap.append(ctx.icon(glyph));
+b.replaceChildren(wrap, el("span", t(label), "tab-label"));
+b.dataset.botTab = id;
+bar.append(b);
+}
+const badge = el("span", "", "tab-badge bot-nav-badge");
+badge.setAttribute("aria-hidden", "true");
+tabs.items.children[0].append(badge);
+if (!inSheet) {
+tabs.items.classList.add("bot-panel-btn");
+tabs.items.dataset.botPanelTrigger = "true";
+}
+return { bar, tabs, badge };
+});
+// Live work in one line above the chat: a chip opens exactly what it counts.
+const strip = el("div", undefined, "bot-strip");
+strip.setAttribute("role", "group");
+strip.setAttribute("aria-label", t("Live work"));
+const stripChips = [["needs_you", "Decisions"], ["working", "Running"], ["waiting", "On hold"]].map(([key, label]) => {
+const b = button("", () => openMissions(key), "bot-strip-chip");
+b.dataset.missions = key;
+return [key, t(label), b];
+});
+strip.append(...stripChips.map((c) => c[2]), button(t("View tasks"), () => openMissions("all"), "icon-button bot-strip-all", "chevronRight"));
 const offerStrip = el("div", undefined, "bot-offer-strip");
 // Orca 1.4.274 MobileSessionTabBar (single 44px bar, shown only when >=1 live session)
 const sessionTabBar = el("nav", undefined, "bot-session-tabbar");
@@ -4828,7 +4897,10 @@ const probedHosts = new Set();
 const pendingTab = ctx.state?.ui?.botPendingTab || (routeItemUid ? "work" : null);
 if (ctx.state?.ui) ctx.state.ui.botPendingTab = null;
 let panelOpen = false;
-let panelTab = pendingTab === "settings" ? "settings" : "items";
+let panelTab = "items";
+let outputItems = null;
+const sending = new Map();
+let answeredAt = 0;
 let archivedChatView = false;
 let workroomItemId = null;
 let workroomItemSnapshot = null;
@@ -4897,61 +4969,6 @@ const busyConnectors = new Set();
 let connectorsReloadBusy = false;
 // Persistent Bot Panel Bottom Sheet containers so background load()/draw() preserves focus, drafts, and scroll.
 const panelWrap = el("div", undefined, "bot-panel-sheet");
-const panelHeaderRow = el("div", undefined, "bot-panel-head");
-panelHeaderRow.style.display = "flex";
-panelHeaderRow.style.alignItems = "center";
-panelHeaderRow.style.gap = "8px";
-const panelTabsEl = el("div", undefined, "bot-seg-tabs bot-panel-tabs");
-panelTabsEl.style.flex = "1";
-panelTabsEl.setAttribute("role", "tablist");
-const panelTabButtons = new Map();
-for (const [id, lbl, isErr] of [
-["items", t("Items"), false],
-["chats", t("Chats"), false],
-]) {
-const b = button(
-"",
-() => {
-if (panelTab !== id) {
-panelTab = id;
-savedPanelScrollTop = 0;
-panelBody.scrollTop = 0;
-panelBody.scrollLeft = 0;
-}
-if (id === "items") markItemsOpenedIfNeeded();
-renderBotPanel();
-},
-"bot-seg-tab",
-);
-b.setAttribute("role", "tab");
-b.setAttribute("aria-label", lbl);
-b.dataset.botTab = id;
-const labelSpan = el("span", lbl);
-const badgeSpan = el("span", "", `bot-seg-badge${isErr ? " blocked" : ""}`);
-badgeSpan.hidden = true;
-b.append(labelSpan, badgeSpan);
-panelTabButtons.set(id, { btn: b, badge: badgeSpan });
-panelTabsEl.append(b);
-}
-const panelSettingsBtn = button(
-t("Settings"),
-() => {
-if (panelTab === "settings") {
-panelTab = "items";
-} else {
-panelTab = "settings";
-if (!soulLoaded && !soulLoading) loadDocs();
-}
-savedPanelScrollTop = 0;
-panelBody.scrollTop = 0;
-panelBody.scrollLeft = 0;
-renderBotPanel();
-},
-"icon-button bot-panel-settings-btn",
-"settings",
-);
-panelSettingsBtn.dataset.botTab = "settings";
-panelHeaderRow.append(panelTabsEl, panelSettingsBtn);
 const panelBody = el("div", undefined, "bot-panel-body");
 panelBody.addEventListener(
 "scroll",
@@ -4960,7 +4977,7 @@ if (panelOpen) savedPanelScrollTop = panelBody.scrollTop || 0;
 },
 { passive: true, signal: ctx.signal },
 );
-panelWrap.append(panelHeaderRow, panelBody);
+panelWrap.append(panelBody);
 // Persistent, so background updates never recreate the inputs or break Korean IME composition.
 const wrWrap = el("div", undefined, "bot-wr-view");
 wrWrap.hidden = true;
@@ -5046,7 +5063,7 @@ wrForm.append(wrInput, wrSendBtn);
 const wrDock = el("div", undefined, "bot-wr-dock");
 wrDock.append(wrNote, wrActions, wrMore, wrAux, wrForm);
 wrWrap.append(wrHdr, wrScroll, wrDock);
-panelWrap.append(wrWrap);
+panelWrap.append(wrWrap, panelNav.bar);
 // Persistent sections/inputs in Bot Panel so background draw() preserves focus, cursor, scroll, and drafts.
 const accessCtrl = createAccessSection(ctx, t);
 const itemSec = el("section", undefined, "bots-section");
@@ -5458,26 +5475,8 @@ return formatHome();
 }
 return sess?.label || `#${Number(sess?.session_id)}`;
 }
-function currentNeedsCount() {
-const now = Date.now();
-return (
-items.filter((i) => i.status === "needs_you" && !isActivelySnoozed(i, now)).length +
-requests.filter((r) => r.status === "pending").length
-);
-}
-function currentActiveWorkCount() {
-const now = Date.now();
-return (
-items.filter(
-(i) =>
-["working", "planned", "waiting", "needs_you"].includes(i.status) &&
-!isActivelySnoozed(i, now),
-).length + requests.filter((r) => r.status === "pending").length
-);
-}
-function currentAutoErrCount() {
-return (upcoming?.schedules || []).filter((s) => s?.last_refusal || s?.last_error).length;
-}
+const liveItems = (group) => items.filter((i) => itemGroup(i.status) === group && !isActivelySnoozed(i));
+const currentNeedsCount = () => liveItems("needs_you").length + requests.filter((r) => r.status === "pending").length;
 let firstChatVoice = null;
 let firstChatControls = null;
 function cleanupFirstChatVoice() {
@@ -6008,6 +6007,9 @@ if (!target) return true;
 return !target.link_id && (!target.kind || target.kind === "home");
 },
 getBotItems: () => items,
+askCards,
+onOpenBotItem: openFromChat,
+belowComposer: () => (mainNav.bar.offsetHeight ? screen.getBoundingClientRect().bottom - mainNav.bar.getBoundingClientRect().top : 0),
 onBotItemUpdated: (updated) => {
 if (!updated?.uid) return;
 const idx = items.findIndex((it) => it.uid === updated.uid);
@@ -6135,7 +6137,6 @@ botId,
 botSess: botSessions.find((s) => Number(s.session_id) === Number(wantSid)) || null,
 onTakeover: () => load(true).catch(() => {}),
 }),
-onOpenBotPanel: () => openBotPanelSheet("work"),
 });
 chatHandle?.setQuestion?.(botLiveQuestion(wantSid));
 chatHandle?.setBotItems?.(items);
@@ -6727,6 +6728,17 @@ draw();
 }
 }
 }
+}
+// Finished work holds most outputs, and the open list leaves it out.
+async function loadOutputs() {
+if (!ready()) return;
+try {
+const res = await ctx.rpc(withWaitingCap(ctx, null, { action: "bots.items", bot_id: botId, include_closed: true, include_snoozed: true, limit: 50 }));
+outputItems = res?.items || [];
+} catch {
+outputItems ||= [];
+}
+if (panelOpen && !ctx.signal.aborted) renderBotPanel();
 }
 async function loadMoreItems() {
 if (moreBusy || !itemsCursor || !ready()) return;
@@ -7827,7 +7839,6 @@ ctx.sheet(bot?.name || botId, actions, headerSub.textContent || "");
 }
 function renderChatsNodes() {
 const nodes = [];
-if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
 const live = liveBotSessions();
 const dormant = dormantUserChats();
 const sec = el("section", undefined, "bots-section");
@@ -7881,13 +7892,26 @@ nodes.push(sec);
 return nodes;
 }
 function panelDataSig(tab) {
-if (tab === "chats") {
+if (tab === "docs") {
 const live = liveBotSessions();
 const dormant = dormantUserChats();
 const orch = ctx.state.snapshot?.orchestration;
 return JSON.stringify([
-"chats",
+"docs",
 ready(),
+outputItems === null,
+outputSources().map((it) => [it.uid, it.title, it.links]),
+soulLoaded,
+soulLoading,
+docsError || "",
+allowMemoryDelete,
+soulTruncated,
+memoryTruncated,
+saveSoulAction.isBusy(),
+saveMemAction.isBusy(),
+topics,
+tidyStatus,
+tidyBusy,
 Boolean(bot?.paused),
 activeSessionId,
 live.map((s) => [s.session_id, s.working, s.state, s.title, s.last_activity_at_ms]),
@@ -7922,17 +7946,6 @@ toolsLoaded,
 toolsLoading,
 toolsData,
 requests.filter((r) => r.status === "pending").map((r) => [r.token, r.status, r.sender_name]),
-soulLoaded,
-soulLoading,
-docsError || "",
-allowMemoryDelete,
-soulTruncated,
-memoryTruncated,
-saveSoulAction.isBusy(),
-saveMemAction.isBusy(),
-topics,
-tidyStatus,
-tidyBusy,
 pauseBusy,
 connectorsReloadBusy,
 [...busyConnectors],
@@ -8099,8 +8112,7 @@ function closeWorkroomView() {
 const from = workroomItemId;
 resetWorkroom(null);
 wrWrap.hidden = true;
-panelBody.hidden = false;
-panelHeaderRow.hidden = false;
+panelBody.hidden = panelNav.bar.hidden = false;
 lastPanelSig = null;
 if (!from || !panelOpen) return;
 panelBody.scrollTop = savedPanelScrollTop;
@@ -8258,12 +8270,13 @@ d.question, d.multi, d.recommended, d.options,
 [...(multiPicks.get(`${cur._hostId || "local"}:${cur.uid}:${w.event.id}:${i}`) || [])],
 ])];
 }
+// What the bot said with its question, unless it only repeats the question.
 const gateText = (cur) => {
 const said = latestBotContext(cur);
-return said && !isOwnerActor(said.event?.actor) ? cleanLegacyWorkerContext(said.text, t) : "";
+const text = said && !isOwnerActor(said.event?.actor) ? cleanLegacyWorkerContext(said.text, t) : "";
+return waitingQuestion(cur)?.decisions.some((d) => String(d.question).trim() === text) ? "" : text;
 };
 function renderGate(cur, off, text) {
-const open = waitingQuestion(cur);
 // Kept while the question is the same, so a new bot message never interrupts typing.
 const sig = JSON.stringify([off, decisionSig(cur)]);
 if (wrChoices?.sig !== sig) wrChoices = { sig, nodes: buildDecisionNodes(ctx, t, {
@@ -8273,7 +8286,7 @@ onSubmitAnswer: (payload) => runItemAction(cur, () => rpcHost(ctx, cur._hostId, 
 const choices = wrChoices.nodes;
 return [
 el("strong", t("Needs you")),
-...(text && !open?.decisions.some((d) => String(d.question).trim() === text) ? foldText(cur, "gate", text, "bot-item-context-text", true, !choices.length) : []),
+...(text ? foldText(cur, "gate", text, "bot-item-context-text", true, !choices.length) : []),
 ...(choices.length ? choices : [el("p", t("Review this update, then mark it done or reply with what to change."), "bot-plain-confirm-hint")]),
 ];
 }
@@ -8296,6 +8309,70 @@ return [
 ["Branch", w?.branch],
 ].filter(([, v]) => v);
 }
+function rowList(rows) {
+const dl = el("dl");
+for (const [label, value] of rows) {
+const row = el("div");
+row.append(el("dt", t(label)), el("dd", value));
+dl.append(row);
+}
+return dl;
+}
+// The newest open questions, answerable in the chat through the same path as the item view.
+function askCards() {
+if (archivedChatView) return [];
+const asked = (it) => Number(waitingQuestion(it)?.event.created_at_ms || it.last_activity_at_ms || it.updated_at_ms || 0);
+return liveItems("needs_you").sort((a, b) => asked(b) - asked(a)).slice(0, 3).map((cur) => {
+const picked = sending.get(cur.uid);
+const off = Boolean(picked) || itemBusy.has(cur.uid) || !ready();
+const at = asked(cur);
+const open = waitingQuestion(cur);
+const said = gateText(cur);
+const rows = [["Task", open && itemLabel(cur)], ["Done means", cur.done_means], ["Worker", itemWorker(ctx, cur)?.worker_name]].filter(([, v]) => v);
+return {
+uid: cur.uid,
+at,
+picked,
+sig: JSON.stringify([picked, off, decisionSig(cur), cur.title, said, rows, M.formatAge?.(at, t)]),
+build: () => {
+const card = el("article", undefined, "chat-card chat-bot-note chat-ask");
+const choices = buildDecisionNodes(ctx, t, { item: cur, disabled: off, ready, titled: true, picked, onRerender: showAnswer, onSubmitAnswer: (payload) => answerInChat(cur, payload) });
+card.append(
+taskCard(ctx, t, { ...cur, at }, openFromChat, open ? String(open.decisions[open.openIndices[0]].question) : itemLabel(cur)),
+...(said ? foldText(cur, `ask:${cur.uid}`, said, "bot-item-context-text", true) : []),
+...(rows.length ? [rowList(rows)] : []),
+...(choices.length ? choices : [button(t("Reply"), () => openFromChat(cur), "secondary small bot-opt-btn")]),
+);
+return card;
+},
+};
+});
+}
+const openFromChat = (item) => openBotPanelSheet("items", { item: item.uid && item });
+const showAnswer = () => chatHandle?.setBotItems?.(items);
+async function answerInChat(cur, payload) {
+// A card that just folded away moves the next one under the same finger.
+if (itemBusy.has(cur.uid) || !ready() || Date.now() - answeredAt < 400) return;
+let sent = false;
+sending.set(cur.uid, payload.answer_text);
+const takeBack = chatHandle?.echoAnswer?.({ item_num: cur.number, title: cur.title, text: payload.answer_text });
+showAnswer();
+try {
+await runItemAction(cur, async () => {
+const res = await rpcHost(ctx, cur._hostId, { action: "bots.item.answer", item_id: cur.uid, ...payload });
+sent = true;
+answeredAt = Date.now();
+sending.delete(cur.uid);
+return res;
+});
+} catch (e) {
+if (!sent) takeBack?.();
+throw e;
+} finally {
+sending.delete(cur.uid);
+showAnswer();
+}
+}
 function renderHero(cur, rows, age) {
 const head = el("div", undefined, "bot-title-line");
 head.append(el("span", statusLabel(cur.status, t), `bot-status-pill ${statusTone(cur.status)}`));
@@ -8304,15 +8381,7 @@ if (isActivelySnoozed(cur)) head.append(el("span", t("Snoozed"), "bot-status-pil
 head.append(el("small", age, "muted"));
 const nodes = [head, el("h3", cleanLegacyWorkerTitle(cur.title || ""), "bot-wr-name")];
 if (cur.description) nodes.push(...foldText(cur, "goal", cur.description, "bot-item-desc", true));
-if (rows.length) {
-const dl = el("dl");
-for (const [label, value] of rows) {
-const row = el("div");
-row.append(el("dt", t(label)), el("dd", value));
-dl.append(row);
-}
-nodes.push(dl);
-}
+if (rows.length) nodes.push(rowList(rows));
 const chips = (cur.links || []).map((l) => formatItemLinkNode(ctx, t, l, rows.some(([label]) => label === "Worker"), openItemImage(cur))).filter(Boolean);
 if (chips.length) {
 const box = el("div", undefined, "bot-item-links");
@@ -8469,7 +8538,7 @@ closeWorkroomView();
 return;
 }
 if (ready() && workroomStatus !== "loading" && roomKey(cur, workerSig(cur)) !== wrFetchKey && (!wrFetchKey || Date.now() - wrFetchedAt > 3000)) loadWorkroom(cur);
-panelHeaderRow.hidden = panelBody.hidden = true;
+panelNav.bar.hidden = panelBody.hidden = true;
 wrWrap.hidden = false;
 const off = itemBusy.has(cur.uid) || !ready();
 const asking = cur.status === "needs_you";
@@ -8522,23 +8591,9 @@ if (workroomItemId) {
 syncWorkroom();
 return;
 }
-panelHeaderRow.hidden = false;
-panelBody.hidden = false;
+panelNav.bar.hidden = panelBody.hidden = false;
 wrWrap.hidden = true;
-const needsCount = currentNeedsCount();
-const autoErrCount = currentAutoErrCount();
-const badgeMap = { items: needsCount + autoErrCount, chats: 0 };
-for (const [id, refs] of panelTabButtons) {
-const isActive = panelTab === id;
-refs.btn.className = `bot-seg-tab${isActive ? " active" : ""}`;
-refs.btn.setAttribute("aria-selected", String(isActive));
-const count = badgeMap[id] || 0;
-refs.badge.hidden = !(count > 0);
-if (count > 0) refs.badge.textContent = count > 99 ? "99+" : String(count);
-}
-panelSettingsBtn.classList.toggle("active", panelTab === "settings");
-panelSettingsBtn.setAttribute("aria-pressed", String(panelTab === "settings"));
-panelSettingsBtn.setAttribute("aria-selected", String(panelTab === "settings"));
+syncNav();
 const titleEl = panelWrap.parentElement?.querySelector?.("#sheet-title");
 if (titleEl && bot?.name && titleEl.textContent !== bot.name) {
 titleEl.textContent = bot.name;
@@ -8553,8 +8608,8 @@ lastPanelSig = nextSig;
 const paneNodes =
 panelTab === "items"
 ? [...renderWorkNodes(), ...renderAutomationsNodes()]
-: panelTab === "chats"
-? renderChatsNodes()
+: panelTab === "docs"
+? renderDocsNodes()
 : renderSettingsNodes();
 sync(panelBody, paneNodes);
 focusPendingRouteItem();
@@ -8574,12 +8629,47 @@ load(true).catch(() => {});
 }
 return false;
 }
+function syncNav() {
+const needs = currentNeedsCount();
+const running = liveItems("working").length;
+const count = needs || running;
+const total = needs + running + liveItems("waiting").length;
+const label = needs ? t("Work {0}, {1} need you", total, needs) : total ? t("Work {0}", total) : t("Work");
+for (const { tabs, badge } of [mainNav, panelNav]) {
+for (const [id, b] of Object.entries(tabs)) {
+b.setAttribute("aria-current", id === (panelOpen ? panelTab : "chat") ? "page" : "false");
+b.disabled = loaded && !bot;
+}
+tabs.items.setAttribute("aria-label", label);
+tabs.items.classList.toggle("is-ask", needs > 0);
+badge.hidden = !count;
+badge.textContent = count > 99 ? "99+" : String(count);
+}
+}
+function enterTab(id) {
+panelTab = id;
+if (id === "items") markItemsOpenedIfNeeded();
+if (id === "docs") {
+loadOutputs();
+if (!soulLoaded && !soulLoading) loadDocs();
+}
+}
+function openBotTab(id) {
+savedPanelScrollTop = panelBody.scrollTop = panelBody.scrollLeft = 0;
+enterTab(id);
+renderBotPanel();
+}
+function openMissions(filter) {
+const hits = filter === "all" ? [] : liveItems(filter);
+// A single match needs no list.
+const only = hits.length === 1 && !itemsCursor && (filter !== "needs_you" || currentNeedsCount() === 1);
+openBotPanelSheet("items", { filter, item: only ? hits[0] : null });
+}
 function openBotPanelSheet(initialTab = "items", opts = {}) {
-panelTab = initialTab === "settings" ? "settings" : initialTab === "chats" ? "chats" : "items";
 panelOpen = true;
 lastPanelSig = null;
-if (panelTab === "items") markItemsOpenedIfNeeded();
-if (panelTab === "settings" && !soulLoaded && !soulLoading) loadDocs();
+if (!opts.preserveScroll) itemStatusFilter = opts.filter || "all";
+enterTab(["docs", "settings"].includes(initialTab) ? initialTab : "items");
 const savedTop = opts.preserveScroll
 ? (typeof opts.scrollTop === "number" ? opts.scrollTop : savedPanelScrollTop || panelBody.scrollTop || 0)
 : 0;
@@ -8587,7 +8677,8 @@ if (!opts.preserveScroll) savedPanelScrollTop = 0;
 ctx.sheet(bot?.name || botId, [], "", (body, sheetSignal) => {
 body.append(panelWrap);
 const hadPendingScroll = Boolean(pendingScrollItemUid && panelTab === "items");
-renderBotPanel();
+if (opts.item) openWorkroom(items.find((it) => it.uid === opts.item.uid) || opts.item);
+else renderBotPanel();
 if (!hadPendingScroll) {
 panelBody.scrollTop = savedTop;
 panelBody.scrollLeft = 0;
@@ -8608,12 +8699,13 @@ sheetSignal?.addEventListener?.(
 clearInterval(tick);
 panelOpen = false;
 closeWorkroomView();
-panelBtn.classList.toggle("active", false);
+syncNav();
 },
 { once: true },
 );
 }, { closeLabel: t("Close") });
-panelBtn.classList.toggle("active", true);
+if (workroomItemId) wrTitleEl.focus?.({ preventScroll: true });
+syncNav();
 }
 let lookAroundBusy = false;
 const busyAutomations = new Set();
@@ -9600,6 +9692,42 @@ mcpGroup.append(el("p", t("New OAuth sign-ins are completed on Krill desktop."),
 mcpSec.append(mcpGroup);
 nodes.push(mcpSec);
 nodes.push(accessCtrl.update({ requests, bots: bot ? [bot] : [], ready, reload: () => load(true), multiHost: false }));
+if (bot) {
+// Delete Bot
+const delRow = el("div", undefined, "bots-row");
+const delMain = el("div", undefined, "bots-row-main");
+delMain.append(
+el("strong", t("Delete Bot")),
+el("small", t("Remove this bot from Krill"), "muted"),
+);
+const delBotBtn = button(t("Delete"), openDeleteBotSheet, "secondary small danger");
+delBotBtn.disabled = !ready();
+delRow.append(delMain, delBotBtn);
+const dangerSec = el("section", undefined, "bots-section");
+const dangerGroup = el("div", undefined, "inset-group");
+dangerGroup.append(delRow);
+dangerSec.append(dangerGroup);
+nodes.push(dangerSec);
+}
+return nodes;
+}
+const outputSources = () => {
+const open = new Set(items.map((it) => it.uid));
+const last = (it) => Number(it.closed_at_ms || it.last_activity_at_ms || it.updated_at_ms || 0);
+return [...items, ...(outputItems || []).filter((it) => !open.has(it.uid))].filter((it) => it.links?.length).sort((a, b) => last(b) - last(a));
+};
+function renderDocsNodes() {
+const nodes = [];
+if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
+const cards = new Map();
+for (const it of outputSources()) for (const link of [...it.links].reverse()) {
+const raw = Object.values(link || {})[0];
+const card = !cards.has(raw) && cards.size < 40 && outputCard(ctx, t, link, itemLabel(it), openItemImage(it));
+if (card) cards.set(raw, card);
+}
+const outSec = el("section", undefined, "bots-section bot-outputs");
+outSec.append(el("h2", t("Outputs"), "section-title"), ...(cards.size ? cards.values() : [el("p", t(outputItems ? "No outputs yet." : "Loading…"), `empty${outputItems ? "" : " bot-late"}`)]));
+nodes.push(outSec);
 // Persistent Soul & Memory (keeps textarea identity, focus, cursor, and draft across draw, M-12)
 const docsBtnLabel = t(soulLoaded ? "Reload" : "Load");
 if (loadDocsBtn.textContent !== docsBtnLabel) loadDocsBtn.textContent = docsBtnLabel;
@@ -9741,29 +9869,12 @@ docNodes.push(extrasCard);
 }
 sync(docSec, docNodes);
 nodes.push(docSec);
-if (bot) {
-// Delete Bot
-const delRow = el("div", undefined, "bots-row");
-const delMain = el("div", undefined, "bots-row-main");
-delMain.append(
-el("strong", t("Delete Bot")),
-el("small", t("Remove this bot from Krill"), "muted"),
-);
-const delBotBtn = button(t("Delete"), openDeleteBotSheet, "secondary small danger");
-delBotBtn.disabled = !ready();
-delRow.append(delMain, delBotBtn);
-const dangerSec = el("section", undefined, "bots-section");
-const dangerGroup = el("div", undefined, "inset-group");
-dangerGroup.append(delRow);
-dangerSec.append(dangerGroup);
-nodes.push(dangerSec);
-}
+nodes.push(...renderChatsNodes());
 return nodes;
 }
 function draw(syncChat = false) {
 if (ctx.signal.aborted) return;
 const live = liveBotSessions();
-const needsCount = currentNeedsCount();
 const curSid = Number(activeSessionId);
 const hasCurSid = Number.isSafeInteger(curSid) && curSid > 0;
 if (hasCurSid) ensureBotSessionEntry(curSid);
@@ -9840,23 +9951,17 @@ statusWord === "Working"
 : loaded
 ? t("Bot not found")
 : "";
-panelBtn.disabled = loaded && !bot;
 moreBtn.disabled = loaded && !bot;
-const activeWorkCount = currentActiveWorkCount();
-panelBtnLabel.textContent = t("Work {0}", activeWorkCount);
-panelBtn.classList.toggle("is-ask", needsCount > 0);
-panelBtnBadge.hidden = !(needsCount > 0);
-panelBtnBadge.classList.toggle("is-active", false);
-if (needsCount > 0) panelBtnBadge.textContent = needsCount > 99 ? "99+" : String(needsCount);
-panelBtn.setAttribute(
-"aria-label",
-needsCount > 0
-? t("Work {0}, {1} need you", activeWorkCount, needsCount)
-: t("Work {0}", activeWorkCount),
-);
-panelBtn.classList.toggle("active", panelOpen);
-// Keep top chrome minimal so the chat feed stays maximal; tasks live in the right slide-over drawer.
+syncNav();
+// Keep top chrome minimal so the chat feed stays maximal.
 const screenNodes = [header];
+for (const [key, label, b] of stripChips) {
+const n = key === "needs_you" ? currentNeedsCount() : liveItems(key).length;
+b.hidden = !n;
+b.textContent = `${label} ${n}${itemsCursor ? "+" : ""}`;
+b.setAttribute("aria-label", b.textContent);
+}
+if (bot && stripChips.some((c) => !c[2].hidden)) screenNodes.push(strip);
 const curOffers = pendingOffers();
 const offerStripSig = curOffers.length
 ? `${ready() ? 1 : 0}|${[...busyOffers].join(",")}|${curOffers.map((o) => `${o.offer_id}:${o.name || ""}:${o.purpose || ""}`).join("\x1f")}`
@@ -9917,9 +10022,10 @@ button(t("Home Chat"), () => { archivedChatView = false; return goHomeChat(); },
 );
 screenNodes.push(archBar);
 }
-screenNodes.push(chatStage);
+screenNodes.push(chatStage, mainNav.bar);
 sync(screen, screenNodes);
 ensureChatMounted(syncChat);
+M.syncBodyFlags?.();
 if (panelOpen) renderBotPanel();
 }
 const detailSnapSig = () => {
@@ -9973,5 +10079,5 @@ unmountChat();
 },
 };
 }
-M.botsUi = { waitingQuestion, buildDecisionNodes };
+M.botsUi = { waitingQuestion, buildDecisionNodes, outputLink, outputCard, taskCard, itemLabel };
 })();

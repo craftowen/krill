@@ -219,3 +219,35 @@ test('direct sw.js omits AbortSignal.timeout on cold cache miss and attaches it 
   assert.equal(fetchCalls.length, 2);
   assert.equal(fetchCalls[1].opts?.signal?._timeoutMs, 3500, 'warm SWR revalidation attaches 3.5s timeout');
 });
+
+test('bot chat layout fits a 390px phone, keeps thumb targets and clears the home bar and keyboard', () => {
+  const css = fs.readFileSync(path.join(assetsDir, 'app.css'), 'utf8');
+  const rule = (selector) => {
+    const at = css.indexOf(`\n${selector}{`);
+    assert(at >= 0, `missing rule ${selector}`);
+    return css.slice(at, css.indexOf('}', at));
+  };
+  // Four equal tabs share the width, each at least 44px tall.
+  assert.match(rule('#mobile-app .bot-nav-btn'), /flex:1 1 0;min-width:0;min-height:(?:4[4-9]|[5-9]\d)px/);
+  assert.match(rule('.bot-nav'), /env\(safe-area-inset-bottom\)/);
+  assert.match(rule('.bot-nav'), /border-radius:var\(--radius-pill\).*backdrop-filter:blur/);
+  assert.match(rule('html.ios-home-indicator .bot-nav'), /max\(28px,env\(safe-area-inset-bottom\)\)/);
+  assert.match(rule('html.keyboard-open .bot-nav'), /display:none/);
+  // Slim strip chips still take a full 44px tap: the header covers it above, so it reaches over the feed below.
+  assert.match(rule('.bot-strip'), /position:relative;z-index:1/);
+  const px = (text, re) => Number(re.exec(text)[1]), tap = rule('.bot-strip-chip::after');
+  assert(px(rule('#mobile-app .bot-strip-chip'), /min-height:(\d+)px/) + px(tap, /inset:-(\d+)px/) + px(tap, /-(\d+)px$/) >= 44);
+  // Replies are cards, 16 to 20px round, on a page of another color.
+  const reply = rule('.bot-workspace .chat-assistant>.chat-md,.bot-workspace .chat-streaming-body');
+  assert.match(reply, /border-radius:(?:1[6-9]|20)px;background:var\(--composer-surface\)/);
+  assert.match(rule('.bot-workspace'), /--chat-canvas:var\(--grouped-page\)/);
+  // Nothing in the block pins a width that could push a phone sideways, and long text wraps or ends in dots.
+  const block = css.slice(css.indexOf('/* Bot chat: replies are cards'));
+  for (const [, px] of block.matchAll(/[;{](?:min-)?width:(\d+)px/g)) assert(Number(px) <= 44, `fixed width ${px}px`);
+  assert.match(rule('.bot-card-copy>*'), /overflow:hidden;text-overflow:ellipsis/);
+  assert.match(rule('.chat-ask dd'), /overflow-wrap:anywhere/);
+  assert.match(rule('.chat-answer'), /overflow-wrap:anywhere/);
+  // iOS zooms into fields under 16px.
+  assert.match(css, /\.bot-decision-open-form input\{[^}]*font-size:calc\(16px/);
+  assert.doesNotMatch(block, /[^}]*input[^{]*\{[^}]*font-size/);
+});

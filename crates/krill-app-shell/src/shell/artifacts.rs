@@ -427,6 +427,8 @@ impl Shell {
                     }
                 } else {
                     let host = view.read(cx).host().clone();
+                    // The chat shows the same items: an answer given here leaves it at once.
+                    this.reread_bot_items(&host);
                     this.refresh_bots_for_host(&host, true, cx);
                 }
                 this.refresh_bot_up_next(cx);

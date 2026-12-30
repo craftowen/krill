@@ -65,6 +65,9 @@ class Element extends EventTarget {
   descendants() {
     return this.children.flatMap((n) => [n, ...n.descendants()]);
   }
+  contains(node) {
+    return node === this || this.children.some((n) => n.contains(node));
+  }
   get scrollHeight() {
     return this.children.length * 100;
   }
@@ -138,10 +141,13 @@ function fixture(options = {}) {
       ),
       sandbox,
     );
-  // The page always loads home.js first. Only its shared diff renderer matters here.
+  // The page always loads home.js first. Only its shared diff renderer and ages matter here.
   load("home");
-  sandbox.KrillMobile = { renderDiffLines: sandbox.KrillMobile.renderDiffLines };
+  const { renderDiffLines, formatAge } = sandbox.KrillMobile;
+  sandbox.KrillMobile = { renderDiffLines, formatAge };
   load("chat");
+  // Bot chats borrow their cards from the bot screen.
+  load("bots");
   if (options.lang) {
     vm.runInContext(
       fs.readFileSync(
@@ -178,7 +184,7 @@ function fixture(options = {}) {
     el,
     state,
     ...(options.lang ? { t: sandbox.KrillMobile.i18n.t } : {}),
-    ...(options.icon ? { icon: options.icon } : {}),
+    ...(options.icon || options.botSession ? { icon: options.icon || (() => el("svg")) } : {}),
     button(label, action, cls) {
       const b = el("button", label, cls);
       b.action = action;
@@ -222,6 +228,9 @@ function fixture(options = {}) {
     isHomeSession: options.isHomeSession,
     parallelTurnsEnabled: options.parallelTurnsEnabled,
     getBotItems: options.getBotItems,
+    askCards: options.askCards,
+    onOpenBotItem: options.onOpenBotItem,
+    belowComposer: options.belowComposer,
     onBotItemUpdated: options.onBotItemUpdated,
     visible: options.visible,
     botSession: options.botSession,
@@ -249,6 +258,7 @@ function fixture(options = {}) {
   return {
     setQuestion: (...args) => view.setQuestion(...args),
     setBotItems: (...args) => view.setBotItems?.(...args),
+    echoAnswer: (...args) => view.echoAnswer(...args),
     setReplyTarget: (...args) => view.setReplyTarget?.(...args),
     setReadOnly: (...args) => view.setReadOnly?.(...args),
     openQuestion: () => view.openQuestion(),
@@ -4965,6 +4975,7 @@ async function main() {
   );
   await agyStartupAndModelApplyUx();
   await unboundEmptyAndVisibilityTransitions();
+  await botChatCards();
 }
 
 async function agyStartupAndModelApplyUx() {
@@ -10021,13 +10032,14 @@ async function unboundEmptyAndVisibilityTransitions() {
             return { generation: "gb2", agent: "agy", bound: true, page_start: req.offset, next_offset: req.offset, items: [], bot_notes: notes };
           },
         });
-        await flush();
         const feed2 = f2.find("chat-feed");
+        // Room for the time divider and one row, so the short feed still asks for the page above.
+        feed2.clientHeight = 200;
+        await flush();
         // Initial tail has only collapsed tool_run (10:50Z) and page_start=200 > 0: past notes (08:00, 09:31) must NOT dangle below tool_run!
         const initialNoteCards = feed2.children.filter((c) => String(c.className || "").includes("chat-bot-note"));
         assert.equal(initialNoteCards.length, 0, "Cause 2a: unloaded past botNotes must not attach below latest tool_run");
-        assert.equal(feed2.children.length, 1);
-        assert.equal(feed2.children[0].className, "chat-tool-run");
+        assert.deepEqual(feed2.children.map((c) => c.className), ["chat-divider chat-divider-time", "chat-tool-run"]);
         // Resolve page 1 (auto-fill loads page 1): mid notes appear strictly BEFORE a1 and ABOVE tool_run; old 08:00 note stays gated until page 0 loads!
         deferredP1.resolve({ generation: "gb2", agent: "agy", bound: true, page_start: 100, next_offset: 200, items: page1, bot_notes: notes });
         await flush();
@@ -13406,6 +13418,204 @@ async function unboundEmptyAndVisibilityTransitions() {
     f.dispose();
     console.log("PASS orchestrationMailSystemRow: collapsed summary, no user bubble, no machine tokens, no swipe reply");
   }
+}
+// Bot chat stream: time dividers, item tags, task and output cards, open questions and the answer pill.
+async function botChatCards() {
+  // Local wall clock, so the labels read the same in every time zone.
+  const now = new Date(2026, 11, 28, 9, 30).getTime(),
+    at = (h, m, s = 0) => new Date(2026, 11, 28, h, m, s).getTime(),
+    iso = (...hms) => new Date(at(...hms)).toISOString();
+  class Clock extends Date {
+    constructor(...args) {
+      if (args.length) super(...args);
+      else super(now);
+    }
+    static now() {
+      return now;
+    }
+  }
+  const items = [
+      { uid: "i78", number: 78, title: "주간 매출 정리", status: "done", closed_at_ms: at(9, 10) },
+      { uid: "i79", number: 79, title: "결제 화면 배포", status: "working", last_activity_at_ms: at(9, 30) },
+    ],
+    chat = [
+      { id: "0:0", kind: "user", text: "매출 정리해 줘", at: iso(8, 50) },
+      { id: "0:1", kind: "assistant", text: "#78 로 시작합니다. PR #78, `#78`, a#78, #999 는 그대로 둡니다.", at: iso(8, 51) },
+      { id: "0:2", kind: "user", text: "결제 배포는?", at: iso(9, 24) },
+      {
+        id: "0:3",
+        kind: "assistant",
+        text: "보고서 /Users/me/reports/weekly.md, 그림 /Users/me/chart.png, 변경 https://github.com/acme/shop/pull/412 입니다.\n\n```\n/tmp/ignored.md\n```",
+        at: iso(9, 25),
+      },
+    ],
+    note = (id, uid, ms, action, more) => ({
+      id: `item:${uid}:${id}`,
+      kind: "item",
+      at_ms: ms,
+      action,
+      item_uid: uid,
+      item_number: Number(uid.slice(1)),
+      title: "예전 제목",
+      status: "working",
+      detail: "",
+      ...more,
+    }),
+    notes = [
+      note(1, "i78", at(8, 50, 10), "made"),
+      note(2, "i78", at(8, 50, 40), "status"),
+      note(3, "i79", at(9, 24, 10), "made"),
+      note(4, "i78", at(9, 24, 20), "linked", { detail: " /Users/me/extra.pdf" }),
+      note(5, "i78", at(9, 24, 30), "linked", { detail: "/Users/me/reports/weekly.md" }),
+      note(6, "i79", at(9, 24, 40), "linked", { detail: "disp-101" }),
+    ],
+    opened = [],
+    viewed = [];
+  let asks = [];
+  const mount = (more) =>
+    fixture({
+      Date: Clock,
+      lang: "ko",
+      botSession: true,
+      capabilities: { chat_tail: true },
+      getBotItems: () => items,
+      askCards: () => asks,
+      onOpenBotItem: (item) => opened.push(item.uid),
+      handler: async (req) =>
+        req.action === "chat_poll"
+          ? {
+              generation: "g1",
+              agent: "claude",
+              bound: true,
+              page_start: req.latest ? 0 : req.offset,
+              next_offset: chat.length,
+              items: chat.slice(req.latest ? 0 : req.offset),
+              bot_notes: notes,
+            }
+          : {},
+      ...more,
+    });
+  const f = mount();
+  // app.js shares these two.
+  f.M.openImageViewer = (o) => viewed.push(o.path);
+  f.M.writeClipboardText = async (text) => f.copied.push(text);
+  await flush();
+  const feed = f.find("chat-feed"),
+    all = (cls, root = f.root) => root.descendants().filter((n) => String(n.className || "").split(" ").includes(cls)),
+    order = () => feed.children.map((n) => n.dataset?.botNoteId || n._item?.id || n.textContent);
+  // A quiet stretch opens with its time; notes sit before their turn's reply, one card per item and turn.
+  assert.deepEqual(order(), ["오전 8:50", "0:0", "item:i78:2", "0:1", "오전 9:24", "0:2", "item:i78:4", "item:i79:6", "0:3"]);
+  assert.deepEqual(all("chat-divider-time").map((n) => n.textContent), ["오전 8:50", "오전 9:24"]);
+  const reply = (id) => feed.children.find((n) => n._item?.id === id);
+  assert.equal(reply("0:1").className, "chat-card chat-assistant");
+  assert.equal(all("chat-md", reply("0:1")).length, 1, "a reply keeps one card surface");
+
+  // A known number is a tag that opens its item. PR numbers, code and unknown numbers stay text.
+  const tags = all("chat-item-tag");
+  assert.deepEqual(tags.map((n) => n.textContent), ["#78"]);
+  assert.equal(tags[0].attrs["aria-label"], "작업 #78");
+  tags[0].click();
+  // Working and finished work on one compact card, read from the live list and not from the old note.
+  const tasks = all("bot-task");
+  assert.deepEqual(tasks.map((n) => n.textContent), ["#78 주간 매출 정리완료 · 20분", "#79 결제 화면 배포진행 중 · 방금"]);
+  assert.equal(tasks[1].attrs["aria-label"], "#79 결제 화면 배포, 진행 중 · 방금");
+  tasks[1].click();
+  assert.deepEqual(opened, ["i78", "i79"], "one tap on a tag or card opens the item");
+
+  // Files and PRs get their own card once: not from code blocks, and not again from a note the reply already names.
+  const outputs = all("bot-output");
+  assert.deepEqual(outputs.map((n) => n.textContent), ["PDFextra.pdfPDF · #78 주간 매출 정리", "MDweekly.mdMD · reports", "PNGchart.pngPNG · me", "PRPR #412PR · acme/shop"]);
+  outputs[1].dispatchEvent(new Event("click"));
+  outputs[2].dispatchEvent(new Event("click"));
+  await flush();
+  assert.deepEqual(f.copied, ["/Users/me/reports/weekly.md"], "a document card copies its path");
+  assert.deepEqual(viewed, ["/Users/me/chart.png"], "an image card opens the viewer");
+  assert.equal(outputs[3].href, "https://github.com/acme/shop/pull/412");
+  assert.equal(outputs[3].rel, "noopener noreferrer");
+
+  // An open question follows the reply that asked it and replaces that item's card in the same turn.
+  const built = [],
+    ask = (sig, picked) => ({
+      uid: "i79",
+      at: at(9, 24, 50),
+      sig,
+      picked,
+      build: () => {
+        const card = new Element("article", undefined, "chat-card chat-bot-note chat-ask");
+        card.append(new Element("input"));
+        built.push(sig);
+        return card;
+      },
+    });
+  asks = [ask("a")];
+  f.setBotItems(items);
+  assert.equal(order().at(-1), "ask:i79");
+  assert.equal(all("bot-task").length, 1, "the question stands in for its own item card");
+  // Typing in it survives updates: no rebuild and no DOM move while it holds focus.
+  const card = feed.children.at(-1),
+    composer = f.find("chat-input");
+  composer.value = "조합 중인 한";
+  f.doc.activeElement = card.children[0];
+  let moved = 0;
+  const insertBefore = feed.insertBefore.bind(feed);
+  feed.insertBefore = (node, next) => {
+    if (node === card) moved++;
+    insertBefore(node, next);
+  };
+  asks = [ask("b")];
+  f.setBotItems(items);
+  chat.push({ id: "0:4", kind: "user", text: "추가 질문", at: iso(9, 26) });
+  f.update();
+  await f.entry.pollNow();
+  await flush();
+  assert(feed.children.includes(card) && !moved && built.length === 1, "a focused question is neither rebuilt nor moved");
+  assert(f.find("chat-input") === composer && composer.value === "조합 중인 한", "card updates never touch the composer");
+  // Choosing an option shows at once, focused or not; leaving the field lets later updates through.
+  asks = [ask("c", "카나리 10%")];
+  f.setBotItems(items);
+  assert.deepEqual(built, ["a", "c"]);
+  f.doc.activeElement = null;
+
+  // The chosen answer shows on the right at once, comes back on failure, and yields to the transcript's own line.
+  const pill = () => all("chat-decision-notice").map((n) => n.textContent),
+    info = { item_num: 79, title: "결제 화면 배포", text: "카나리 10%" },
+    takeBack = f.echoAnswer(info);
+  f.setBotItems(items);
+  assert.deepEqual(pill(), ["카나리 10%항목 #79 답변됨 · 결제 화면 배포"]);
+  assert.equal(all("chat-answer")[0].textContent, "카나리 10%");
+  takeBack();
+  assert.deepEqual(pill(), [], "a failed answer takes its pill back");
+  f.echoAnswer(info);
+  asks = [];
+  f.setBotItems(items);
+  assert.equal(pill().length, 1);
+  chat.push({ id: "0:5", kind: "bot_decision_answer", item_num: "79", title: "결제 화면 배포", text: "카나리 10%", at: iso(9, 27) });
+  await f.entry.pollNow();
+  await flush();
+  assert.equal(pill().length, 1, "the transcript line replaces the pill instead of doubling it");
+  assert(!order().some((id) => String(id).startsWith("echo:")));
+  f.dispose();
+
+  // An archived chat is read-only, and another chat's question stays out of a side chat.
+  asks = [ask("d")];
+  const side = mount({ isHomeSession: () => false });
+  notes.splice(0, notes.length, notes[0]);
+  await flush();
+  assert(!side.root.descendants().some((n) => String(n.className).includes("chat-ask")));
+  side.dispose();
+  // Desktop agent chats keep their plain look.
+  const plain = mount({ botSession: false });
+  await flush();
+  for (const cls of ["chat-divider-time", "chat-item-tag", "bot-card"]) assert.equal(all(cls, plain.root).length, 0, `${cls} belongs to bot chats`);
+  plain.dispose();
+  // Midnight opens a new group even without a pause.
+  asks = [];
+  chat.splice(0, chat.length, { id: "1:0", kind: "user", text: "자정 전", at: new Date(2026, 11, 27, 23, 58).toISOString() }, { id: "1:1", kind: "user", text: "자정 후", at: iso(0, 2) });
+  const night = mount();
+  await flush();
+  assert.deepEqual(all("chat-divider-time", night.root).map((n) => n.textContent), ["12. 27. 오후 11:58", "오전 12:02"]);
+  night.dispose();
+  console.log("PASS bot chat cards: time dividers, #79 tags, task and output cards, focus-safe questions and one answer pill");
 }
 main().catch((error) => {
   console.error(error);

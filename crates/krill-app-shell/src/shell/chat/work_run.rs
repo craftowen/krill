@@ -10,6 +10,8 @@ use krill_app_core::ui;
 use krill_proto::agent_history::{ChatItem, ChatItemKind};
 use krill_proto::control::AgentState;
 
+use super::feed_marks::{ItemNames, ReplyMarks, TurnItems};
+
 /// Unwraps Claude Code's `<pasted_content id="...">...</pasted_content id="...">` (or
 /// `</pasted_content>`) multiline bracketed-paste wrappers while preserving 100% of the inner body.
 pub(super) fn unwrap_claude_pasted_content(text: &str) -> std::borrow::Cow<'_, str> {
@@ -124,6 +126,12 @@ pub(super) struct DisplayFeed {
     user_turns: Vec<(usize, usize, gpui::SharedString)>,
     question_other_keys: Vec<String>,
     latest_assistant_abs_idx: Option<usize>,
+    /// What each reply shows around its words, by transcript index (bot chats only).
+    marks: HashMap<usize, ReplyMarks>,
+    /// The bot's items the newest turn is about.
+    about: TurnItems,
+    /// When its last message was said.
+    said_until: Option<u64>,
 }
 
 fn format_user_turn_preview(text: &str) -> gpui::SharedString {
@@ -387,6 +395,14 @@ impl DisplayFeed {
                 },
             );
         }
+        let (rows, said_until) = super::feed_marks::insert_time_dividers(
+            rows,
+            &super::feed_marks::Said {
+                base_index,
+                items,
+                observed: observed_user_at_ms,
+            },
+        );
         let mut user_turns = Vec::new();
         let mut question_other_keys = Vec::new();
         let mut latest_assistant_abs_idx = None;
@@ -418,7 +434,39 @@ impl DisplayFeed {
             user_turns,
             question_other_keys,
             latest_assistant_abs_idx,
+            marks: HashMap::new(),
+            about: TurnItems::default(),
+            said_until,
         }
+    }
+
+    /// Whether a prompt sent at `at_ms` follows a pause, so that the time is said above it.
+    pub(super) fn pauses_before(&self, at_ms: u64) -> bool {
+        self.said_until
+            .is_some_and(|before| super::feed_marks::begins_group(before, at_ms, &mut 0))
+    }
+
+    /// Marks each reply with the items of its bot it is about and the files it hands over.
+    pub(super) fn marked(mut self, known: &ItemNames) -> Self {
+        (self.marks, self.about) = super::feed_marks::mark_replies(&self.rows, known);
+        self
+    }
+
+    pub(super) fn marks(&self, abs_idx: usize) -> Option<&ReplyMarks> {
+        self.marks.get(&abs_idx)
+    }
+
+    /// The marks `row` is drawn with.
+    pub(super) fn row_marks(&self, row: &DisplayRow) -> Option<&ReplyMarks> {
+        match row {
+            DisplayRow::Item { abs_idx, .. } => self.marks(*abs_idx),
+            _ => None,
+        }
+    }
+
+    /// The bot's items the newest turn is about.
+    pub(super) fn about(&self) -> &TurnItems {
+        &self.about
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -461,6 +509,11 @@ pub(super) enum DisplayRow {
         items: Vec<(usize, Arc<ChatItem>)>,
     },
     WorkRun(WorkRun),
+    /// When the group of messages below it began.
+    TimeDivider {
+        abs_idx: usize,
+        at_ms: u64,
+    },
     UnreadDivider {
         first_abs_idx: usize,
     },
@@ -512,6 +565,7 @@ impl DisplayRow {
         match self {
             Self::Item { abs_idx, .. }
             | Self::Notice { abs_idx, .. }
+            | Self::TimeDivider { abs_idx, .. }
             | Self::ContextCleared { abs_idx }
             | Self::HarnessSwitch { abs_idx, .. }
             | Self::ContextRollover { abs_idx, .. }
@@ -556,6 +610,7 @@ impl DisplayRow {
             Self::Item { .. }
             | Self::QuestionBatch { .. }
             | Self::WorkRun(_)
+            | Self::TimeDivider { .. }
             | Self::UnreadDivider { .. }
             | Self::ContextCleared { .. }
             | Self::HarnessSwitch { .. }
@@ -1235,7 +1290,7 @@ pub(crate) enum NoteActor {
 pub(crate) enum NoteAction {
     Added,
     Commented,
-    Linked(String),
+    Linked(krill_proto::bots::BotItemLink),
     Status(krill_proto::bots::BotItemStatus),
     Updated,
     /// The bot's `MEMORY.md` changed (Orca's `NativeChatMemoryUpdatedRow`).
@@ -1384,6 +1439,13 @@ fn fold_turns(
         let last_turn = turn + 1 == users.len() && !hit_boundary;
         let raw_end = body
             .iter()
+            // These hang on the message below them, which may be the next prompt.
+            .filter(|r| {
+                !matches!(
+                    r,
+                    DisplayRow::ItemNote { .. } | DisplayRow::UnreadDivider { .. }
+                )
+            })
             .map(|r| r.span().end())
             .max()
             .unwrap_or(user_abs + 1);
@@ -1433,7 +1495,8 @@ fn fold_turns(
                     && !item.is_error
                     && item.file_path.is_empty()
             }
-            DisplayRow::UnreadDivider { .. }
+            DisplayRow::TimeDivider { .. }
+            | DisplayRow::UnreadDivider { .. }
             | DisplayRow::ContextCleared { .. }
             | DisplayRow::HarnessSwitch { .. }
             | DisplayRow::ContextRollover { .. }
@@ -1513,11 +1576,15 @@ pub(crate) struct ItemNote {
     pub action: NoteAction,
     /// Stable UID of the referenced bot item (used for coalescing and panel jump).
     pub item_uid: Option<String>,
+    /// The item's number, as its `#79` tag.
+    pub number: Option<u64>,
     pub title: String,
     /// The item's status at the time of this event (its chip glyph).
     pub status: krill_proto::bots::BotItemStatus,
     /// A comment's words.
     pub detail: String,
+    /// Drawn as the item's own card: the change that began or finished its current work.
+    pub card: bool,
 }
 
 /// Whether a delivered notice is a report or something that wants an answer.
@@ -1707,13 +1774,9 @@ fn coalesce_slot_notes(slot: Vec<Arc<ItemNote>>) -> Vec<Arc<ItemNote>> {
                     _ => note.action.clone(),
                 };
                 out[idx] = Arc::new(ItemNote {
-                    at_ms: note.at_ms,
-                    actor: note.actor,
                     action: chosen_action,
-                    item_uid: note.item_uid.clone(),
-                    title: note.title.clone(),
-                    status: note.status,
-                    detail: note.detail.clone(),
+                    card: prev.card || note.card,
+                    ..(*note).clone()
                 });
                 continue;
             }
@@ -2364,6 +2427,7 @@ pub(super) fn live_phase(
             row,
             DisplayRow::ItemNote { .. }
                 | DisplayRow::BotCard { .. }
+                | DisplayRow::TimeDivider { .. }
                 | DisplayRow::UnreadDivider { .. }
         )
     });
@@ -3268,6 +3332,8 @@ mod preview_and_spacing_tests {
                 actor: NoteActor::Bot,
                 action: NoteAction::Status(krill_proto::bots::BotItemStatus::Working),
                 item_uid: Some("item-audit".into()),
+                number: None,
+                card: false,
                 status: krill_proto::bots::BotItemStatus::Working,
                 title: "Audit".into(),
                 detail: String::new(),
@@ -3286,6 +3352,8 @@ mod preview_and_spacing_tests {
                     other_changes: false,
                 }),
                 item_uid: None,
+                number: None,
+                card: false,
                 status: krill_proto::bots::BotItemStatus::Done,
                 title: String::new(),
                 detail: String::new(),
@@ -3485,6 +3553,54 @@ mod preview_and_spacing_tests {
         );
     }
 
+    /// What stands between two turns is no part of the work above it.
+    #[test]
+    fn a_turn_ends_with_its_own_last_message() {
+        use krill_proto::bots::BotItemStatus;
+        let said = |kind, at: &str| {
+            Arc::new(ChatItem {
+                kind,
+                text: "words".into(),
+                at: at.into(),
+                ..Default::default()
+            })
+        };
+        let items = [
+            said(ChatItemKind::User, "2026-12-03T10:00:00Z"),
+            said(ChatItemKind::Assistant, "2026-12-03T10:00:10Z"),
+            said(ChatItemKind::User, "2026-12-03T10:40:00Z"),
+            said(ChatItemKind::Assistant, "2026-12-03T10:40:05Z"),
+        ];
+        let note = Arc::new(ItemNote {
+            at_ms: item_epoch_ms(&items[2]).unwrap() - 60_000,
+            actor: NoteActor::Bot,
+            action: NoteAction::Status(BotItemStatus::Done),
+            item_uid: Some("item-1".into()),
+            number: Some(1),
+            title: "Audit".into(),
+            status: BotItemStatus::Done,
+            detail: String::new(),
+            card: false,
+        });
+        let fold = TurnFold {
+            live: false,
+            fold_settled: true,
+            expanded: BTreeSet::new(),
+        };
+        let worked = |unread_from: Option<usize>, notes: &[Arc<ItemNote>]| -> Vec<Option<u64>> {
+            DisplayFeed::project_with_notes(0, &items, unread_from, notes, &[], Some(&fold))
+                .rows()
+                .iter()
+                .filter_map(|row| match row {
+                    DisplayRow::TurnBar { worked_secs, .. } => Some(*worked_secs),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(worked(None, &[note]), [Some(10), Some(5)]);
+        assert_eq!(worked(Some(2), &[]), [Some(10), Some(5)]);
+    }
+
     #[test]
     fn work_run_timing_completed_entry_never_reopens() {
         use std::time::Duration;
@@ -3581,6 +3697,8 @@ mod preview_and_spacing_tests {
                 actor: NoteActor::Bot,
                 action,
                 item_uid: Some("uid-p02".into()),
+                number: None,
+                card: false,
                 title: "P0-2 테스트 항목".into(),
                 status,
                 detail: String::new(),
@@ -3597,6 +3715,8 @@ mod preview_and_spacing_tests {
                     other_changes: false,
                 }),
                 item_uid: None,
+                number: None,
+                card: false,
                 title: String::new(),
                 status: BotItemStatus::Done,
                 detail: String::new(),
@@ -3618,6 +3738,8 @@ mod preview_and_spacing_tests {
                 actor: NoteActor::Owner,
                 action: NoteAction::Status(BotItemStatus::Done),
                 item_uid: Some("uid-after".into()),
+                number: None,
+                card: false,
                 title: "후속 항목".into(),
                 status: BotItemStatus::Done,
                 detail: String::new(),

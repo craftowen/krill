@@ -302,6 +302,19 @@ if (c === 10) {
 i++;
 continue;
 }
+// Work numbers (#79) open their item. A PR or issue number stays plain text.
+if (c === 35 && richOpts?.itemTag) {
+const num = /^#(\d{1,6})(?!\w)/.exec(text.slice(i, i + 8))?.[1],
+tag = num && !/(?:[\w/&]|PR ?|MR ?|issue ?|이슈 ?)$/i.test(text.slice(Math.max(0, i - 6), i)) && richOpts.itemTag(num);
+if (tag) {
+if (i > end) appendText(el, parent, text.slice(end, i));
+parent.append(tag);
+i += num.length + 1;
+end = i;
+tokens++;
+} else i++;
+continue;
+}
 // Backslash escapes: \ ` * _ ~ [ ]
 if (c === 92 && i + 1 < scanLimit) {
 const nc = text.charCodeAt(i + 1);
@@ -1945,18 +1958,19 @@ lastFloatBottom = floatBottom;
 shell.style.setProperty("--chat-float-bottom", floatBottom + "px");
 }
 if (visible && !disposed) {
-const ownerChanged = composerVarOwner !== shell;
+const ownerChanged = composerVarOwner !== shell,
+below = opts.belowComposer?.() || 0;
 composerVarOwner = shell;
 if (
 ownerChanged ||
 composerH !== rootComposerH ||
-floatBottom !== rootFloatBottom
+floatBottom + below !== rootFloatBottom
 ) {
 rootComposerH = composerH;
-rootFloatBottom = floatBottom;
+rootFloatBottom = floatBottom + below;
 for (const target of rootComposerTargets()) {
 target.style.setProperty?.("--chat-composer-h", composerH + "px");
-target.style.setProperty?.("--chat-float-bottom", floatBottom + "px");
+target.style.setProperty?.("--chat-float-bottom", floatBottom + below + "px");
 }
 }
 }
@@ -2258,6 +2272,8 @@ pinLatest();
 const cards = new Map(),
 noteCards = new Map(),
 botNoteCards = new Map(),
+timeDividers = new Map(),
+echoes = new Map(),
 toolRuns = new Map(),
 copiedCode = new Map(),
 codeButtonsByCard = new Map();
@@ -2267,6 +2283,7 @@ copiedCode.clear();
 codeButtonsByCard.clear();
 }
 let tailRun = null,
+groupAt = 0,
 renderedCount = 0,
 renderedItems = null,
 optimisticCard = null,
@@ -5257,9 +5274,33 @@ const hostId = resolveChatDbScope()?.hostId || (ctx.getConnections?.() || []).fi
 M.openImageViewer({ path, name: name || String(path || "").split(/[\\/]/).filter(Boolean).pop() || undefined, sessionId: Number.isSafeInteger(sid) && sid > 0 ? sid : undefined, hostId, rpc: (req) => ctx.rpc(req) });
 return true;
 }
+const botItem = (match) => (opts.getBotItems?.() || []).find(match);
+// A note names an item; the loaded list knows how it stands now.
+function noteItem(note) {
+const it = botItem((x) => x.uid === note.item_uid),
+last = (note.item_uid && entry.botNotes.findLast((n) => n.item_uid === note.item_uid)) || note;
+return {
+uid: note.item_uid,
+number: last.item_number,
+title: last.title,
+status: last.status,
+...it,
+at: Number(it?.closed_at_ms || it?.last_activity_at_ms || last.at_ms),
+line: note.action === "commented" ? firstNonEmptyLine(note.detail) : "",
+};
+}
+function itemTag(num) {
+const note = entry.botNotes?.find((n) => String(n.item_number) === num),
+hit = botItem((x) => String(x.number) === num) || (note && noteItem(note));
+if (!hit) return null;
+const tag = button(`#${num}`, () => opts.onOpenBotItem(hit), "chat-item-tag");
+tag.setAttribute("aria-label", t("Item #{0}", num));
+return tag;
+}
 function richOptsFor(key) {
 return {
 t,
+itemTag: opts.onOpenBotItem && itemTag,
 onImageChip: (path, name) => {
 if (!openChatImage(path, name)) copyChatPath(path || name);
 },
@@ -7467,6 +7508,7 @@ if (!cls) return true;
 return (
 !cls.includes("chat-bot-note") &&
 !cls.includes("chat-unread-divider") &&
+!cls.includes("chat-divider-time") &&
 !cls.includes("chat-empty") &&
 !cls.includes("chat-optimistic") &&
 !cls.includes("chat-streaming-preview") &&
@@ -8092,24 +8134,8 @@ if (Number.isFinite(parsed)) return parsed;
 }
 return 0;
 }
-function botItemNoteLabel(note) {
-if (note.action === "made") return t("Item added");
-if (note.action === "edited") return t("Item updated");
-if (note.action === "commented") return t("Item commented");
-if (note.action === "linked") return t("Item linked");
-if (note.action === "status") {
-if (note.status === "done") return t("Item completed");
-if (note.status === "canceled") return t("Item canceled");
-if (note.status === "needs_you") return t("Item needs you");
-if (note.status === "waiting") return t("Item waiting");
-if (note.status === "working") return t("Item in progress");
-}
-return t("Item updated");
-}
-function renderBotNoteCard(note) {
-const card = el("article", undefined, `chat-card chat-bot-note chat-bot-note-${note.kind || "item"}`);
-card.dataset.botNoteId = String(note.id || "");
-if (note.kind === "memory") {
+function memoryNoteCard(note) {
+const card = el("article", undefined, "chat-card chat-bot-note");
 const details = el("details", undefined, "chat-memory-note");
 const added = Array.isArray(note.added) ? note.added : [];
 const removed = Array.isArray(note.removed) ? note.removed : [];
@@ -8128,17 +8154,23 @@ details.append(body);
 card.append(details);
 return card;
 }
-const row = el("div", undefined, "chat-bot-note-row");
-const label = botItemNoteLabel(note);
-const numPart = note.item_number ? `#${note.item_number} ` : "";
-row.append(
-el("span", label, "chat-bot-note-badge"),
-el("span", `${numPart}${note.title || ""}`.trim(), "chat-bot-note-title"),
-);
-if (note.detail) row.append(el("span", note.detail, "chat-bot-note-detail muted"));
-card.append(row);
+// Files, documents and PRs a reply names, each on its own card.
+const OUTPUT_RE = /(^|[\s"'`(<[|*,:])(https?:\/\/[^\s<>()[\]"'`|*]{1,400}?\/pull\/\d+|(?:https?:\/\/|file:\/\/|~?\/)[^\s<>()[\]"'`|*]{1,400}?\.(?:md|pdf|html?|csv|xlsx?|docx?|pptx?|txt|zip|png|jpe?g|gif|webp|svg|mp4)(?!\w)(?:[?#][^\s<>()[\]"'`|*]+)?)/gi;
+const outputCard = (raw, from) => M.botsUi.outputCard(ctx, t, M.botsUi.outputLink(raw), from, openChatImage);
+function outputCards(item, text) {
+if (!botSession) return [];
+const refs = [...userAttachmentPaths(item), ...Array.from(text.replace(/```[\s\S]*?(?:```|$)/g, "").matchAll(OUTPUT_RE), (m) => m[2])];
+return [...new Set(refs)].slice(0, 4).map((raw) => outputCard(raw)).filter(Boolean);
+}
+function decisionNotice(info) {
+const card = el("article", undefined, "chat-card chat-bot-note chat-decision-notice"),
+said = t("Item #{0} answered", info.item_num || "");
+card.append(el("div", info.text || said, "chat-answer"), el("small", [info.text && said, info.title].filter(Boolean).join(" · "), "muted"));
 return card;
 }
+// Moving a card closes its keyboard and breaks a half-typed syllable, so one in use stays put.
+const inUse = (node) => node?.parentElement === feed && Boolean(node.contains?.(globalThis.document?.activeElement));
+const feedTail = () => [fallbackPermCard, optimisticCard, streamingCard, structuredPromptCard].find((n) => n?.parentElement === feed) || null;
 function nextSiblingOf(parent, node) {
 if ("nextSibling" in node) return node.nextSibling;
 const kids = parent?.children;
@@ -8239,22 +8271,27 @@ curTurn.firstMs = rec.minMs || rec.ms;
 }
 }
 const hasFinalAssistant = turns.some((turn) => Boolean(turn.finalAssistant));
-for (const note of notes) {
-const id = String(note.id || "");
-const noteMs = Number(note.at_ms) || 0;
-if (
+const unloaded = (ms) =>
 hasEarlier &&
-noteMs > 0 &&
-((earliestLoadedMs > 0 && noteMs < earliestLoadedMs - 5000) ||
-(earliestLoadedMs === 0 && !hasFinalAssistant))
-) {
-continue;
+ms > 0 &&
+((earliestLoadedMs > 0 && ms < earliestLoadedMs - 5000) ||
+(earliestLoadedMs === 0 && !hasFinalAssistant));
+const startOf = (turn) => turn.startMs || turn.firstMs || 0;
+const turnAt = (ms) => {
+for (let i = turns.length - 1; i >= 0; i--) {
+const start = startOf(turns[i]),
+next = i + 1 < turns.length ? startOf(turns[i + 1]) : Infinity;
+if (start > 0 && ms + 2000 >= start && (next === 0 || ms < next + 1000)) return i;
 }
+return -1;
+};
+const gapOf = (node) => node?._gap || node || null;
+const put = (id, ms, sig, build, after, sent) => {
 visibleIds.add(id);
-const sig = JSON.stringify(note);
 let node = botNoteCards.get(id);
-if (!node || node._sig !== sig) {
-const next = renderBotNoteCard(note);
+if (!node || (node._sig !== sig && (sent || !inUse(node)))) {
+const next = build();
+next.dataset.botNoteId = id;
 next._sig = sig;
 if (node) {
 node.remove();
@@ -8264,51 +8301,51 @@ botNoteCards.set(id, next);
 resize?.observe(next);
 node = next;
 }
-let anchorNode = null;
-let matchedTurn = false;
-// Place each turn's item/memory notes directly BEFORE that turn's final assistant reply (P0-2).
-for (let ti = turns.length - 1; ti >= 0; ti--) {
-const turn = turns[ti];
-const turnStart = turn.startMs || turn.firstMs || 0;
-const nextTurn = ti + 1 < turns.length ? turns[ti + 1] : null;
-const nextStart = nextTurn
-? nextTurn.startMs || nextTurn.firstMs || 0
-: Infinity;
-if (
-turnStart > 0 &&
-noteMs + 2000 >= turnStart &&
-(nextStart === 0 || noteMs < nextStart + 1000)
-) {
-matchedTurn = true;
-if (turn.finalAssistant?.node) {
-anchorNode = turn.finalAssistant.node;
-} else if (nextTurn?.firstNode) {
-anchorNode = nextTurn.firstNode;
+// Notes sit right before their turn's final reply; open questions and fresh answers follow it.
+const ti = turnAt(ms);
+let anchorNode;
+if (ti >= 0) anchorNode = (!after && turns[ti].finalAssistant?.node) || gapOf(turns[ti + 1]?.firstNode);
+else {
+const rec = timeline.find((r) => r.ms > 0 && r.ms >= ms - 5000) ||
+(earliestLoadedMs === 0 && !after && timeline.find((r) => r.kind === "assistant"));
+anchorNode = gapOf(rec?.node);
 }
-break;
+if (!anchorNode) trailing.push(node);
+else if (beforeMap.has(anchorNode)) beforeMap.get(anchorNode).push(node);
+else beforeMap.set(anchorNode, [node]);
+};
+// Another chat's questions stay out, as its notes do.
+const asks = (readOnly ? [] : opts.askCards?.() || [])
+.filter((a) => !unloaded(a.at) && (opts.isHomeSession?.() !== false || notes.some((n) => n.item_uid === a.uid)))
+.sort((a, b) => a.at - b.at);
+// One card per item and turn: the newest note, unless the question itself is on screen.
+const taken = new Set(asks.map((a) => `${turnAt(a.at)}:${a.uid}`));
+const shown = [];
+for (const note of [...notes].reverse()) {
+const id = String(note.id || ""),
+ms = Number(note.at_ms) || 0;
+if (unloaded(ms)) continue;
+if (note.kind === "memory") {
+shown.push([id, ms, JSON.stringify(note), () => memoryNoteCard(note)]);
+continue;
 }
+const ti = turnAt(ms),
+out = note.action === "linked" && M.botsUi.outputLink(note.detail) ? note.detail : "",
+key = `${ti}:${out || note.item_uid || id}`;
+if (taken.has(key) || (out && assistantDisplayText(turns[ti]?.finalAssistant?.item).includes(out))) continue;
+taken.add(key);
+const item = noteItem(note);
+shown.push([id, ms, JSON.stringify([out, item.number, item.title, item.status, item.line, M.formatAge?.(item.at, t)]), () => {
+const card = el("article", undefined, "chat-card chat-bot-note");
+card.append((out && outputCard(out, M.botsUi.itemLabel(item))) || M.botsUi.taskCard(ctx, t, item, (it) => opts.onOpenBotItem?.(it)));
+return card;
+}]);
 }
-if (!matchedTurn && !anchorNode) {
-const afterAny = timeline.find(
-(rec) => rec.ms > 0 && rec.ms >= noteMs - 5000,
-);
-if (afterAny) {
-anchorNode = afterAny.node;
-} else if (timeline.length && earliestLoadedMs === 0) {
-const anyAssistant = timeline.find((rec) => rec.kind === "assistant");
-if (anyAssistant) anchorNode = anyAssistant.node;
-}
-}
-if (anchorNode) {
-let list = beforeMap.get(anchorNode);
-if (!list) {
-list = [];
-beforeMap.set(anchorNode, list);
-}
-list.push(node);
-} else {
-trailing.push(node);
-}
+for (const args of shown.reverse()) put(...args);
+for (const a of asks) put(`ask:${a.uid}`, a.at, a.sig, a.build, true, a.picked);
+for (const [num, echo] of echoes) {
+if (lastAnswerKey(num) !== echo.last) echoes.delete(num);
+else put(`echo:${num}`, echo.at, echo.info.text, () => decisionNotice(echo.info), true);
 }
 for (const [id, node] of botNoteCards) {
 if (!visibleIds.has(id)) {
@@ -8319,38 +8356,49 @@ botNoteCards.delete(id);
 }
 return { beforeMap, trailing };
 }
+// The chosen answer shows at once and gives way to the transcript's own line.
+function lastAnswerKey(num) {
+const i = entry.items.findLastIndex((it) => String((it.kind === "bot_decision_answer" ? it : it.kind === "user" && parseOwnerDecisionFallback(it.text))?.item_num || "") === num);
+return i < 0 ? "" : itemKey(entry.items[i], i);
+}
+function echoAnswer(info) {
+const num = String(info.item_num || ""),
+echo = { info, last: lastAnswerKey(num), at: Math.max(Date.now(), parseItemMs(entry.items.at(-1)?.at)) };
+echoes.set(num, echo);
+return () => {
+if (echoes.get(num) !== echo) return;
+echoes.delete(num);
+refreshBotCards();
+};
+}
 function syncBotNotes() {
 const plan = planBotNotes(buildFeedTimeline(Array.from(feed.children || [])));
-for (const [anchorNode, list] of plan.beforeMap) {
-if (anchorNode.parentElement !== feed) continue;
+for (const [anchorNode, list] of [...plan.beforeMap, [feedTail(), plan.trailing]]) {
+if (anchorNode && anchorNode.parentElement !== feed) continue;
 let before = anchorNode;
-for (let i = list.length - 1; i >= 0; i--) {
-const node = list[i];
-if (node.parentElement !== feed || nextSiblingOf(feed, node) !== before) {
+for (const node of [...list].reverse()) {
+if ((node.parentElement !== feed || nextSiblingOf(feed, node) !== before) && !inUse(node)) {
 feed.insertBefore(node, before);
 resize?.observe(node);
 }
 before = node;
 }
 }
-let tailBefore =
-fallbackPermCard?.parentElement === feed
-? fallbackPermCard
-: optimisticCard?.parentElement === feed
-? optimisticCard
-: streamingCard?.parentElement === feed
-? streamingCard
-: structuredPromptCard?.parentElement === feed
-? structuredPromptCard
-: null;
-for (let i = plan.trailing.length - 1; i >= 0; i--) {
-const node = plan.trailing[i];
-if (node.parentElement !== feed || nextSiblingOf(feed, node) !== tailBefore) {
-feed.insertBefore(node, tailBefore);
-resize?.observe(node);
 }
-tailBefore = node;
-}
+let botCardsSig = "";
+function refreshBotCards() {
+if (disposed || !botSession) return;
+const sig = JSON.stringify([
+[...echoes.keys()],
+(opts.askCards?.() || []).map((a) => [a.uid, a.sig]),
+(opts.getBotItems?.() || []).map((it) => [it.uid, it.status, it.title, M.formatAge?.(Number(it.closed_at_ms || it.last_activity_at_ms), t)]),
+]);
+if (sig === botCardsSig) return;
+botCardsSig = sig;
+const anchor = readerAnchor();
+syncBotNotes();
+pinLatest();
+restoreReader(anchor);
 }
 function syncHistoryControls() {
 latestBtn.hidden = !failedEarlier && !entry.latestRecovery;
@@ -8398,12 +8446,28 @@ const wanted = new Set(),
 wantedNotes = new Set(),
 wantedRuns = new Set(),
 nodes = [];
+if (!incremental) groupAt = 0;
 let unreadInserted = false;
 function pushUnreadDivider() {
 unreadInserted = true;
 unreadDivider ||= el("div", undefined, "chat-unread-divider");
 unreadDivider.replaceChildren(el("span", t("New")));
 nodes.push(unreadDivider);
+}
+// A new day or a quiet stretch opens with its time.
+function pushTime(node, key, at) {
+node._gap = null;
+if (at === null) return;
+const label = formatTime(at);
+let gap = timeDividers.get(key);
+if (gap?._label !== label) {
+gap?.remove();
+gap = el("div", undefined, "chat-divider chat-divider-time");
+gap.append(el("time", label, "chat-divider-label"));
+gap._label = label;
+timeDividers.set(key, gap);
+}
+nodes.push((node._gap = gap));
 }
 let run = incremental ? tailRun : null,
 runEnd = 0;
@@ -8424,7 +8488,10 @@ if (
 )
 continue;
 const key = itemKey(item, idx),
-isFoldedNote = Boolean(foldable[idx]);
+isFoldedNote = Boolean(foldable[idx]),
+atMs = parseItemAtMs(item.at),
+opensAt = botSession && atMs !== null && (atMs - groupAt >= 600000 || new Date(atMs).toDateString() !== new Date(groupAt).toDateString()) ? atMs : null;
+if (atMs !== null) groupAt = atMs;
 if (!run && idx >= runEnd)
 runEnd = workRunEnd(entry.items, idx, foldable);
 const inWorkRun = run ? isWorkItemKind(item.kind) || isFoldedNote : idx < runEnd;
@@ -8533,6 +8600,7 @@ diffDeleted: 0,
 endIndex: idx,
 };
 wantedRuns.add(key);
+pushTime(run.details, key, opensAt);
 if (
 !unreadInserted &&
 entry.unreadFromId &&
@@ -8545,7 +8613,6 @@ nodes.push(run.details);
 }
 run.memberKeys.add(key);
 run.endIndex = idx + 1;
-const atMs = parseItemAtMs(item.at);
 if (atMs !== null) {
 if (run.minAtMs === null || atMs < run.minAtMs) run.minAtMs = atMs;
 if (run.maxAtMs === null || atMs > run.maxAtMs) run.maxAtMs = atMs;
@@ -8661,6 +8728,7 @@ if (at !== node) run.body.insertBefore(node, at || null);
 if (run) syncRunSummary(run, false);
 run = null;
 runEnd = 0;
+pushTime(card, key, opensAt);
 if (
 !unreadInserted &&
 entry.unreadFromId &&
@@ -8693,6 +8761,11 @@ resize?.unobserve(card);
 cards.delete(key);
 codeButtonsByCard.delete(key);
 }
+for (const [key, gap] of timeDividers)
+if (!incremental && !nodes.includes(gap)) {
+gap.remove();
+timeDividers.delete(key);
+}
 for (const [key, noteNode] of noteCards)
 if (!incremental && !wantedNotes.has(key)) {
 noteNode.remove();
@@ -8718,21 +8791,7 @@ for (const rKey of origReasoning)
 if (rKey !== "__live__" && !cards.has(rKey)) origReasoning.delete(rKey);
 }
 if (incremental) {
-for (const node of nodes) {
-const at =
-fallbackPermCard?.parentElement === feed
-? fallbackPermCard
-: optimisticCard?.parentElement === feed
-? optimisticCard
-: streamingCard?.parentElement === feed
-? streamingCard
-: structuredPromptCard?.parentElement === feed
-? structuredPromptCard
-: null;
-if (at !== node) {
-feed.insertBefore(node, at || null);
-}
-}
+for (const node of nodes) feed.insertBefore(node, feedTail());
 } else {
 const notePlan = planBotNotes(buildFeedTimeline(nodes));
 const desired = [];
@@ -8745,7 +8804,7 @@ if (notePlan.trailing.length) desired.push(...notePlan.trailing);
 for (let idx = 0; idx < desired.length; idx++) {
 const node = desired[idx];
 const at = feed.children?.[idx];
-if (at !== node) {
+if (at !== node && !inUse(node)) {
 feed.insertBefore(node, at || null);
 }
 }
@@ -8787,8 +8846,7 @@ syncLiveCardVisibility();
 syncOptimistic();
 syncStreamingPreview();
 syncStructuredPrompt();
-if (incremental && ((entry.botNotes && entry.botNotes.length) || botNoteCards.size))
-syncBotNotes();
+if (incremental && botSession) syncBotNotes();
 skeleton.hidden = !(
 !entry.loaded &&
 !entry.items.length &&
@@ -8896,13 +8954,7 @@ rememberDetails(det, `orch:${key}`);
 det.append(sum, el("pre", orchMail.raw, "chat-orch-mail-raw"));
 card.append(det);
 } else if (kind === "bot_decision_answer") {
-const info = fallbackDecision || item;
-card.className = "chat-card chat-bot-note chat-decision-notice";
-const row = el("div", undefined, "chat-bot-note-row");
-row.append(el("span", t("Item #{0} answered", info.item_num || ""), "chat-bot-note-badge"));
-if (info.title) row.append(el("span", info.title, "chat-bot-note-title"));
-if (info.text) row.append(el("span", info.text, "chat-bot-note-detail muted"));
-card.append(row);
+return decisionNotice(fallbackDecision || item);
 } else if (kind === "user") {
 const bubble = el("div", undefined, "chat-user-bubble"),
 attPaths = userAttachmentPaths(item),
@@ -8976,10 +9028,8 @@ bubble.append(body);
 }
 card.append(bubble, messageMeta(item));
 } else if (kind === "assistant") {
-card.append(
-renderRichText(el, assistantDisplayText(item), richOpts),
-messageMeta(item),
-);
+const shown = assistantDisplayText(item);
+card.append(renderRichText(el, shown, richOpts), ...outputCards(item, shown), messageMeta(item));
 } else if (kind === "reasoning") {
 const translated = hasTr(item.translated_text),
 fallbackHead = t(item.status === "completed" ? "Thought" : "Reasoning"),
@@ -10721,7 +10771,8 @@ readOnly = flag;
 if (readOnly && replyTarget) setReplyTarget(null);
 updateComposer();
 },
-setBotItems(_nextItems) {},
+setBotItems: refreshBotCards,
+echoAnswer,
 setVisible(next) {
 const changed = visible !== !!next;
 visible = !!next;

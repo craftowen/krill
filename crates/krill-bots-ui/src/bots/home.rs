@@ -9,11 +9,11 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use gpui::{
-    AnyElement, Context, FontWeight, ListAlignment, ListState, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, Context, FontWeight, ListAlignment, ListState, SharedString, WeakEntity, Window,
+    div, prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::{Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use krill_proto::SessionId;
@@ -165,13 +165,13 @@ pub(super) fn reconcile_list_state(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HomeNoteKind {
     Empty,
-    FilteredEmpty,
+    FilteredEmpty(LiveStatus),
 }
 
 #[derive(Debug, Clone)]
 enum HomeRow {
     Header,
-    FilterChip,
+    FilterChip(LiveStatus),
     AllClear,
     GroupHeader {
         bucket: HomeBucket,
@@ -213,7 +213,7 @@ struct HomeCacheKey {
     items_len: usize,
     first_sig: Option<(String, u64)>,
     last_sig: Option<(String, u64)>,
-    filter_on: bool,
+    filter: Option<LiveStatus>,
     folds: Vec<&'static str>,
     group_shown: Vec<(&'static str, usize)>,
     stale_days: Option<u64>,
@@ -313,6 +313,15 @@ impl HomeBucket {
             Self::Snoozed => text::HM_GROUP_SNOOZED.get(),
             Self::Stale => text::HM_GROUP_STALE.get(),
             Self::Closed => text::HM_GROUP_CLOSED.get(),
+        }
+    }
+
+    /// The one group a filtered list shows: every match goes here, stale ones included (ITEM-13).
+    const fn of_filter(filter: LiveStatus) -> Self {
+        match filter {
+            LiveStatus::NeedsYou => Self::NeedsYou,
+            LiveStatus::Working => Self::Working,
+            LiveStatus::Waiting => Self::Waiting,
         }
     }
 
@@ -794,28 +803,26 @@ impl View {
     #[must_use]
     pub fn home_filter(&self) -> Option<HomeFilter> {
         let selected = self.selected_bot_id.as_ref();
-        let now = now_unix_ms();
-        let mut count = 0usize;
-        let mut needs_you = 0usize;
-        for item in
-            self.items.items.iter().filter(|i| {
-                self.group_panel.active || selected.is_none_or(|id| &i.owner_bot_id == id)
-            })
-        {
-            count += 1;
-            if item.status == BotItemStatus::NeedsYou && !is_snoozed(item, now) {
-                needs_you += 1;
-            }
-        }
-        (count > 0).then_some(HomeFilter {
-            needs_you_only: self.items.needs_you_only,
-            needs_you,
+        let mut items = self
+            .items
+            .items
+            .iter()
+            .filter(|i| self.group_panel.active || selected.is_none_or(|id| &i.owner_bot_id == id))
+            .peekable();
+        items.peek()?;
+        Some(HomeFilter {
+            active: self.items.status_filter,
+            counts: LiveCounts::of(items, now_unix_ms()),
         })
     }
 
-    /// Orca's "Needs you only" filter.
-    pub fn set_needs_you_only(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.items.needs_you_only = on;
+    /// Lists one live status only (Orca's "Needs you only", and the same for In progress and
+    /// Waiting), or everything with `None`. The status's own group opens, so its rows show.
+    pub fn set_status_filter(&mut self, filter: Option<LiveStatus>, cx: &mut Context<Self>) {
+        self.items.status_filter = filter;
+        if let Some(filter) = filter {
+            self.items.folds.remove(HomeBucket::of_filter(filter).id());
+        }
         cx.notify();
     }
 
@@ -878,9 +885,14 @@ impl View {
             }
         }
 
-        let filter_on = self.items.needs_you_only;
+        let filter = self.items.status_filter;
         let stale_days = self.settings_extras(&bot.id).items_stale.days();
-        let needs = self.home_needs(bot);
+        // Connector and access requests are things that need you, so no other filter lists them.
+        let needs = if filter.is_none_or(|f| f == LiveStatus::NeedsYou) {
+            self.home_needs(bot)
+        } else {
+            Vec::new()
+        };
         let live_working_sessions: Vec<SessionId> = self
             .bot_sessions
             .iter()
@@ -917,7 +929,7 @@ impl View {
             items_len: bot_items_len,
             first_sig,
             last_sig,
-            filter_on,
+            filter,
             folds: self.items.folds.iter().copied().collect(),
             group_shown: self
                 .items
@@ -955,16 +967,10 @@ impl View {
                 continue;
             }
             max_number = max_number.max(item.number);
-            if filter_on && (item.status != BotItemStatus::NeedsYou || is_snoozed(item, now)) {
-                continue;
-            }
-            let live = self.item_live(item);
-            // ITEM-13: "Needs you only" lists every unsnoozed NeedsYou item in the open Needs you
-            // group, including ones gone Stale (folded by default and otherwise hidden).
-            let bucket = if filter_on {
-                HomeBucket::NeedsYou
-            } else {
-                home_bucket_of(item, live, stale_days, now)
+            let bucket = match filter {
+                Some(f) if LiveStatus::of(item, now) != Some(f) => continue,
+                Some(f) => HomeBucket::of_filter(f),
+                None => home_bucket_of(item, self.item_live(item), stale_days, now),
             };
             grouped_indices[bucket as usize].push(idx);
         }
@@ -1018,14 +1024,14 @@ impl View {
             rows.push(HomeRow::Header);
             row_keys.push(RowAnchor::Header);
         }
-        if filter_on {
-            rows.push(HomeRow::FilterChip);
+        if let Some(filter) = filter {
+            rows.push(HomeRow::FilterChip(filter));
             row_keys.push(RowAnchor::FilterChip);
         }
         // Orca `#47436`: plain left-aligned line above folded groups when nothing needs attention
         // and nothing is running (no avatar).
         let all_clear = bot_items_len > 0
-            && !filter_on
+            && filter.is_none()
             && !bot.paused
             && needs.is_empty()
             && grouped_indices[HomeBucket::NeedsYou as usize].is_empty()
@@ -1112,11 +1118,10 @@ impl View {
         }
         let note = if bot_items_len == 0 && needs.is_empty() {
             Some(HomeNoteKind::Empty)
-        } else if filter_on {
-            (grouped_indices.iter().all(Vec::is_empty) && needs.is_empty())
-                .then_some(HomeNoteKind::FilteredEmpty)
         } else {
-            None
+            filter
+                .filter(|_| grouped_indices.iter().all(Vec::is_empty) && needs.is_empty())
+                .map(HomeNoteKind::FilteredEmpty)
         };
         if let Some(kind) = note {
             rows.push(HomeRow::HomeNote(kind));
@@ -1232,38 +1237,9 @@ impl View {
                         .icon(Icon::new(IconName::ListFilter))
                         .tooltip(text::HM_FILTER_LABEL.get())
                         .accessibility_label(text::HM_FILTER_LABEL.get())
-                        .dropdown_menu(move |menu, _, _| {
-                            let this = this.clone();
-                            let count = f.needs_you.to_string();
-                            menu.item(
-                                PopupMenuItem::element(move |_, cx| {
-                                    let p = ui::palette(cx);
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .gap_3()
-                                        .child(
-                                            div().flex_1().child(text::HM_FILTER_NEEDS_YOU.get()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(ui::TEXT_XS)
-                                                .text_color(p.muted_foreground)
-                                                .child(count.clone()),
-                                        )
-                                })
-                                .checked(f.needs_you_only)
-                                .on_click(move |_, _, cx| {
-                                    this.update(cx, |v, cx| {
-                                        v.set_needs_you_only(!f.needs_you_only, cx);
-                                    })
-                                    .ok();
-                                }),
-                            )
-                        }),
+                        .dropdown_menu(move |menu, _, _| f.menu(menu, &this)),
                 )
-                .when(f.needs_you_only, |d| {
+                .when(f.active.is_some(), |d| {
                     d.child(
                         div()
                             .absolute()
@@ -1457,9 +1433,9 @@ impl View {
     ) -> AnyElement {
         match row {
             HomeRow::Header => self.render_home_header(bot, p, cx),
-            HomeRow::FilterChip => div()
+            HomeRow::FilterChip(filter) => div()
                 .pb(px(14.))
-                .child(Self::render_filter_chip(p, cx))
+                .child(Self::render_filter_chip(*filter, p, cx))
                 .into_any_element(),
             // Orca `#47436`: left-aligned single plain line with no avatar.
             HomeRow::AllClear => div()
@@ -1755,9 +1731,13 @@ impl View {
             .unwrap_or(u64::MAX)
     }
 
-    /// Orca's filter chip under the header while "Needs you only" is on.
-    fn render_filter_chip(p: &ui::Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let name = text::HM_STATUS_NEEDS_YOU.get();
+    /// Orca's filter chip under the header while a status filter is on.
+    fn render_filter_chip(
+        filter: LiveStatus,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let name = HomeBucket::of_filter(filter).title();
         let remove = text::HM_REMOVE_FILTER.format(&[("name", name)]);
         div().flex().flex_wrap().gap_1().px_2().child(
             div()
@@ -1780,7 +1760,7 @@ impl View {
                         .xsmall()
                         .icon(Icon::new(IconName::X).size(px(12.)))
                         .accessibility_label(remove)
-                        .on_click(cx.listener(|this, _, _, cx| this.set_needs_you_only(false, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.set_status_filter(None, cx))),
                 ),
         )
     }
@@ -1819,7 +1799,7 @@ impl View {
                 )
                 .child(text::HM_EMPTY_BODY.format(&[("bot", &bot.name)]))
                 .into_any_element(),
-            HomeNoteKind::FilteredEmpty => div()
+            HomeNoteKind::FilteredEmpty(filter) => div()
                 .id("bot-home-filtered-empty")
                 .debug_selector(|| "bot-home-filtered-empty".into())
                 .flex()
@@ -1831,11 +1811,12 @@ impl View {
                 .text_center()
                 .text_size(ui::TEXT_SM)
                 .text_color(p.muted_foreground)
-                .child(text::HM_NOTHING_NEEDS_YOU.get())
+                .child(filter.empty_text())
                 .child(
                     ui::secondary("bot-home-clear-filters", text::HM_CLEAR_FILTERS.get())
+                        .debug_selector(|| "bot-home-clear-filters".into())
                         .xsmall()
-                        .on_click(cx.listener(|this, _, _, cx| this.set_needs_you_only(false, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.set_status_filter(None, cx))),
                 )
                 .into_any_element(),
         }
@@ -2341,12 +2322,124 @@ fn question_card(
     .build(window, cx)
 }
 
+/// The states of a bot's live work: what a chat's mission strip counts and Home filters by, so
+/// a chip's number is always the number of rows it opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveStatus {
+    NeedsYou,
+    Working,
+    Waiting,
+}
+
+impl LiveStatus {
+    pub const ALL: [Self; 3] = [Self::NeedsYou, Self::Working, Self::Waiting];
+
+    /// The live state of `item`; `None` while it is planned, snoozed or closed.
+    #[must_use]
+    pub fn of(item: &BotItem, now_ms: u64) -> Option<Self> {
+        match item.status {
+            _ if is_snoozed(item, now_ms) => None,
+            BotItemStatus::NeedsYou => Some(Self::NeedsYou),
+            BotItemStatus::Waiting => Some(Self::Waiting),
+            _ if waiting_note(item).is_some() => Some(Self::Waiting),
+            BotItemStatus::Working => Some(Self::Working),
+            BotItemStatus::Planned | BotItemStatus::Done | BotItemStatus::Canceled => None,
+        }
+    }
+
+    /// The stable part of this status's ids and selectors.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        HomeBucket::of_filter(self).id()
+    }
+
+    fn menu_label(self) -> &'static str {
+        match self {
+            Self::NeedsYou => text::HM_FILTER_NEEDS_YOU.get(),
+            Self::Working => text::HM_FILTER_WORKING.get(),
+            Self::Waiting => text::HM_FILTER_WAITING.get(),
+        }
+    }
+
+    fn empty_text(self) -> &'static str {
+        match self {
+            Self::NeedsYou => text::HM_NOTHING_NEEDS_YOU.get(),
+            Self::Working => text::HM_NOTHING_WORKING.get(),
+            Self::Waiting => text::HM_NOTHING_WAITING.get(),
+        }
+    }
+}
+
+/// How many items are in each live state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveCounts([usize; LiveStatus::ALL.len()]);
+
+impl LiveCounts {
+    pub fn of<'a>(items: impl IntoIterator<Item = &'a BotItem>, now_ms: u64) -> Self {
+        let mut counts = Self::default();
+        for status in items
+            .into_iter()
+            .filter_map(|item| LiveStatus::of(item, now_ms))
+        {
+            counts.0[status as usize] += 1;
+        }
+        counts
+    }
+
+    #[must_use]
+    pub const fn get(self, status: LiveStatus) -> usize {
+        self.0[status as usize]
+    }
+
+    #[must_use]
+    pub fn total(self) -> usize {
+        self.0.iter().sum()
+    }
+}
+
 /// What the header's filter icon needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HomeFilter {
-    pub needs_you_only: bool,
-    /// Items that need you, the menu's count.
-    pub needs_you: usize,
+    /// The status listed alone, if any.
+    pub active: Option<LiveStatus>,
+    /// The menu's counts.
+    pub counts: LiveCounts,
+}
+
+impl HomeFilter {
+    /// The filter icon's menu: one checkable row per live status, with its count.
+    #[must_use]
+    pub fn menu(self, menu: PopupMenu, view: &WeakEntity<View>) -> PopupMenu {
+        LiveStatus::ALL.into_iter().fold(menu, |menu, status| {
+            let view = view.clone();
+            let on = self.active == Some(status);
+            let count = self.counts.get(status).to_string();
+            menu.item(
+                PopupMenuItem::element(move |_, cx| {
+                    let p = ui::palette(cx);
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().flex_1().child(status.menu_label()))
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(p.muted_foreground)
+                                .child(count.clone()),
+                        )
+                })
+                .checked(on)
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |v, cx| {
+                        v.set_status_filter((!on).then_some(status), cx);
+                    })
+                    .ok();
+                }),
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2715,7 +2808,11 @@ mod tests {
         vcx.update(|_, cx| {
             let v = view.read(cx);
             let filter = v.home_filter().expect("b1 has items");
-            assert_eq!(filter.needs_you, 8, "foreign bot items must be excluded");
+            assert_eq!(
+                filter.counts.get(LiveStatus::NeedsYou),
+                8,
+                "foreign bot items must be excluded"
+            );
             assert_eq!(
                 v.items.shown_order.len(),
                 GROUP_ROWS,

@@ -186,6 +186,19 @@ fn chat_message_time_at(
     Some((short, full))
 }
 
+/// When the local day after the one `epoch` falls in begins.
+pub fn next_local_midnight(epoch: i64) -> Option<i64> {
+    let offset = crate::platform::local_utc_offset_secs(epoch, civil_from_epoch(epoch)?)?;
+    let day = epoch
+        .checked_add(i64::from(offset))?
+        .div_euclid(SECONDS_PER_DAY);
+    let midnight = day.checked_add(1)?.checked_mul(SECONDS_PER_DAY)?;
+    // Clocks may change overnight, so read the offset again near that midnight.
+    let near = midnight.checked_sub(i64::from(offset))?;
+    let offset = crate::platform::local_utc_offset_secs(near, civil_from_epoch(near)?)?;
+    midnight.checked_sub(i64::from(offset))
+}
+
 fn local_civil(epoch: i64, offset_secs: i32) -> Option<CivilTime> {
     if !(-86_400..=86_400).contains(&offset_secs) {
         return None;
@@ -257,6 +270,21 @@ mod tests {
                 .0,
             "오전 12:00"
         );
+    }
+
+    #[test]
+    fn next_local_midnight_begins_the_next_day() {
+        let midnight = next_local_midnight(1_798_601_400).unwrap();
+        assert!((1..=25 * 3_600).contains(&(midnight - 1_798_601_400)));
+        let said = |epoch| chat_message_time(epoch, midnight).unwrap().0;
+        assert_eq!(said(midnight), "오전 12:00");
+        assert_eq!(said(midnight - 1), "어제 오후 11:59");
+        assert_eq!(
+            next_local_midnight(midnight - 1),
+            Some(midnight),
+            "the last second still belongs to its day"
+        );
+        assert!(next_local_midnight(midnight).unwrap() > midnight);
     }
 
     #[test]

@@ -416,13 +416,11 @@ impl View {
             .flat_map(|g| g.iter().map(|i| i.uid.clone()))
             .collect();
         }
-        let filter_on = self.items.needs_you_only;
+        let filter = self.items.status_filter;
         let selected_bot = self.selected_bot_id.as_ref();
         let shown = self.items.items.iter().filter(|i| {
             selected_bot.is_none_or(|id| &i.owner_bot_id == id)
-                && (!filter_on
-                    || (i.status == krill_proto::bots::BotItemStatus::NeedsYou
-                        && !super::home::is_snoozed(i, now)))
+                && filter.is_none_or(|f| super::home::LiveStatus::of(i, now) == Some(f))
         });
         let stale_days = self.selected_bot_id.as_ref().map_or_else(
             || krill_proto::bots::BotItemsStale::default().days(),
@@ -3149,13 +3147,13 @@ mod tests {
         let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
         vcx.run_until_parked();
 
-        // Single-bot mode: open item is Working while `needs_you_only` filters it out ->
+        // Single-bot mode: open item is Working while the Needs you filter leaves it out ->
         // step_item(1) advances into order[0] ("u-need-1") instead of no-oping.
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.show_in_panel(&b1, super::super::DetailTab::Items, cx);
                 v.items.set_items(items.clone());
-                v.items.needs_you_only = true;
+                v.set_status_filter(Some(super::super::LiveStatus::NeedsYou), cx);
                 v.open_home_item("u-work".to_owned(), cx);
                 assert_eq!(v.walk_order(), vec!["u-need-1"]);
                 v.step_item(-1, cx);
@@ -3229,14 +3227,14 @@ mod tests {
         let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
         vcx.run_until_parked();
 
-        // Single-bot Home: `needs_you_only` excludes snoozed NeedsYou items from walk_order.
+        // Single-bot Home: the Needs you filter excludes snoozed items from walk_order.
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.show_in_panel(&b1, super::super::DetailTab::Items, cx);
                 v.items.set_items(items.clone());
-                v.items.needs_you_only = true;
+                v.set_status_filter(Some(super::super::LiveStatus::NeedsYou), cx);
                 assert_eq!(v.walk_order(), vec!["u-active-1"]);
-                v.items.needs_you_only = false;
+                v.set_status_filter(None, cx);
                 assert_eq!(v.walk_order(), vec!["u-active-1", "u-snoozed-1"]);
             });
         });

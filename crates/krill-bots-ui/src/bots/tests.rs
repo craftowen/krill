@@ -2049,13 +2049,41 @@ fn home_panel_groups_filters_and_opens_an_item(cx: &mut TestAppContext) {
             .read(cx)
             .home_filter()
             .expect("filter shows with items");
-        assert_eq!(f.needs_you, 1);
-        view.update(cx, |v, cx| v.set_needs_you_only(true, cx));
+        assert_eq!(f.active, None);
+        assert_eq!(f.counts.get(super::LiveStatus::NeedsYou), 1);
+        view.update(cx, |v, cx| {
+            v.set_status_filter(Some(super::LiveStatus::NeedsYou), cx);
+        });
     });
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("bot-home-item-ask").is_some());
     assert!(vcx.debug_bounds("bot-home-item-run").is_none());
     click(vcx, "bot-home-filter-chip-clear");
+    assert!(vcx.debug_bounds("bot-home-item-run").is_some());
+
+    // In progress only: its group opens even when it was folded, and nothing else is listed.
+    click(vcx, "bot-home-group-working");
+    assert!(vcx.debug_bounds("bot-home-item-run").is_none());
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_status_filter(Some(super::LiveStatus::Working), cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("bot-home-item-run").is_some());
+    assert!(vcx.debug_bounds("bot-home-item-ask").is_none());
+    assert!(vcx.debug_bounds("bot-home-group-needs-you").is_none());
+
+    // Nothing waits: the note says so and clears the filter.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_status_filter(Some(super::LiveStatus::Waiting), cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("bot-home-filtered-empty").is_some());
+    click(vcx, "bot-home-clear-filters");
+    assert!(vcx.debug_bounds("bot-home-item-ask").is_some());
     assert!(vcx.debug_bounds("bot-home-item-run").is_some());
 
     // A row opens its item in the list's place; a quick reply answers its question.

@@ -2237,6 +2237,10 @@ impl Shell {
         self.chat.bot_notes.remove(&key);
         self.chat.bot_souls.remove(&key);
         self.chat.bot_notes_tasks.remove(&key);
+        self.chat.bot_work.remove(&key);
+        self.chat
+            .decision_drafts
+            .retain(|(owner, _), _| owner != &key);
         let mut emptied_groups: Vec<String> = Vec::new();
         for g in &mut self.sidebar_groups {
             if &g.host == host {
