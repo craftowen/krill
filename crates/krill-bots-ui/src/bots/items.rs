@@ -234,7 +234,7 @@ pub(super) struct ItemsState {
     pub(super) home_rpc_seq: u64,
     /// Monotonic generation bumped on host/bot switch to discard stale item/home RPC completions.
     pub(super) rpc_gen: u64,
-    /// Home: "changed {field}" rows opened (`event:field`).
+    /// Home: "changed {field}" rows opened (`event:field`) and link lists unfolded (`links:item`).
     pub(super) open_changes: std::collections::BTreeSet<String>,
     /// Home: an open ask of several questions, per (item, event).
     pub(super) ask_steps: BTreeMap<(String, u64), super::home_item_parts::AskSteps>,
@@ -252,6 +252,8 @@ pub(super) struct ItemsState {
     pub(super) reply_hidden: BTreeMap<String, u64>,
     /// Home: the open item's scroll position, so "Show question" can bring the ask into view.
     pub(super) item_scroll: gpui::ScrollHandle,
+    /// Home: the open item's link list, which scrolls inside the fixed header.
+    pub(super) links_scroll: gpui::ScrollHandle,
     /// Home: options toggled on a waiting multi-select question, per (item, ask, line).
     pub(super) multi_picks: BTreeMap<(String, u64, usize), std::collections::BTreeSet<usize>>,
     /// Home: each bot session's agent state, from the shell (its waiting chats are asks).
