@@ -11228,7 +11228,7 @@ fn clip_explain_text(input: &str, max_bytes: usize) -> String {
     input.get(..end).unwrap_or_default().to_owned()
 }
 
-const fn agent_state_label(state: control::AgentState) -> &'static str {
+pub(crate) const fn agent_state_label(state: control::AgentState) -> &'static str {
     match state {
         control::AgentState::Unknown => "unknown",
         control::AgentState::Working => "working",

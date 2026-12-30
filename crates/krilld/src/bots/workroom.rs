@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Weak;
 use std::time::{Duration, Instant};
@@ -25,10 +25,14 @@ use krill_proto::os::background_command;
 
 use crate::bots::BotsManager;
 use crate::bots::items::BotItemsStore;
-use crate::registry::Registry;
+use crate::registry::{Registry, agent_state_label};
 
 const MAX_CHANGED_FILES: usize = 50;
 const MAX_GIT_STDOUT_BYTES: usize = 128 * 1024;
+/// Patch text sent for one tapped file. Longer patches are cut on a line boundary.
+const MAX_PATCH_BYTES: usize = 64 * 1024;
+/// Worker report copied into the workroom payload.
+const MAX_WORKER_SUMMARY_BYTES: usize = 16 * 1024;
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const GIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_REPLY_EXCERPT_CHARS: usize = 200;
@@ -262,8 +266,8 @@ fn parse_numstat_z(raw: &[u8]) -> Vec<(String, u64, u64)> {
     out
 }
 
-/// Parses `git diff --name-status -z -M` output into `(path, status)` entries.
-fn parse_name_status_z(raw: &[u8]) -> Vec<(String, String)> {
+/// Parses `git diff --name-status -z -M` output into `(path, status, rename source)` entries.
+fn parse_name_status_z(raw: &[u8]) -> Vec<(String, String, Option<String>)> {
     let mut out = Vec::new();
     let mut parts = raw.split(|&b| b == 0);
     while let Some(status_bytes) = parts.next() {
@@ -272,17 +276,12 @@ fn parse_name_status_z(raw: &[u8]) -> Vec<(String, String)> {
         }
         let status_raw = String::from_utf8_lossy(status_bytes);
         let code = status_raw.chars().next().unwrap_or('M');
-        let is_rename_or_copy = matches!(code, 'R' | 'C');
-        let path_bytes = if is_rename_or_copy {
-            let _old = parts.next();
-            parts.next()
-        } else {
-            parts.next()
-        };
-        let Some(pb) = path_bytes else { break };
+        let source = matches!(code, 'R' | 'C').then(|| parts.next()).flatten();
+        let Some(pb) = parts.next() else { break };
         let norm = normalize_rel_path(&String::from_utf8_lossy(pb));
         if !norm.is_empty() {
-            out.push((norm, code.to_string()));
+            let source = source.map(|raw| normalize_rel_path(&String::from_utf8_lossy(raw)));
+            out.push((norm, code.to_string(), source));
         }
     }
     out
@@ -429,7 +428,7 @@ pub(crate) fn collect_worktree_numstat(cwd: &Path) -> WorktreeNumstat {
             GIT_CMD_TIMEOUT,
             MAX_GIT_STDOUT_BYTES,
         ) {
-            for (path, status) in parse_name_status_z(&raw_ns) {
+            for (path, status, _) in parse_name_status_z(&raw_ns) {
                 by_path
                     .entry(path.clone())
                     .or_insert(BotWorkroomFileChange {
@@ -546,6 +545,72 @@ pub(crate) fn collect_worktree_numstat(cwd: &Path) -> WorktreeNumstat {
     }
 }
 
+/// Cuts `text` to [`MAX_PATCH_BYTES`] on a line boundary and reports whether anything was dropped.
+#[must_use]
+pub(crate) fn bound_patch(text: &str) -> (String, bool) {
+    if text.len() <= MAX_PATCH_BYTES {
+        return (text.to_owned(), false);
+    }
+    let cut = truncate_utf8_bytes(text, MAX_PATCH_BYTES);
+    let end = cut
+        .rfind('\n')
+        .map_or(cut.len(), |line_end| line_end.saturating_add(1));
+    (cut.get(..end).unwrap_or(&cut).to_owned(), true)
+}
+
+/// Patch of one tracked file against the same merge-base [`collect_worktree_numstat`] counts from,
+/// with its rename source so a moved file does not read as fully added.
+///
+/// `None` when Git does not list `path` as a tracked change of `root` (untracked, unchanged,
+/// outside the repository), so callers can never read an arbitrary file through it.
+#[must_use]
+pub(crate) fn tracked_file_patch(root: &Path, path: &str) -> Option<(String, bool)> {
+    let base = find_merge_base(root).unwrap_or_else(|| "HEAD".to_owned());
+    let listed = run_git_bytes_bounded(
+        root,
+        &[
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            "--name-status",
+            "-M",
+            &base,
+        ],
+        GIT_CMD_TIMEOUT,
+        MAX_GIT_STDOUT_BYTES,
+    )?;
+    let (_, _, source) = parse_name_status_z(&listed)
+        .into_iter()
+        .find(|(listed_path, _, _)| listed_path == path)?;
+    let pathspecs: Vec<String> = std::iter::once(path)
+        .chain(source.as_deref())
+        .map(|p| format!(":(literal){p}"))
+        .collect();
+    let mut args = vec![
+        "-c",
+        "diff.autoRefreshIndex=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "-M",
+        &base,
+        "--",
+    ];
+    args.extend(pathspecs.iter().map(String::as_str));
+    // One byte past the limit is enough for `bound_patch` to see that Git had more.
+    let raw = run_git_bytes_bounded(
+        root,
+        &args,
+        GIT_CMD_TIMEOUT,
+        MAX_PATCH_BYTES.saturating_add(1),
+    )?;
+    Some(bound_patch(&String::from_utf8_lossy(&raw)))
+}
+
 fn load_orch_cached(state_dir: Option<&Path>) -> Option<OrchestrationStore> {
     let dir = state_dir?;
     Some(OrchestrationStore::load_cached(dir))
@@ -655,6 +720,37 @@ fn format_recent_events_summary(item: &BotItem) -> String {
     }
 }
 
+/// Worktree folder of the latest worker linked to `item_id`, if that worker is still recorded.
+pub(crate) fn workroom_cwd(
+    manager: &BotsManager,
+    registry: &Registry,
+    item_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let item = load_item_by_id(&manager.items, item_id)?;
+    let orch = load_orch_cached(registry.state_dir().as_deref());
+    Ok(extract_dispatch_id(&item)
+        .and_then(|id| {
+            orch.as_ref()
+                .and_then(|store| find_dispatch(&store.dispatches, &id))
+        })
+        .map(|d| d.cwd.trim())
+        .filter(|cwd| !cwd.is_empty())
+        .map(PathBuf::from))
+}
+
+/// Trimmed worker report, cut at [`MAX_WORKER_SUMMARY_BYTES`].
+fn bounded_worker_summary(disp: &Dispatch) -> Option<String> {
+    let text = disp.summary.as_deref()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = truncate_utf8_bytes(text, MAX_WORKER_SUMMARY_BYTES);
+    if out.len() < text.len() {
+        out.push('…');
+    }
+    Some(out)
+}
+
 /// Computes the full workroom snapshot for `item_id` using `OrchestrationStore::load_cached`
 /// and merge-base numstat changes (no diff bodies, no overlap scan).
 pub(crate) fn compute_workroom(
@@ -693,6 +789,24 @@ pub(crate) fn compute_workroom(
         (linked_latest_id, None, None, None, false)
     };
 
+    let session_id = dispatch
+        .and_then(|d| d.session_id)
+        .map(SessionId)
+        .filter(|sid| registry.is_session_live(*sid));
+    // A settled worker's session may already run something else, so its state is not this work's.
+    let live_session =
+        session_id.filter(|_| dispatch.is_some_and(|d| d.status == DispatchStatus::Active));
+    let live_status = live_session
+        .map(|sid| registry.session_agent_state(sid))
+        .filter(|state| !matches!(state, AgentState::Unknown | AgentState::Exited))
+        .map(|state| agent_state_label(state).to_owned());
+    let live_status_title = live_session
+        .and_then(|sid| registry.session_tap(sid)?.title())
+        .filter(|title| {
+            !krill_proto::git::is_default_branch_or_worktree_name(title)
+                && !title.eq_ignore_ascii_case("claude code")
+        });
+
     let git = cwd
         .as_deref()
         .map(Path::new)
@@ -725,6 +839,12 @@ pub(crate) fn compute_workroom(
             can_stop,
             can_followup: !paused,
             paused,
+            worker_summary: dispatch.and_then(bounded_worker_summary),
+            session_id,
+            live_status,
+            live_status_title,
+            started_at_ms: dispatch.map(|d| d.started_at_ms).filter(|ms| *ms > 0),
+            ended_at_ms: dispatch.and_then(|d| d.ended_at_ms),
         },
     })
 }
@@ -1349,11 +1469,85 @@ mod tests {
             .expect("committed merge-base change must be present");
         assert_eq!(shared.added, 3);
         assert_eq!(shared.removed, 1);
-        assert!(info.changed_files.iter().any(|f| f.path == "untracked.txt"));
+        assert!(
+            info.changed_files
+                .iter()
+                .any(|f| f.path == "untracked.txt" && f.status == "??")
+        );
         assert_eq!(info.total_added, 3);
         assert_eq!(info.total_removed, 1);
 
         std::fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
+    fn tracked_file_patch_uses_merge_base_follows_renames_and_bounds_output() {
+        let repo = temp_dir("file-patch");
+        init_git_with_main_and_branch(&repo, "feat/patch");
+        let body = "unchanged line\n".repeat(40);
+        std::fs::write(repo.join("old name.txt"), &body).unwrap();
+        git_run(&repo, &["add", "."]);
+        git_run(&repo, &["commit", "-m", "add file"]);
+        git_run(&repo, &["branch", "-f", "main", "HEAD"]);
+        git_run(&repo, &["mv", "old name.txt", "new[1].txt"]);
+        std::fs::write(repo.join("new[1].txt"), format!("{body}tail\n")).unwrap();
+        std::fs::write(repo.join("shared.rs"), "committed\n").unwrap();
+        std::fs::write(
+            repo.join("big.txt"),
+            format!("{}\n", "x".repeat(99)).repeat(2_000),
+        )
+        .unwrap();
+        git_run(&repo, &["add", "."]);
+        git_run(&repo, &["commit", "-m", "worker change"]);
+        std::fs::write(repo.join("untracked.txt"), "secret\n").unwrap();
+
+        // Committed work is visible: a diff against HEAD would be empty here.
+        let (patch, truncated) = tracked_file_patch(&repo, "shared.rs").unwrap();
+        assert!(patch.contains("+committed"), "{patch}");
+        assert!(!truncated);
+
+        // Glob characters in the name stay literal and the rename reads as a rename.
+        let (patch, _) = tracked_file_patch(&repo, "new[1].txt").unwrap();
+        assert!(patch.contains("rename from old name.txt"), "{patch}");
+        assert!(patch.contains("+tail"), "{patch}");
+        assert!(!patch.contains("+unchanged line"), "{patch}");
+
+        let (patch, truncated) = tracked_file_patch(&repo, "big.txt").unwrap();
+        assert!(truncated);
+        assert!(patch.len() <= MAX_PATCH_BYTES && patch.ends_with('\n'));
+
+        for refused in [
+            "untracked.txt",
+            "missing.txt",
+            "../shared.rs",
+            "/etc/hosts",
+            "",
+        ] {
+            assert_eq!(tracked_file_patch(&repo, refused), None, "{refused}");
+        }
+        std::fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
+    fn bound_patch_and_worker_summary_cut_on_character_boundaries() {
+        assert_eq!(bound_patch("+a\n"), ("+a\n".to_owned(), false));
+        let (cut, truncated) = bound_patch(&"+가나다\n".repeat(20_000));
+        assert!(truncated && cut.len() <= MAX_PATCH_BYTES && cut.ends_with("+가나다\n"));
+
+        let mut disp = make_dispatch(
+            "d1",
+            "w1",
+            "/tmp",
+            DispatchStatus::Succeeded,
+            DispatchSessionOrigin::Created,
+            None,
+        );
+        disp.summary = Some("  \n".to_owned());
+        assert_eq!(bounded_worker_summary(&disp), None);
+        disp.summary = Some(format!(" {}", "가".repeat(MAX_WORKER_SUMMARY_BYTES)));
+        let summary = bounded_worker_summary(&disp).unwrap();
+        assert!(summary.starts_with('가') && summary.ends_with("가…"));
+        assert!(summary.len() <= MAX_WORKER_SUMMARY_BYTES + '…'.len_utf8());
     }
 
     #[test]
@@ -1558,6 +1752,15 @@ mod tests {
         };
         assert_eq!(wr.workroom.branch.as_deref(), Some("feat/mustfix"));
         assert!(!wr.workroom.can_stop);
+        assert_eq!(wr.workroom.worker_summary.as_deref(), Some("done summary"));
+        assert_eq!(wr.workroom.started_at_ms, Some(1));
+        assert_eq!(wr.workroom.ended_at_ms, Some(2));
+        assert_eq!(wr.workroom.session_id, None);
+        assert_eq!(wr.workroom.live_status, None);
+        assert_eq!(
+            workroom_cwd(mgr, &registry, &item_settled.uid).unwrap(),
+            Some(repo.clone())
+        );
         assert!(
             wr.item
                 .events

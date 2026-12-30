@@ -1020,7 +1020,7 @@ if (status === "error" || status === "blocked") return "blocked";
 return "unknown";
 };
 const statusLabel = (status, t) => {
-if (status === "needs_you") return t("Needs You");
+if (status === "needs_you") return t("Needs you");
 if (status === "working") return t("Working");
 if (status === "waiting") return t("Waiting");
 if (status === "running") return t("Running");
@@ -1188,12 +1188,20 @@ if (!openIndices.length) return null;
 if (item.status !== "needs_you" && !answered.some(Boolean)) return null;
 return { event: current, decisions: current.decisions, answered, openIndices };
 };
+// The daemon logs settled and stopped workers as raw lines; read them back for display.
+const workerReport = (ev) => {
+const raw = String(ev?.text || "").trim();
+const s = /^\[dispatch:(\S+) settled\] worker=(.*?) status=(\S+)(?: cwd=.*?)?(?: branch=.*?)?(?: summary=([\s\S]*))?$/.exec(raw);
+if (s) return { id: s[1], name: s[2], state: s[3], text: s[4] || "" };
+const x = /^Stopped worker (.+) \(([^()\s]+)\)$/.exec(raw);
+return x ? { id: x[2], name: x[1], state: "stopped", text: "" } : null;
+};
 const latestBotContext = (item) => {
 const events = Array.isArray(item?.events) ? item.events : [];
 let fallback = null;
 for (let i = events.length - 1; i >= 0; i--) {
 const ev = events[i];
-if (!ev || ev.kind !== "commented") continue;
+if (!ev || ev.kind !== "commented" || workerReport(ev)) continue;
 const txt = String(ev.text || "").trim();
 if (!txt) continue;
 if (!isOwnerActor(ev.actor)) return { event: ev, text: txt };
@@ -1201,12 +1209,13 @@ if (!fallback) fallback = { event: ev, text: txt };
 }
 return fallback;
 };
-const formatItemLinkNode = (el, link, t, compact = false, onOpenImage = null) => {
+const formatItemLinkNode = (ctx, t, link, hideTask, openImage) => {
+const { el } = ctx;
 const [kind, val] = Object.entries(link || {})[0] || [];
 if (!val) return null;
 const raw = String(val);
 if (kind === "dispatch") {
-if (compact) return null;
+if (hideTask) return null;
 const chip = el("span", t("Linked task"), "bot-link-chip muted");
 chip.setAttribute("aria-label", `${t("Linked task")}: ${raw}`);
 return chip;
@@ -1233,26 +1242,26 @@ a.rel = "noopener noreferrer";
 return a;
 }
 const base = kind === "file" ? raw.split(/[\\/]/).filter(Boolean).pop() || raw : raw;
-const kindLabel = LINK_KIND_LABEL[kind] ? t(LINK_KIND_LABEL[kind]) : t(kind);
-const isImg = kind === "file" && (M.isImagePath ? M.isImagePath(raw) : /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)(?:[?#].*)?$/i.test(raw.trim()));
-if (isImg && (onOpenImage || M.openImageViewer)) {
-const btn = el("button", `${kindLabel}: ${base}`, "bot-link-chip bot-link-image");
+const label = `${LINK_KIND_LABEL[kind] ? t(LINK_KIND_LABEL[kind]) : t(kind)}: ${base}`;
+if (kind !== "file") return el("span", label, "bot-link-chip muted");
+const isImg = M.isImagePath ? M.isImagePath(raw) : /\.(?:png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)(?:[?#].*)?$/i.test(raw.trim());
+const btn = el("button", label, `bot-link-chip${isImg ? " bot-link-image" : ""}`);
 btn.type = "button";
 btn.title = raw;
-btn.setAttribute("aria-label", `${t("View image")}: ${base}`);
-btn.addEventListener("click", () => {
-if (onOpenImage) onOpenImage(raw, base);
-else M.openImageViewer?.({ path: raw, name: base });
-});
+btn.setAttribute("aria-label", `${t(isImg ? "View image" : "Copy path")}: ${base}`);
+btn.addEventListener("click", () => ctx.act(async () => {
+if (isImg) return openImage(raw, base);
+await M.writeClipboardText(raw);
+ctx.toast?.(t("Path copied"));
+}));
 return btn;
-}
-return el("span", `${kindLabel}: ${base}`, "bot-link-chip muted");
 };
 const formatEventText = (ev, t) => {
 const raw = String(ev?.text || "").trim();
 if (ev?.kind === "status") {
 const target = eventStatusTarget(ev);
-if (target) return t("Status changed to {0}", statusLabel(target, t));
+const why = /-> waiting: *(.+)/.exec(raw)?.[1];
+if (target) return t("Status changed to {0}", statusLabel(target, t)) + (why ? `: ${why}` : "");
 }
 if (ev?.kind === "snoozed") {
 const m = /^snoozed until (\d+)$/i.exec(raw);
@@ -1262,15 +1271,10 @@ if (ev?.kind === "unsnoozed" || raw.toLowerCase() === "unsnoozed") {
 return t("Unsnoozed");
 }
 if (ev?.kind === "edited") {
-if (!raw || raw === "updated item") return t("Updated item");
-if (raw.startsWith("{")) {
-try {
-const parsed = JSON.parse(raw);
-if (Array.isArray(parsed?.fields) && parsed.fields.length) {
-return t("Updated {0}", parsed.fields.map((f) => t(String(f))).join(", "));
-}
-} catch {}
-}
+// {"fields":{"title":{"from","to"}}}
+let fields = [];
+try { fields = Object.keys(JSON.parse(raw).fields); } catch {}
+return fields.length ? t("Updated {0}", fields.map((f) => t(f === "doneMeans" ? "done means" : f)).join(", ")) : t("Updated item");
 }
 if (ev?.kind === "linked") {
 const colon = raw.indexOf(":");
@@ -1283,9 +1287,7 @@ const kindLabel = LINK_KIND_LABEL[kind] ? t(LINK_KIND_LABEL[kind]) : t(kind);
 return t("Linked {0}", `${kindLabel}: ${base}`);
 }
 }
-if (ev?.kind === "made" && (!raw || raw === "created item")) {
-return t("Created item");
-}
+if (ev?.kind === "made") return t("Created item");
 return raw;
 };
 const botDisplayName = (bots, botId, hostId) => {
@@ -1744,10 +1746,9 @@ const targetDec = w.decisions[targetIdx];
 return {
 decision_id: `${w.event.id}:${targetIdx}`,
 answer_text: targetDec ? `${questionLine(targetDec.question)} → ${rawText}` : rawText,
-hadMore: w.openIndices.length > 1,
 };
 }
-return { answer_text: rawText, hadMore: false };
+return { answer_text: rawText };
 }
 function buildDecisionNodes(ctx, t, opts) {
 const { el, button } = ctx;
@@ -1941,390 +1942,6 @@ nodes.push(bar);
 }
 return nodes;
 }
-function openItemDetailSheet(ctx, t, opts) {
-const { el, button } = ctx;
-const { item, bots, multiHost, ready, onReload, draftKey, onMountSheet, onBeforeSubSheet } = opts;
-let curItem = item;
-let suppressReturn = false;
-onBeforeSubSheet?.();
-ctx.sheet(curItem.title || t("Item details"), [], "", (body, sheetSignal) => {
-onMountSheet?.(sheetSignal, () => !suppressReturn);
-let busy = false;
-const runMutation = async (fn, toastMsg, closeAfter = true) => {
-if (busy || !ready()) return;
-busy = true;
-drawSheet();
-try {
-const res = await fn();
-if (ctx.signal.aborted) return;
-if (toastMsg) ctx.toast?.(toastMsg);
-const shouldClose = typeof closeAfter === "function" ? closeAfter(res) : closeAfter;
-if (shouldClose && !sheetSignal?.aborted) ctx.closeSheet?.();
-await refreshHost(ctx, curItem._hostId).catch(() => {});
-ctx.syncTabBar?.();
-await onReload();
-} finally {
-busy = false;
-if (!ctx.signal.aborted && !sheetSignal?.aborted) drawSheet();
-}
-};
-const metaRow = el("div", undefined, "bot-sheet-meta");
-const statusPill = el("span", statusLabel(curItem.status, t), `bot-status-pill ${statusTone(curItem.status)}`);
-metaRow.append(statusPill);
-if (multiHost && curItem._hostName) metaRow.append(el("span", curItem._hostName, "device-badge"));
-const ownerBtn = button(
-botDisplayName(bots, curItem.owner_bot_id, curItem._hostId),
-() => {
-suppressReturn = true;
-ctx.closeSheet?.();
-openBotDetail(ctx, curItem.owner_bot_id, curItem._hostId, "chat");
-},
-"text-button bot-owner-chip",
-);
-metaRow.append(ownerBtn);
-const decisionsBox = el("div", undefined, "bot-item-decisions");
-const form = el("form", undefined, "bot-item-form");
-const input = el("textarea");
-input.rows = 2;
-input.dataset.autofocus = "false";
-const needsAnswer = () => curItem.status === "needs_you";
-input.placeholder = t(needsAnswer() ? "Type your answer…" : "Add a comment…");
-input.setAttribute("aria-label", t(needsAnswer() ? "Send answer" : "Comment"));
-input.value = ctx.state.drafts?.get?.(draftKey) || "";
-input.addEventListener("input", () => setBotDraft(ctx, draftKey, input.value));
-const isSheetComposing = bindTextareaImeSubmit(input, () => ctx.act(submitText), sheetSignal);
-const submitBtn = button(
-t(needsAnswer() ? "Send answer" : "Comment"),
-() => submitText(),
-needsAnswer() ? "primary small" : "secondary small",
-);
-const sheetVoice = M.voice?.attach?.(input, form, {
-ctx,
-targetKind: "item",
-targetId: () => curItem.uid,
-hostId: () => curItem?._hostId || ctx.activeHostId?.(),
-rpc: (req) => rpcHost(ctx, curItem._hostId, req),
-signal: sheetSignal,
-});
-const submitText = () => {
-const text = input.value.trim();
-if (!text) throw Error(t("Comment cannot be empty"));
-sheetVoice?.onSend?.(text);
-const answering = needsAnswer();
-const ansPayload = answering ? buildFreeTextAnswerPayload(curItem, text) : null;
-return runMutation(
-async () => {
-let res;
-if (answering) {
-res = await rpcHost(ctx, curItem._hostId, {
-action: "bots.item.answer",
-item_id: curItem.uid,
-answer_text: ansPayload.answer_text,
-...(ansPayload.decision_id ? { decision_id: ansPayload.decision_id } : {}),
-});
-if (res?.item) curItem = { ...res.item, _hostId: curItem._hostId, _hostName: curItem._hostName };
-} else {
-res = await rpcHost(ctx, curItem._hostId, {
-action: "bots.item.update",
-item_id: curItem.uid,
-comment: text,
-});
-if (res?.item) curItem = { ...res.item, _hostId: curItem._hostId, _hostName: curItem._hostName };
-}
-input.value = "";
-deleteBotDraft(ctx, draftKey);
-return res;
-},
-t(answering ? "Answer sent" : "Comment"),
-(res) => {
-if (!answering) return true;
-if (res?.item) {
-const remaining = waitingQuestion(curItem);
-return !(curItem.status === "needs_you" && remaining && remaining.openIndices.length > 0);
-}
-return !ansPayload?.hadMore;
-},
-);
-};
-form.addEventListener("submit", (ev) => {
-ev.preventDefault();
-if (ev.isComposing || isSheetComposing()) return;
-ctx.act(submitText);
-});
-form.append(input, submitBtn);
-const isClosed = () => curItem.status === "done" || curItem.status === "canceled";
-const isSnoozed = () => Number(curItem.snoozed_until_ms || 0) > Date.now();
-const actionsGrid = el("div", undefined, "bot-sheet-actions");
-const chatBtn = button(
-t("Open chat"),
-() => {
-suppressReturn = true;
-ctx.closeSheet?.();
-openBotDetail(ctx, curItem.owner_bot_id, curItem._hostId, "chat");
-},
-"secondary small",
-);
-const doneBtn = button(
-t("Done"),
-() => {
-const comment = input.value.trim();
-return runMutation(
-async () => {
-await rpcHost(ctx, curItem._hostId, {
-action: "bots.item.update",
-item_id: curItem.uid,
-status: "done",
-...(comment ? { comment } : {}),
-});
-if (comment) {
-input.value = "";
-deleteBotDraft(ctx, draftKey);
-}
-},
-t("Done"),
-true,
-);
-},
-"secondary small",
-);
-const snoozeBtn = button(
-t(isSnoozed() ? "Unsnooze" : "Snooze 4h"),
-() => {
-const wasSnoozed = isSnoozed();
-return runMutation(
-() =>
-rpcHost(ctx, curItem._hostId, {
-action: "bots.item.update",
-item_id: curItem.uid,
-snoozed_until_ms: wasSnoozed ? "clear" : { set: Date.now() + 4 * 3600 * 1000 },
-}),
-t(wasSnoozed ? "Unsnooze" : "Snooze 4h"),
-true,
-);
-},
-"secondary small",
-);
-const linkForm = el("form", undefined, "bot-item-form");
-linkForm.hidden = true;
-linkForm.noValidate = true;
-const linkInput = el("input");
-linkInput.type = "text";
-linkInput.placeholder = "https://...";
-linkInput.setAttribute("aria-label", t("Link URL"));
-const saveLink = () => {
-const raw = linkInput.value.trim();
-if (!raw) throw Error(t("Enter a link"));
-const link = /^https?:\/\//i.test(raw) ? { url: raw } : { file: raw };
-return runMutation(
-() => rpcHost(ctx, curItem._hostId, { action: "bots.item.link", item_id: curItem.uid, link }),
-t("Link added"),
-true,
-);
-};
-linkForm.addEventListener("submit", (ev) => {
-ev.preventDefault();
-ctx.act(saveLink);
-});
-const saveLinkBtn = button(t("Add link"), saveLink, "primary small");
-linkForm.append(linkInput, saveLinkBtn);
-const linkBtn = button(
-t("Add link"),
-() => {
-const show = linkForm.hidden;
-waitForm.hidden = true;
-linkForm.hidden = !show;
-if (show) {
-linkForm.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-linkInput.focus({ preventScroll: true });
-}
-},
-"secondary small",
-);
-const waitForm = el("form", undefined, "bot-item-form");
-waitForm.hidden = true;
-const waitInput = el("input");
-waitInput.type = "text";
-waitInput.maxLength = 200;
-waitInput.value = String(curItem.waiting_reason || "");
-waitInput.placeholder = t("What is it waiting on?");
-waitInput.setAttribute("aria-label", t("Waiting on"));
-const saveWait = () => {
-const reason = waitInput.value.trim();
-if (!reason || /[\r\n]/.test(reason) || [...reason].length > 200) {
-throw Error(t("Waiting reason must be a single line (max 200 chars)"));
-}
-return runMutation(
-() =>
-rpcHost(ctx, curItem._hostId, {
-action: "bots.item.update",
-item_id: curItem.uid,
-status: "waiting",
-waiting_reason: reason,
-}),
-t("Marked waiting"),
-true,
-);
-};
-waitForm.addEventListener("submit", (ev) => {
-ev.preventDefault();
-ctx.act(saveWait);
-});
-const saveWaitBtn = button(t("Mark waiting"), saveWait, "primary small");
-waitForm.append(waitInput, saveWaitBtn);
-const waitBtn = button(
-t("Waiting"),
-() => {
-const show = waitForm.hidden;
-linkForm.hidden = true;
-waitForm.hidden = !show;
-if (show) {
-waitForm.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-waitInput.focus({ preventScroll: true });
-}
-},
-"secondary small",
-);
-const cancelBtn = button(
-t("Cancel item"),
-() =>
-runMutation(
-() => rpcHost(ctx, curItem._hostId, { action: "bots.item.update", item_id: curItem.uid, status: "canceled" }),
-t("Canceled"),
-true,
-),
-"secondary small danger",
-);
-const reopenBtn = button(
-t("Reopen"),
-() =>
-runMutation(
-async () => {
-const res = await rpcHost(ctx, curItem._hostId, { action: "bots.item.update", item_id: curItem.uid, status: "working" });
-curItem = res?.item
-? { ...res.item, _hostId: curItem._hostId, _hostName: curItem._hostName }
-: { ...curItem, status: "working" };
-return res;
-},
-t("Item reopened"),
-false,
-),
-"primary small",
-);
-actionsGrid.append(chatBtn, reopenBtn, doneBtn, waitBtn, snoozeBtn, linkBtn, cancelBtn);
-const timeline = el("div", undefined, "bot-timeline");
-function drawTimeline() {
-const events = Array.isArray(curItem.events) ? curItem.events : [];
-const hiddenWaitId = activeWaitEventId(curItem);
-const waitReason = curItem.status === "waiting" ? String(curItem.waiting_reason || "").trim() : "";
-const shownEvents = events.filter((ev) => !(hiddenWaitId !== null && ev?.id === hiddenWaitId));
-if (!shownEvents.length && !waitReason) {
-timeline.replaceChildren(el("p", t("No activity yet."), "muted"));
-return;
-}
-const rows = shownEvents.map((ev) => {
-const mine = isOwnerActor(ev.actor);
-const row = el("div", undefined, `bot-timeline-item${mine ? " mine" : ""}`);
-const head = el("div", undefined, "bot-timeline-head");
-head.append(el("strong", eventActorName(ev, bots, t, curItem._hostId)), el("span", formatTimestamp(ev.created_at_ms, t)));
-row.append(head);
-const bodyText = formatEventText(ev, t);
-if (bodyText) row.append(el("p", bodyText, "bot-timeline-body"));
-return row;
-});
-if (waitReason) {
-const waitCard = el("div", undefined, "bot-wait-card");
-const waitHead = el("div", undefined, "bot-wait-card-head");
-const waitSince =
-curItem.waiting_since_ms ||
-events.find((ev) => ev?.id === hiddenWaitId)?.created_at_ms ||
-curItem.updated_at_ms;
-waitHead.append(el("strong", t("Waiting on")), el("span", formatTimestamp(waitSince, t)));
-waitCard.append(waitHead, el("p", waitReason, "bot-wait-card-body"));
-rows.push(waitCard);
-}
-timeline.replaceChildren(...rows);
-}
-const linksWrap = el("div", undefined, "bot-item-links");
-function drawSheet() {
-const off = busy || !ready();
-statusPill.textContent = statusLabel(curItem.status, t);
-statusPill.className = `bot-status-pill ${statusTone(curItem.status)}`;
-const linkChips = (curItem.links || []).map((l) => formatItemLinkNode(el, l, t, false, (rawPath, base) => M.openImageViewer?.({ path: rawPath, name: base, hostId: curItem._hostId, rpc: (req) => rpcHost(ctx, curItem._hostId, req) }))).filter(Boolean);
-linksWrap.replaceChildren(...linkChips);
-linksWrap.hidden = !linkChips.length;
-const decNodes = buildDecisionNodes(ctx, t, {
-item: curItem,
-disabled: off,
-ready,
-onRerender: drawSheet,
-onSubmitAnswer: (payload) => {
-const waitingBefore = waitingQuestion(curItem);
-const hadMore = Boolean(waitingBefore && waitingBefore.openIndices.length > 1);
-return runMutation(
-async () => {
-const res = await rpcHost(ctx, curItem._hostId, {
-action: "bots.item.answer",
-item_id: curItem.uid,
-...payload,
-});
-if (res?.item) {
-curItem = { ...res.item, _hostId: curItem._hostId, _hostName: curItem._hostName };
-} else if (hadMore && payload?.answer_text) {
-const prevEvents = Array.isArray(curItem.events) ? curItem.events : [];
-const nextId = prevEvents.reduce((m, e) => Math.max(m, Number(e?.id || 0)), 0) + 1;
-curItem = {
-...curItem,
-events: [
-...prevEvents,
-{
-id: nextId,
-kind: "commented",
-actor: { owner: { device: "mobile" } },
-text: payload.answer_text,
-decisions: [],
-created_at_ms: Date.now(),
-},
-],
-};
-}
-return res;
-},
-t("Answer sent"),
-(res) => {
-if (payload?.skip_remaining) return true;
-if (res?.item) {
-const remaining = waitingQuestion(curItem);
-return !(curItem.status === "needs_you" && remaining && remaining.openIndices.length > 0);
-}
-return !hadMore;
-},
-);
-},
-});
-decisionsBox.replaceChildren(...decNodes);
-decisionsBox.hidden = !decNodes.length;
-drawTimeline();
-const curSnoozeLbl = t(isSnoozed() ? "Unsnooze" : "Snooze 4h");
-snoozeBtn.textContent = curSnoozeLbl;
-snoozeBtn.setAttribute("aria-label", curSnoozeLbl);
-input.disabled = submitBtn.disabled = off;
-sheetVoice?.setDisabled?.(off);
-doneBtn.disabled = snoozeBtn.disabled = cancelBtn.disabled = off || isClosed();
-reopenBtn.hidden = !isClosed();
-reopenBtn.disabled = off || !isClosed();
-waitBtn.disabled = waitInput.disabled = saveWaitBtn.disabled = off || isClosed() || curItem.status === "needs_you";
-linkBtn.disabled = linkInput.disabled = saveLinkBtn.disabled = off;
-}
-const nodes = [metaRow];
-if (curItem.description) nodes.push(el("p", curItem.description, "bot-item-desc muted"));
-if (curItem.done_means) nodes.push(el("p", `${t("Done means")}: ${curItem.done_means}`, "bot-item-done muted"));
-nodes.push(linksWrap, decisionsBox, form, actionsGrid, linkForm, waitForm);
-nodes.push(el("p", t("Activity"), "sheet-field-label"));
-nodes.push(timeline);
-body.append(...nodes);
-drawSheet();
-}, { closeLabel: t("Close") });
-}
 function cleanLegacyWorkerContext(raw, t) {
 const text = String(raw || "").trim();
 if (!text) return "";
@@ -2332,7 +1949,7 @@ const m = /^Worker\s+'[^']+'\s+(finished|failed):\s*(.+)$/is.exec(text);
 if (!m) return text;
 const body = m[2].trim();
 if (!body) return text;
-return m[1].toLowerCase() === "failed" ? `${t("Failed")}: ${body}` : body;
+return m[1].toLowerCase() === "failed" ? `${t("failed")}: ${body}` : body;
 }
 function cleanLegacyWorkerTitle(raw) {
 const text = String(raw || "").trim();
@@ -2349,504 +1966,94 @@ out = out
 .trim();
 return out || text;
 }
-function renderItemsList(ctx, t, opts) {
-const { el, button } = ctx;
-const { items, bots, showBot, ready, onReload, cardMap, multiHost, hideEmpty, container, collapsible, expandedIds, collapsedIds, onToggleExpand, onSubSheet, onBeforeSubSheet, onOpenWorkroom, onReplyItem } = opts;
-const wrap = container || el("div", undefined, "bots-items-list");
-if (!items.length) {
-for (const [k, stale] of cardMap) {
-stale.cardVoice?.cleanup?.();
-cardMap.delete(k);
-}
-sync(wrap, hideEmpty ? [] : [el("p", t("No items match this filter."), "empty")]);
-return wrap;
-}
-const liveKeys = new Set();
-const nodes = [];
-for (const item of items) {
-const cardKey = item._hostId ? `${item._hostId}:${item.uid}` : item.uid;
-liveKeys.add(cardKey);
-let entry = cardMap.get(cardKey);
-const draftKey = `bot-item:${cardKey}`;
-if (!entry) {
-const card = el("article", undefined, `bot-item-card${collapsible ? " is-collapsible" : ""}`);
-card.dataset.item = item.uid;
-const header = el("div", undefined, "bot-item-head");
-const headLeft = el("div", undefined, "bot-title-line");
-const badge = el("span", undefined, "bot-status-pill");
-const hostBadge = el("span", undefined, "device-badge");
-headLeft.append(badge, hostBadge);
-const headRight = el("div", undefined, "bot-item-head-right");
-const botBtn = button(
-"",
-() => openBotDetail(ctx, entry.current.owner_bot_id, entry.current._hostId, "work"),
-"text-button bot-owner-chip",
-);
-const toggleBtn = button(
-t("Details"),
-() => entry.onToggle?.(),
-"ghost small bot-item-toggle",
-);
-headRight.append(botBtn);
-if (collapsible) headRight.append(toggleBtn);
-header.append(headLeft, headRight);
-const title = el("strong", undefined, "bot-item-title");
-if (onOpenWorkroom) {
-title.style.cursor = "pointer";
-title.addEventListener("click", () => entry.onOpenWorkroom?.());
-}
-const waitLine = el("p", undefined, "bot-item-wait-line");
-waitLine.hidden = true;
-const contextBox = el("div", undefined, "bot-item-context");
-const contextHead = el("div", undefined, "bot-item-context-head");
-const contextWho = el("strong");
-const contextTime = el("span");
-contextHead.append(contextWho, contextTime);
-const contextText = el("p", undefined, "bot-item-context-text");
-contextBox.append(contextHead, contextText);
-const plainConfirmHint = el("p", t("Review this update, then mark it done or reply with what to change."), "bot-plain-confirm-hint");
-plainConfirmHint.hidden = true;
-const decisionsBox = el("div", undefined, "bot-item-decisions");
-const detailsWrap = el("div", undefined, "bot-item-details");
-const desc = el("p", undefined, "bot-item-desc muted");
-const doneMeans = el("p", undefined, "bot-item-done muted");
-const links = el("div", undefined, "bot-item-links");
-const form = el("form", undefined, "bot-item-form");
-const input = el("textarea");
-input.rows = 2;
-input.placeholder = t("Add a comment or answer…");
-input.setAttribute("aria-label", t("Comment"));
-input.dataset.autofocus = "false";
-input.value = ctx.state.drafts?.get?.(draftKey) || "";
-input.addEventListener("input", () => setBotDraft(ctx, draftKey, input.value));
-const isCardComposing = bindTextareaImeSubmit(input, () => ctx.act(entry.onComment), ctx.signal);
-const controls = el("div", undefined, "bot-item-controls");
-const submit = button(t("Comment"), () => entry.onComment(), "secondary small");
-const cardVoice = M.voice?.attach?.(input, controls, {
-ctx,
-targetKind: "item",
-targetId: () => (entry?.current ?? item)?.uid,
-hostId: () => (entry?.current ?? item)?._hostId || ctx.activeHostId?.(),
-rpc: (req) => rpcHost(ctx, (entry?.current ?? item)?._hostId, req),
-});
-const doneBtn = button(t("Done"), () => entry.onDone(), "primary small");
-const waitBtn = button(t("Waiting"), () => entry.onWait(), "ghost small");
-const snoozeBtn = button(t("Snooze 4h"), () => entry.onSnooze(), "ghost small");
-const cancelBtn = button(t("Cancel item"), () => entry.onCancel(), "ghost small");
-const linkBtn = button(t("Add link"), () => entry.onLink(), "ghost small");
-const activityBtn = button(t("Activity"), () => entry.onOpenSheet?.(), "ghost small");
-const workroomBtn = onOpenWorkroom ? button(t("Workroom"), () => entry.onOpenWorkroom?.(), "secondary small bot-workroom-open-btn") : null;
-const replyItemBtn = onReplyItem ? button("↩", () => entry.onReplyItem?.(), "ghost small bot-item-reply-btn") : null;
-if (replyItemBtn) replyItemBtn.setAttribute("aria-label", t("Reply"));
-controls.append(...[doneBtn, submit, snoozeBtn, workroomBtn, replyItemBtn].filter(Boolean));
-const moreActions = el("details", undefined, "bot-item-more-actions");
-const moreSummary = el("summary", t("More options"), "bot-item-more-summary");
-const moreControls = el("div", undefined, "bot-item-more-controls");
-moreControls.append(waitBtn, linkBtn, activityBtn, cancelBtn);
-moreActions.append(moreSummary, moreControls);
-form.append(input, controls, moreActions);
-detailsWrap.append(desc, doneMeans, links, form);
-card.append(header, title, waitLine, contextBox, plainConfirmHint, decisionsBox, detailsWrap);
-entry = {
-card,
-badge,
-hostBadge,
-botBtn,
-toggleBtn,
-title,
-waitLine,
-contextBox,
-contextWho,
-contextTime,
-contextText,
-plainConfirmHint,
-detailsWrap,
-desc,
-doneMeans,
-links,
-decisionsBox,
-form,
-input,
-controls,
-submit,
-doneBtn,
-waitBtn,
-snoozeBtn,
-cancelBtn,
-linkBtn,
-activityBtn,
-workroomBtn,
-replyItemBtn,
-moreActions,
-cardVoice,
-busy: false,
-current: item,
-onToggle: null,
-onOpenSheet: null,
-onOpenWorkroom: null,
-onReplyItem: null,
+// Groups for the list headings and filter chips.
+const ITEM_GROUPS = [
+["needs_you", "Needs you", ["needs_you"]],
+["working", "In progress", ["working"]],
+["waiting", "Waiting", ["waiting", "planned"]],
+["done", "Done", ["done", "canceled"]],
+];
+const itemGroup = (status) => (ITEM_GROUPS.find((g) => g[2].includes(status)) || ITEM_GROUPS[2])[0];
+const isClosedItem = (it) => it?.status === "done" || it?.status === "canceled";
+const itemWorkerIds = (item) =>
+(item?.links || [])
+.map((l) => String(l?.dispatch || "").replace(/^dispatch:/, ""))
+.filter((id) => id && !id.startsWith("group:"));
+// The latest linked worker from the phone's own snapshot, so list rows need no request.
+const itemWorker = (ctx, item) => {
+const id = itemWorkerIds(item).pop();
+const d = id && (ctx.state?.snapshot?.orchestration?.dispatches || []).find((x) => String(x.id) === id);
+return d ? { ...d, live: d.status === "active" ? ctx.state.sessions?.get?.(Number(d.session_id)) || null : null } : null;
 };
-cardMap.set(cardKey, entry);
-if (onReplyItem && typeof card.addEventListener === "function") {
+const workerStep = (ctx, t, item, room = null) => {
+const w = itemWorker(ctx, item);
+const state = String(w?.live?.state || room?.live_status || "").toLowerCase();
+const title = M.cleanTitle?.(w?.live?.title) || room?.live_status_title || "";
+return [
+state === "waiting" ? t("Waiting for you") : state === "blocked" ? t("Blocked") : "",
+title === w?.worker_name ? "" : title,
+].filter(Boolean).join(" · ");
+};
+const workerStateLabel = (state, t) =>
+state === "active" ? t("Working") : state === "failed" ? t("failed") : state === "stopped" || state === "abandoned" ? t("Stopped") : t("Done");
+const itemSummary = (ctx, t, item) => {
+if (item.status === "needs_you") {
+const w = waitingQuestion(item);
+if (w) return questionLine(w.decisions[w.openIndices[0]]?.question);
+}
+if (item.status === "waiting" && item.waiting_reason) return String(item.waiting_reason).trim();
+if (isClosedItem(item) && item.close_note) return questionLine(item.close_note);
+const step = item.status === "working" ? workerStep(ctx, t, item) : "";
+if (step) return step;
+// Newest report or bot message. The snapshot knows when a worker ended, its event only when that was logged.
+const w = itemWorker(ctx, item);
+const said = [];
+const say = (at, text, state) => {
+const line = [/failed|stopped/.test(state) && workerStateLabel(state, t), questionLine(text)].filter(Boolean).join(" · ");
+if (line) said.push([Number(at || 0), line]);
+};
+for (const ev of item.events || []) {
+const report = workerReport(ev);
+if (report) report.id === w?.id || say(ev.created_at_ms, report.text, report.state);
+else if (ev?.kind === "commented" && !isOwnerActor(ev.actor)) say(ev.created_at_ms, cleanLegacyWorkerContext(ev.text, t));
+}
+if (w && w.status !== "active") say(w.ended_at_ms, w.summary, w.status);
+return said.sort((a, b) => a[0] - b[0]).pop()?.[1] || questionLine(item.description);
+};
+// `onReply` fires after a left swipe past 48px.
+function bindSwipeReply(card, onReply) {
 let sx = null, sy = 0, dx = 0, lk = false;
-const isHScroll = (tgt) => {
-let cur = tgt;
-while (cur && cur !== card) {
-const tag = String(cur.tagName || "").toUpperCase();
-if (tag === "PRE" || tag === "CODE" || tag === "TABLE") return true;
-try {
-const ox = cur.style?.overflowX || globalThis.getComputedStyle?.(cur)?.overflowX || "";
-if (ox === "auto" || ox === "scroll") return true;
-} catch {}
-cur = cur.parentElement;
-}
-return false;
-};
-const st = (x, y, tgt) => { if (!tgt?.closest?.("button,input,textarea,a,select,summary") && !isHScroll(tgt)) { sx = x; sy = y; dx = 0; lk = false; } };
-const mv = (x, y) => {
-if (sx === null) return;
-const d = x - sx, dy = y - sy;
-if (!lk) {
-if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(d)) { sx = null; return; }
-if (d < -10 && Math.abs(d) > Math.abs(dy) * 1.4) lk = true;
-else if (d > 12) { sx = null; return; }
-else return;
-}
-dx = Math.max(-72, Math.min(0, d));
-if (card.style) card.style.transform = `translateX(${Math.round(dx)}px)`;
-card.classList?.toggle?.("swiping", dx < -20);
-};
 const cancel = () => {
 if (sx === null) return;
 sx = null; dx = 0; lk = false;
 if (card.style) card.style.transform = "";
 card.classList?.remove?.("swiping");
 };
-const en = () => {
+const opt = { passive: true };
+card.addEventListener("touchstart", (e) => {
+const p = e.touches?.[0];
+if (p && e.touches.length === 1) { sx = p.clientX; sy = p.clientY; dx = 0; lk = false; }
+else cancel();
+}, opt);
+card.addEventListener("touchmove", (e) => {
+const p = e.touches?.[0];
+if (sx === null || !p || e.touches.length !== 1) return;
+const d = p.clientX - sx, dy = p.clientY - sy;
+if (!lk) {
+if ((Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(d)) || d > 12) { sx = null; return; }
+if (!(d < -10 && Math.abs(d) > Math.abs(dy) * 1.4)) return;
+lk = true;
+}
+dx = Math.max(-72, Math.min(0, d));
+if (card.style) card.style.transform = `translateX(${Math.round(dx)}px)`;
+card.classList?.toggle?.("swiping", dx < -20);
+}, opt);
+card.addEventListener("touchend", () => {
 const hit = sx !== null && lk && dx <= -48;
 cancel();
-if (hit) entry.onReplyItem?.();
-};
-card.addEventListener("touchstart", (e) => { const p = e.touches?.[0]; if (p && e.touches.length === 1) st(p.clientX, p.clientY, e.target); }, { passive: true });
-card.addEventListener("touchmove", (e) => { const p = e.touches?.[0]; if (p && e.touches.length === 1) mv(p.clientX, p.clientY); }, { passive: true });
-card.addEventListener("touchend", en, { passive: true });
-card.addEventListener("touchcancel", cancel, { passive: true });
-}
-const finishReload = async () => {
-await refreshHost(ctx, entry.current._hostId).catch(() => {});
-ctx.syncTabBar?.();
-await entry.onReload?.();
-};
-const mutate = async (patch) => {
-if (entry.busy || !ready()) return;
-entry.busy = true;
-entry.sync?.();
-try {
-await rpcHost(ctx, entry.current._hostId, {
-action: "bots.item.update",
-item_id: entry.current.uid,
-...patch,
-});
-if (ctx.signal.aborted) return;
-if (patch.comment) {
-input.value = "";
-deleteBotDraft(ctx, draftKey);
-}
-await finishReload();
-} finally {
-entry.busy = false;
-entry.sync?.();
-}
-};
-const submitAnswer = async (payload, clearInput = false) => {
-if (entry.busy || !ready()) return;
-entry.busy = true;
-entry.sync?.();
-try {
-await rpcHost(ctx, entry.current._hostId, {
-action: "bots.item.answer",
-item_id: entry.current.uid,
-...payload,
-});
-if (ctx.signal.aborted) return;
-if (clearInput) {
-input.value = "";
-deleteBotDraft(ctx, draftKey);
-}
-ctx.toast?.(t("Answer sent"));
-await finishReload();
-} finally {
-entry.busy = false;
-entry.sync?.();
-}
-};
-entry.submitAnswer = submitAnswer;
-entry.onComment = () => {
-const text = input.value.trim();
-if (!text) throw Error(t("Comment cannot be empty"));
-cardVoice?.onSend?.(text);
-if (entry.current.status === "needs_you") {
-const ansPayload = buildFreeTextAnswerPayload(entry.current, text);
-return submitAnswer(
-{
-answer_text: ansPayload.answer_text,
-...(ansPayload.decision_id ? { decision_id: ansPayload.decision_id } : {}),
-},
-true,
-);
-}
-return mutate({ comment: text });
-};
-form.addEventListener("submit", (e) => {
-e.preventDefault();
-if (e.isComposing || isCardComposing()) return;
-ctx.act(entry.onComment);
-});
-entry.onDone = () => mutate({ status: "done", ...(input.value.trim() ? { comment: input.value.trim() } : {}) });
-entry.onSnooze = () => {
-const snoozed = Number(entry.current.snoozed_until_ms || 0) > Date.now();
-return mutate({
-snoozed_until_ms: snoozed ? "clear" : { set: Date.now() + 4 * 3600 * 1000 },
-});
-};
-entry.onCancel = () => mutate({ status: "canceled" });
-entry.onWait = () => {
-entry.onBeforeSubSheet?.();
-ctx.sheet(t("Waiting"), [], t("What is it waiting on?"), (body, sheetSignal) => {
-entry.onSubSheet?.(sheetSignal);
-const wf = el("form", undefined, "bot-item-form");
-const wInput = el("input");
-wInput.type = "text";
-wInput.maxLength = 200;
-wInput.value = String(entry.current.waiting_reason || "");
-wInput.placeholder = t("What is it waiting on?");
-wInput.setAttribute("aria-label", t("Waiting on"));
-const saveWait = guardedAction(
-async () => {
-const reason = wInput.value.trim();
-if (!reason || /[\r\n]/.test(reason) || [...reason].length > 200) {
-throw Error(t("Waiting reason must be a single line (max 200 chars)"));
-}
-await rpcHost(ctx, entry.current._hostId, {
-action: "bots.item.update",
-item_id: entry.current.uid,
-status: "waiting",
-waiting_reason: reason,
-});
-if (!sheetSignal?.aborted) ctx.closeSheet?.();
-ctx.toast?.(t("Marked waiting"));
-await finishReload();
-},
-() => [saveWaitBtn],
-() => !ready(),
-);
-const saveWaitBtn = button(t("Mark waiting"), saveWait, "primary");
-saveWaitBtn.disabled = !ready();
-wf.addEventListener("submit", (ev) => {
-ev.preventDefault();
-ctx.act(saveWait);
-});
-wf.append(wInput, saveWaitBtn);
-body.append(wf);
-});
-};
-entry.onLink = () => {
-entry.onBeforeSubSheet?.();
-ctx.sheet(t("Add link"), [], t("Attach a URL or reference to this item."), (body, sheetSignal) => {
-entry.onSubSheet?.(sheetSignal);
-const lf = el("form", undefined, "bot-item-form");
-const urlInput = el("input");
-urlInput.type = "text";
-urlInput.placeholder = "https://...";
-urlInput.setAttribute("aria-label", t("Link URL"));
-const add = guardedAction(
-async () => {
-const raw = urlInput.value.trim();
-if (!raw) throw Error(t("Enter a link"));
-const link = /^https?:\/\//i.test(raw) ? { url: raw } : { file: raw };
-await rpcHost(ctx, entry.current._hostId, {
-action: "bots.item.link",
-item_id: entry.current.uid,
-link,
-});
-if (!sheetSignal?.aborted) ctx.closeSheet?.();
-ctx.toast?.(t("Link added"));
-await entry.onReload?.();
-},
-() => [addBtn],
-() => !ready(),
-);
-const addBtn = button(t("Add link"), add, "primary");
-addBtn.disabled = !ready();
-lf.addEventListener("submit", (ev) => {
-ev.preventDefault();
-ctx.act(add);
-});
-urlInput.addEventListener("keydown", (ev) => {
-if (ev.key === "Enter") {
-if (ev.isComposing || ev.keyCode === 229) return;
-ev.preventDefault();
-ctx.act(add);
-}
-});
-lf.append(urlInput, addBtn);
-body.append(lf);
-});
-};
-}
-entry.current = item;
-entry.sync = syncItem;
-entry.onReload = onReload;
-entry.onSubSheet = onSubSheet;
-entry.onBeforeSubSheet = onBeforeSubSheet;
-entry.onToggle = collapsible ? () => onToggleExpand?.(cardKey, entry.autoExpandNeeds) : null;
-entry.onOpenSheet = () =>
-openItemDetailSheet(ctx, t, {
-item: entry.current,
-bots,
-multiHost,
-ready,
-onReload,
-draftKey,
-onMountSheet: entry.onSubSheet,
-onBeforeSubSheet: entry.onBeforeSubSheet,
-});
-entry.onOpenWorkroom = onOpenWorkroom ? () => onOpenWorkroom(entry.current) : null;
-entry.onReplyItem = onReplyItem ? () => onReplyItem(entry.current) : null;
-function syncItem() {
-const cur = entry.current;
-const disabled = entry.busy || !ready();
-const waiting = waitingQuestion(cur);
-const hasDecisions = Boolean(waiting && waiting.openIndices.length);
-const hasOpenEndedDecision = Boolean(
-waiting &&
-waiting.openIndices.some(
-(i) => !Array.isArray(waiting.decisions[i]?.options) || waiting.decisions[i].options.length === 0,
-),
-);
-const autoExpandNeeds = cur.status === "needs_you" && (!hasDecisions || hasOpenEndedDecision);
-entry.autoExpandNeeds = autoExpandNeeds;
-const isExpanded =
-!collapsible ||
-Boolean(expandedIds?.has(cardKey)) ||
-(autoExpandNeeds && !collapsedIds?.has(cardKey));
-entry.card.className = `bot-item-card${collapsible ? " is-collapsible" : ""}${isExpanded ? " is-expanded" : ""}${cur.status === "needs_you" ? " waiting" : cur.status === "waiting" ? " item-waiting" : ""}`;
-entry.badge.textContent = statusLabel(cur.status, t);
-entry.badge.className = `bot-status-pill ${statusTone(cur.status)}`;
-entry.hostBadge.hidden = !multiHost || !cur._hostName;
-if (!entry.hostBadge.hidden) entry.hostBadge.textContent = cur._hostName;
-entry.botBtn.hidden = !showBot;
-if (showBot) entry.botBtn.textContent = botDisplayName(bots, cur.owner_bot_id, cur._hostId);
-entry.toggleBtn.hidden = !collapsible;
-if (collapsible) {
-const lbl = t(isExpanded ? "Hide" : "Details");
-entry.toggleBtn.textContent = lbl;
-entry.toggleBtn.setAttribute("aria-label", lbl);
-entry.toggleBtn.setAttribute("aria-expanded", String(isExpanded));
-}
-entry.title.textContent = cleanLegacyWorkerTitle(cur.title || "");
-const waitSnoozed = Number(cur.snoozed_until_ms || 0) > Date.now();
-const waitReason = cur.status === "waiting" && !waitSnoozed ? String(cur.waiting_reason || "").trim() : "";
-entry.waitLine.hidden = !waitReason;
-entry.waitLine.textContent = waitReason ? `${t("Waiting on")}: ${waitReason}` : "";
-const latestCtx = latestBotContext(cur);
-if (latestCtx) {
-entry.contextWho.textContent = `${eventActorName(latestCtx.event, bots, t, cur._hostId)} · ${t("Latest update")}`;
-entry.contextTime.textContent = formatTimestamp(latestCtx.event.created_at_ms, t);
-entry.contextText.textContent = cleanLegacyWorkerContext(latestCtx.text, t);
-entry.contextBox.hidden = false;
-} else {
-entry.contextBox.hidden = true;
-}
-const curWaiting = waitingQuestion(cur);
-const decSigParts = [cur.status || "", disabled ? 1 : 0, ready() ? 1 : 0];
-if (curWaiting) {
-decSigParts.push(curWaiting.event?.id || "", JSON.stringify(curWaiting.answered || {}), curWaiting.decisions.length);
-for (let dIdx = 0; dIdx < curWaiting.decisions.length; dIdx++) {
-const d = curWaiting.decisions[dIdx];
-const pk = `${cur._hostId || "local"}:${cur.uid}:${curWaiting.event.id}:${dIdx}`;
-const picked = multiPicks.get(pk);
-decSigParts.push(
-d?.question || "",
-d?.multi ? 1 : 0,
-d?.recommended ?? "",
-Array.isArray(d?.options) ? d.options.join("\x1f") : "",
-picked ? [...picked].sort((a, b) => a - b).join(",") : "",
-);
-}
-} else if (cur.status === "needs_you") {
-const lc = latestBotContext(cur);
-const fbSource = lc && !isOwnerActor(lc.event?.actor) ? lc.text : cur.description || "";
-decSigParts.push("fb", bodySig(fbSource));
-}
-const nextDecSig = decSigParts.join("\x1e");
-if (entry.decSig !== nextDecSig) {
-entry.decSig = nextDecSig;
-const decisionNodes = buildDecisionNodes(ctx, t, {
-item: cur,
-disabled,
-ready,
-onRerender: () => {
-entry.decSig = null;
-syncItem();
-},
-onSubmitAnswer: (payload) => entry.submitAnswer(payload, false),
-});
-entry.decisionsBox.replaceChildren(...decisionNodes);
-entry.hasDecisionNodes = decisionNodes.length > 0;
-entry.decisionsBox.hidden = !entry.hasDecisionNodes;
-}
-entry.plainConfirmHint.hidden = !(cur.status === "needs_you" && !entry.hasDecisionNodes);
-entry.detailsWrap.hidden = !isExpanded;
-entry.desc.hidden = !cur.description;
-entry.desc.textContent = cur.description || "";
-entry.doneMeans.hidden = !cur.done_means;
-entry.doneMeans.textContent = cur.done_means ? `${t("Done means")}: ${cur.done_means}` : "";
-const rawLinks = (cur.links || [])
-.filter((link) => !(link && (Object.hasOwn(link, "dispatch") || link.kind === "dispatch")));
-const nextLinksSig = rawLinks.length ? JSON.stringify(rawLinks) : "";
-if (entry.linksSig !== nextLinksSig) {
-entry.linksSig = nextLinksSig;
-const linkNodes = rawLinks
-.map((link) => formatItemLinkNode(el, link, t, false, (rawPath, base) => M.openImageViewer?.({ path: rawPath, name: base, hostId: cur._hostId, rpc: (req) => rpcHost(ctx, cur._hostId, req) })))
-.filter(Boolean);
-entry.links.replaceChildren(...linkNodes);
-entry.links.hidden = !linkNodes.length;
-}
-const isClosed = cur.status === "done" || cur.status === "canceled";
-const isSnoozed = Number(cur.snoozed_until_ms || 0) > Date.now();
-const snoozeLabel = t(isSnoozed ? "Unsnooze" : "Snooze 4h");
-const submitLbl = t(cur.status === "needs_you" ? "Send answer" : "Comment");
-entry.submit.textContent = submitLbl;
-entry.submit.setAttribute("aria-label", submitLbl);
-entry.submit.className = cur.status === "needs_you" && entry.hasDecisionNodes ? "primary small" : "secondary small";
-entry.input.placeholder = t(cur.status === "needs_you" ? "Type your answer…" : "Add a comment or answer…");
-entry.snoozeBtn.textContent = snoozeLabel;
-entry.snoozeBtn.setAttribute("aria-label", snoozeLabel);
-entry.submit.disabled = disabled;
-entry.doneBtn.disabled = disabled || isClosed;
-entry.waitBtn.hidden = cur.status === "needs_you" || isClosed;
-entry.waitBtn.disabled = disabled || isClosed || cur.status === "needs_you";
-entry.snoozeBtn.disabled = disabled || isClosed;
-entry.cancelBtn.disabled = disabled || isClosed;
-entry.linkBtn.disabled = disabled;
-entry.activityBtn.disabled = disabled;
-if (entry.workroomBtn) entry.workroomBtn.disabled = disabled;
-if (entry.replyItemBtn) entry.replyItemBtn.disabled = disabled;
-entry.input.disabled = disabled;
-entry.cardVoice?.setDisabled?.(disabled);
-}
-syncItem();
-nodes.push(entry.card);
-}
-sync(wrap, nodes);
-for (const [k, stale] of cardMap) {
-if (!liveKeys.has(k)) {
-stale.cardVoice?.cleanup?.();
-cardMap.delete(k);
-}
-}
-return wrap;
+if (hit) onReply();
+}, opt);
+card.addEventListener("touchcancel", cancel, opt);
 }
 const busySuggestions = new Set();
 function renderSuggestionsSection(ctx, t, suggestions, bots, ready, reload, showBot, multiHost, headerAction, onOpenSession) {
@@ -5628,14 +4835,20 @@ let workroomItemSnapshot = null;
 let workroomTab = "chat";
 let workroomData = null;
 let workroomStatus = "idle";
-let workroomBusy = false;
 let workroomStopConfirm = false;
 let workroomDeliveryNote = null;
 let workroomFetchSeq = 0;
-let wrDraftLoadedKey = null;
-let lastWrHdrSig = null;
-let lastWrContentSig = null;
-let lastWrFormOff = null;
+let wrFetchKey = "";
+let wrFetchedAt = 0;
+let wrPending = null;
+let wrChoices = null;
+let wrShowAll = false;
+let wrMode = "";
+let wrVoice = null;
+const itemBusy = new Set();
+const openFolds = new Set();
+const wrFiles = new Map();
+const wrSigs = new Map();
 let bot = null;
 let allBots = [];
 let allItems = [];
@@ -5679,8 +4892,6 @@ let savedPanelScrollTop = 0;
 let lastMarkedOpenedEventId = null;
 const avatars = new Map();
 const cardMap = new Map();
-const expandedItems = new Set(routeItemUid ? [routeItemUid] : []);
-const collapsedItems = new Set();
 const busyOffers = new Set();
 const busyConnectors = new Set();
 let connectorsReloadBusy = false;
@@ -5750,50 +4961,79 @@ if (panelOpen) savedPanelScrollTop = panelBody.scrollTop || 0;
 { passive: true, signal: ctx.signal },
 );
 panelWrap.append(panelHeaderRow, panelBody);
-// Persistent Workroom view so background updates never recreate the textarea or break Korean IME composition.
+// Persistent, so background updates never recreate the inputs or break Korean IME composition.
 const wrWrap = el("div", undefined, "bot-wr-view");
 wrWrap.hidden = true;
 const wrHdr = el("div", undefined, "bot-wr-hdr");
-const wrBackBtn = button(`← ${t("List")}`, () => { closeWorkroomView(); renderBotPanel(); }, "ghost small bot-wr-back");
-const wrTitleWrap = el("div", undefined, "bot-wr-title-wrap");
+const wrBackBtn = button(t("List"), () => { closeWorkroomView(); renderBotPanel(); }, "text-button bot-wr-back", "back");
 const wrTitleEl = el("strong", "", "bot-wr-title");
-const wrStatusPill = el("span", "", "bot-status-pill unknown");
-wrTitleWrap.append(wrTitleEl, wrStatusPill);
-const wrCloseBtn = button("×", () => ctx.closeSheet?.(), "icon-button bot-wr-close");
-wrCloseBtn.setAttribute("aria-label", t("Close"));
-wrHdr.append(wrBackBtn, wrTitleWrap, wrCloseBtn);
+wrTitleEl.tabIndex = -1;
+const wrCloseBtn = button(t("Close"), () => ctx.closeSheet?.(), "icon-button bot-wr-close", "close");
+wrHdr.append(wrBackBtn, wrTitleEl, wrCloseBtn);
+const wrGate = el("section", undefined, "bot-wr-gate");
+const wrHero = el("section", undefined, "bot-wr-hero");
 const wrTabs = el("div", undefined, "bot-seg-tabs bot-wr-tabs");
+wrTabs.setAttribute("role", "tablist");
 const wrTabButtons = new Map();
-for (const [id, lbl] of [["chat", "Continue chat"], ["diff", "Changes & session"]]) {
+for (const [id, lbl] of [["chat", "Activity"], ["diff", "Changes & session"]]) {
 const tb = button(t(lbl), () => {
-if (workroomTab === id && (id !== "diff" || workroomStatus !== "idle")) return;
 workroomTab = id;
 workroomStopConfirm = false;
-lastWrContentSig = null;
-const cur = currentWorkroomItem();
-if (id === "diff" && workroomStatus === "idle" && cur) loadWorkroom(cur);
-else syncWorkroom();
+wrScroll.scrollTop = Math.min(wrScroll.scrollTop, wrHero.offsetTop + wrHero.offsetHeight) || 0;
+syncWorkroom();
 }, "bot-seg-tab");
 tb.dataset.workroomTab = id;
-tb.setAttribute("aria-selected", "false");
+tb.setAttribute("role", "tab");
 wrTabButtons.set(id, tb);
 wrTabs.append(tb);
 }
-const wrContent = el("div", undefined, "bot-wr-content");
-const wrChatBody = el("div", undefined, "bot-wr-chat-body");
-const wrDiffBody = el("div", undefined, "bot-wr-diff-body");
-wrDiffBody.hidden = true;
-wrContent.append(wrChatBody, wrDiffBody);
+const wrTimeline = el("div", undefined, "bot-timeline");
+const wrChanges = el("div", undefined, "bot-wr-changes");
+const wrScroll = el("div", undefined, "bot-wr-content");
+wrScroll.append(wrGate, wrHero, wrTabs, wrTimeline, wrChanges);
+const wrNote = el("p", "", "bot-wr-note");
+wrNote.setAttribute("role", "status");
+const relabel = (b, text) => {
+b.textContent = text;
+b.setAttribute("aria-label", text);
+};
+const wrAct = (label, fn, cls, glyph) => button(t(label), () => fn(currentWorkroomItem()), cls || "secondary small", glyph);
+const wrDoneBtn = wrAct("Done", (cur) => finishItem(cur, wrInput.value.trim()));
+const wrReopenBtn = wrAct("Reopen", (cur) => updateItem(cur, { status: "working" }, "Item reopened"), "primary small");
+const wrWaitBtn = wrAct("Mark waiting", () => setWrMode("wait"));
+const wrQuoteBtn = wrAct("Quote in chat", (cur) => replyToItem(cur));
+const wrMoreBtn = wrAct("More options", () => setWrMode("more"), "icon-button bot-wr-more", "more");
+const wrActions = el("div", undefined, "bot-wr-actions");
+wrActions.append(wrDoneBtn, wrReopenBtn, wrWaitBtn, wrQuoteBtn, wrMoreBtn);
+const wrSnoozeBtn = wrAct("Snooze 4h", (cur) => {
+const on = isActivelySnoozed(cur);
+return updateItem(cur, { snoozed_until_ms: on ? "clear" : { set: Date.now() + 4 * 3600 * 1000 } }, on ? "Unsnooze" : "Snooze 4h");
+});
+const wrLinkBtn = wrAct("Add link", () => setWrMode("link"));
+const wrCancelBtn = wrAct("Cancel item", (cur) => updateItem(cur, { status: "canceled" }, "Canceled"), "secondary small danger");
+const wrMore = el("div", undefined, "bot-wr-actions");
+wrMore.append(wrSnoozeBtn, wrLinkBtn, wrCancelBtn, wrAct("Back", () => setWrMode(""), "icon-button bot-wr-more", "close"));
+const wrAux = el("form", undefined, "bot-wr-actions bot-wr-aux");
+wrAux.noValidate = true;
+const wrAuxInput = el("input");
+wrAuxInput.type = "text";
+wrAuxInput.dataset.autofocus = "false";
+const wrAuxSave = button("", () => saveWrAux(), "primary small");
+wrAux.append(wrAuxInput, wrAuxSave, wrAct("Back", () => setWrMode(""), "icon-button bot-wr-more", "close"));
+wrAux.addEventListener("submit", (ev) => {
+ev.preventDefault();
+if (!ev.isComposing) ctx.act(saveWrAux);
+});
 const wrForm = el("form", undefined, "bot-item-form bot-wr-form");
 const wrInput = el("textarea");
-wrInput.rows = 2;
-wrInput.placeholder = t("Follow up in this workroom…");
-wrInput.setAttribute("aria-label", t("Follow up in this workroom…"));
+wrInput.rows = 1;
+wrInput.dataset.autofocus = "false";
 wrInput.addEventListener("input", () => {
 const cur = currentWorkroomItem();
-if (!cur) return;
-setBotDraft(ctx, workroomDraftKey(cur), wrInput.value);
+if (cur) setBotDraft(ctx, itemDraftKey(cur), wrInput.value);
+sizeWrInput();
 });
+wrInput.addEventListener("focus", () => globalThis.MkKeyboard?.sync?.());
 const wrSend = () => submitWorkroomFollowup();
 const isWrComp = bindTextareaImeSubmit(wrInput, () => ctx.act(wrSend), ctx.signal);
 wrForm.addEventListener("submit", (ev) => {
@@ -5801,28 +5041,21 @@ ev.preventDefault();
 if (ev.isComposing || isWrComp()) return;
 ctx.act(wrSend);
 });
-const wrSendBtn = button(t("Send"), wrSend, "primary small bot-wr-send");
+const wrSendBtn = button(t("Send"), wrSend, "icon-button primary bot-wr-send", "arrowUp");
 wrForm.append(wrInput, wrSendBtn);
-wrWrap.append(wrHdr, wrTabs, wrContent, wrForm);
+const wrDock = el("div", undefined, "bot-wr-dock");
+wrDock.append(wrNote, wrActions, wrMore, wrAux, wrForm);
+wrWrap.append(wrHdr, wrScroll, wrDock);
 panelWrap.append(wrWrap);
 // Persistent sections/inputs in Bot Panel so background draw() preserves focus, cursor, scroll, and drafts.
 const accessCtrl = createAccessSection(ctx, t);
 const itemSec = el("section", undefined, "bots-section");
-const itemHead = el("div", undefined, "home-section-heading");
-itemHead.append(el("h2", t("Items"), "section-title"));
-const addItemBtn = button(`+ ${t("New Item")}`, openCreateItemSheet, "filter-chip");
-itemHead.append(addItemBtn);
+itemSec.setAttribute("aria-label", t("Items"));
+const addItemBtn = button(`+ ${t("New Item")}`, openCreateItemSheet, "filter-chip bot-item-add");
 let itemStatusFilter = "all";
 const itemStatusTabs = el("div", undefined, "bot-decision-options bot-item-status-tabs");
-const STATUS_FILTER_DEFS = [
-["all", "All"],
-["needs_you", "Needs you"],
-["working", "In progress"],
-["waiting", "Waiting"],
-["done", "Done"],
-];
 const statusFilterBtns = new Map();
-for (const [key, label] of STATUS_FILTER_DEFS) {
+for (const [key, label] of [["all", "All"], ...ITEM_GROUPS]) {
 const b = button(t(label), () => {
 itemStatusFilter = key;
 if (key === "done" && !includeClosed) {
@@ -5845,10 +5078,16 @@ const snoozeBtn = button(t("Include snoozed"), () => {
 includeSnoozed = !includeSnoozed;
 return load(true);
 }, "filter-chip");
-itemFilters.append(closedBtn, snoozeBtn);
+itemFilters.append(closedBtn, snoozeBtn, addItemBtn);
 const itemsWrap = el("div", undefined, "bots-items-list");
+const itemGroupHeads = new Map(ITEM_GROUPS.map(([key, label]) => {
+const head = el("h3", undefined, "bot-item-group");
+const count = el("span", undefined, "muted");
+head.append(el("span", t(label)), count);
+return [key, { head, count }];
+}));
 const moreItemsBtn = button(t("Load more"), loadMoreItems, "secondary");
-itemSec.append(itemHead, itemStatusTabs, itemFilters, itemsWrap);
+itemSec.append(itemStatusTabs, itemFilters, itemsWrap);
 const replyDetails = el("details", undefined, "bot-reply-fold");
 replyDetails.append(el("summary", t("External reply"), "bot-reply-fold-summary"));
 const replyBox = el("div", undefined, "inset-group bot-reply-card");
@@ -8710,10 +7949,12 @@ includeClosed,
 includeSnoozed,
 itemsCursor || "",
 Boolean(bot?.paused),
-[...expandedItems],
-[...collapsedItems],
+[...itemBusy],
+Math.floor(Date.now() / 60000),
 items.map((it) => [
 it.uid,
+workerSig(it),
+workerStep(ctx, t, it),
 it.status,
 it.title,
 it.description,
@@ -8739,24 +7980,7 @@ replyDraftKey(),
 [...busyEventRules],
 ]);
 }
-function renderItemTimeline(el, cur, bots, t, cls) {
-const tl = el("div", undefined, cls || "bot-timeline");
-const evs = Array.isArray(cur.events) ? cur.events : [];
-if (!evs.length) { tl.append(el("p", t("No activity yet."), "muted")); return tl; }
-evs.forEach((ev) => {
-const row = el("div", undefined, `bot-timeline-item${isOwnerActor(ev.actor) ? " mine" : ""}`);
-const h = el("div", undefined, "bot-timeline-head");
-h.append(el("strong", eventActorName(ev, bots, t, cur._hostId)), el("span", formatTimestamp(ev.created_at_ms, t)));
-row.append(h);
-const bt = formatEventText(ev, t);
-if (bt) row.append(el("p", bt, "bot-timeline-body"));
-tl.append(row);
-});
-return tl;
-}
-function workroomDraftKey(item) {
-return `bot-wr:${item?._hostId || "local"}:${item?.uid || ""}`;
-}
+const itemDraftKey = (item) => `bot-item:${item._hostId ? `${item._hostId}:` : ""}${item.uid}`;
 function currentWorkroomItem() {
 if (!workroomItemId) return null;
 const liveCur = items.find((it) => it.uid === workroomItemId);
@@ -8765,240 +7989,477 @@ return workroomItemSnapshot;
 }
 function applyWorkroomItemUpdate(updated) {
 if (!updated?.uid) return;
-const hostId = workroomItemSnapshot?._hostId;
-const merged = hostId && !updated._hostId ? { ...updated, _hostId: hostId } : updated;
-const idx = items.findIndex((it) => it.uid === merged.uid);
-if (idx >= 0) items[idx] = { ...items[idx], ...merged };
-if (workroomItemId === merged.uid) {
-workroomItemSnapshot = { ...(workroomItemSnapshot || {}), ...merged };
+const isOpen = workroomItemId === updated.uid;
+const old = items.find((it) => it.uid === updated.uid) || (isOpen ? workroomItemSnapshot : null);
+// The daemon leaves these two out once the wait is over.
+const merged = { ...old, waiting_reason: null, waiting_since_ms: null, ...updated };
+if (isOpen) workroomItemSnapshot = merged;
+items = isClosedItem(merged) && !includeClosed
+? items.filter((it) => it.uid !== merged.uid)
+: items.map((it) => (it.uid === merged.uid ? merged : it));
 }
-}
-function workroomItemSig(cur) {
-const evs = Array.isArray(cur?.events) ? cur.events : [];
-const lastEv = evs.length ? evs[evs.length - 1] : null;
-return JSON.stringify([
-cur?.uid || "",
-cur?.version ?? "",
-cur?.status || "",
-cur?.title || "",
-cur?.description || "",
-cur?.done_means || "",
-cur?.waiting_reason || "",
-cur?.updated_at_ms ?? "",
-cur?.links?.length || 0,
-evs.length,
-lastEv?.id ?? "",
-lastEv?.created_at_ms ?? "",
-]);
-}
-function closeWorkroomView() {
-workroomItemId = null;
-workroomItemSnapshot = null;
-workroomTab = "chat";
-workroomData = null;
-workroomStatus = "idle";
-workroomStopConfirm = false;
+// Every item change: show the returned item at once, then refresh.
+async function runItemAction(cur, fn, toastMsg) {
+if (!cur || itemBusy.has(cur.uid) || !ready()) return;
+const release = () => {
+if (itemBusy.delete(cur.uid) && !ctx.signal.aborted) draw();
+};
+itemBusy.add(cur.uid);
 workroomDeliveryNote = null;
-wrDraftLoadedKey = null;
-lastWrHdrSig = null;
-lastWrContentSig = null;
-lastWrFormOff = null;
-wrWrap.hidden = true;
-panelBody.hidden = false;
-panelHeaderRow.hidden = false;
-lastPanelSig = null;
-}
-function openWorkroom(item) {
-if (!item?.uid) return;
-workroomItemId = item.uid;
-workroomItemSnapshot = item;
-workroomTab = "chat";
-workroomData = null;
-workroomStatus = "idle";
-workroomStopConfirm = false;
-workroomDeliveryNote = null;
-lastWrHdrSig = null;
-lastWrContentSig = null;
-lastWrFormOff = null;
-const dk = workroomDraftKey(item);
-if (wrDraftLoadedKey !== dk) {
-wrDraftLoadedKey = dk;
-wrInput.value = ctx.state.drafts?.get?.(dk) || "";
-}
-renderBotPanel();
-}
-function loadWorkroom(item) {
-if (!item?.uid || !ready()) return;
-if (!hostSupportsBotsWorkroom(ctx, item._hostId)) {
-workroomData = null;
-workroomStatus = "fallback";
-lastWrContentSig = null;
-syncWorkroom();
-return;
-}
-const seq = ++workroomFetchSeq;
-workroomStatus = "loading";
-lastWrContentSig = null;
-syncWorkroom();
-rpcHost(ctx, item._hostId, { action: "bots.item.workroom", item_id: item.uid })
-.then((res) => {
-if (ctx.signal.aborted || seq !== workroomFetchSeq || workroomItemId !== item.uid) return;
-if (res?.item) applyWorkroomItemUpdate(res.item);
-workroomData = res && Object.prototype.hasOwnProperty.call(res, "workroom") ? (res.workroom ?? null) : null;
-workroomStatus = "ok";
-lastWrContentSig = null;
-syncWorkroom();
-})
-.catch(() => {
-if (ctx.signal.aborted || seq !== workroomFetchSeq || workroomItemId !== item.uid) return;
-workroomData = null;
-workroomStatus = "error";
-lastWrContentSig = null;
-syncWorkroom();
-});
-}
-async function runWorkroomAction(cur, fn, toastMsg) {
-if (workroomBusy || !ready() || !cur) return;
-workroomBusy = true;
-syncWorkroom();
+if (panelOpen) renderBotPanel();
 try {
-await fn();
-if (toastMsg) ctx.toast?.(toastMsg);
+const res = await fn();
+if (ctx.signal.aborted) return;
+if (toastMsg) ctx.toast?.(t(toastMsg));
+wrFetchKey = "";
+if (res?.item) {
+applyWorkroomItemUpdate(res.item);
+release();
+}
 await refreshHost(ctx, cur._hostId).catch(() => {});
 ctx.syncTabBar?.();
 await load(true);
 } finally {
-workroomBusy = false;
-if (!ctx.signal.aborted && panelOpen && workroomItemId) {
-lastWrContentSig = null;
-syncWorkroom();
+release();
 }
 }
+const updateItem = (cur, patch, toastMsg) =>
+runItemAction(cur, async () => {
+const res = await rpcHost(ctx, cur._hostId, { action: "bots.item.update", item_id: cur.uid, ...patch });
+wrMode = "";
+return res;
+}, toastMsg);
+const finishItem = (cur, note) =>
+runItemAction(cur, async () => {
+const res = await rpcHost(ctx, cur._hostId, { action: "bots.item.update", item_id: cur.uid, status: "done", ...(note ? { comment: note } : {}) });
+if (note) clearItemDraft(cur, note);
+return res;
+}, "Done");
+// Drops the sent text only; anything typed meanwhile stays.
+function clearItemDraft(cur, sent) {
+const open = workroomItemId === cur.uid;
+if (open && wrInput.value.trim() === sent) wrInput.value = "";
+setBotDraft(ctx, itemDraftKey(cur), open ? wrInput.value : "");
+sizeWrInput();
 }
-function submitWorkroomFollowup() {
+function replyToItem(it) {
+if (!chatHandle?.setReplyTarget) return openWorkroom(it);
+ctx.closeSheet?.();
+chatHandle.setReplyTarget({ itemId: it.uid, isBotItem: true, excerpt: it.title || it.description || "" });
+}
+function sizeWrInput() {
+if (!wrInput.style) return;
+wrInput.style.height = "auto";
+const h = wrInput.scrollHeight || 0;
+wrInput.style.height = h > 0 ? `${Math.min(120, Math.max(44, h))}px` : "";
+}
+function setWrMode(mode) {
 const cur = currentWorkroomItem();
-if (!cur || workroomBusy || !ready()) return;
-const textVal = wrInput.value.trim();
-if (!textVal) return;
-const dk = workroomDraftKey(cur);
+wrMode = mode;
+const waiting = mode === "wait";
+if (waiting || mode === "link") {
+wrAuxInput.value = waiting ? String(cur?.waiting_reason || "") : "";
+wrAuxInput.placeholder = waiting ? t("What is it waiting on?") : "https://...";
+wrAuxInput.setAttribute("aria-label", t(waiting ? "Waiting on" : "Link URL"));
+relabel(wrAuxSave, t(waiting ? "Mark waiting" : "Add link"));
+}
+syncWorkroom();
+if (!wrAux.hidden) wrAuxInput.focus?.({ preventScroll: true });
+}
+function saveWrAux() {
+const cur = currentWorkroomItem();
+const raw = wrAuxInput.value.trim();
+if (wrMode === "link") {
+if (!raw) throw Error(t("Enter a link"));
+return runItemAction(cur, async () => {
+const res = await rpcHost(ctx, cur._hostId, { action: "bots.item.link", item_id: cur.uid, link: /^https?:\/\//i.test(raw) ? { url: raw } : { file: raw } });
+wrMode = "";
+return res;
+}, "Link added");
+}
+if (!raw || /[\r\n]/.test(raw) || [...raw].length > 200) throw Error(t("Waiting reason must be a single line (max 200 chars)"));
+return updateItem(cur, { status: "waiting", waiting_reason: raw }, "Marked waiting");
+}
+function resetWorkroom(item) {
+wrVoice?.cleanup?.();
+wrVoice?.el?.remove?.();
+wrVoice = null;
+workroomItemId = item?.uid || null;
+workroomItemSnapshot = item || null;
+workroomTab = "chat";
+workroomData = workroomDeliveryNote = wrPending = wrChoices = null;
+workroomStatus = "idle";
+workroomStopConfirm = wrShowAll = false;
+wrFetchKey = wrMode = "";
+openFolds.clear();
+wrFiles.clear();
+wrSigs.clear();
+}
+function closeWorkroomView() {
+const from = workroomItemId;
+resetWorkroom(null);
+wrWrap.hidden = true;
+panelBody.hidden = false;
+panelHeaderRow.hidden = false;
+lastPanelSig = null;
+if (!from || !panelOpen) return;
+panelBody.scrollTop = savedPanelScrollTop;
+[...cardMap.values()].find((c) => c.current.uid === from)?.open.focus?.({ preventScroll: true });
+}
+function openWorkroom(item) {
+if (!item?.uid) return;
+resetWorkroom(item);
+wrInput.value = ctx.state.drafts?.get?.(itemDraftKey(item)) || "";
+wrVoice = M.voice?.attach?.(wrInput, wrForm, {
+ctx,
+targetKind: "item",
+targetId: () => item.uid,
+hostId: () => item._hostId || ctx.activeHostId?.(),
+rpc: (req) => rpcHost(ctx, item._hostId, req),
+beforeNode: wrSendBtn,
+}) || null;
+renderBotPanel();
+wrScroll.scrollTop = 0;
+sizeWrInput();
+wrTitleEl.focus?.({ preventScroll: true });
+}
+const workerSig = (cur) => {
+const w = itemWorker(ctx, cur);
+return w ? `${w.id}:${w.status}:${w.live?.state || ""}` : "";
+};
+const roomKey = (cur, worker) => `${cur.uid}|${cur.updated_at_ms || ""}|${cur.status}|${worker}`;
+function loadWorkroom(cur) {
+const worker = workerSig(cur);
+const seq = ++workroomFetchSeq;
+wrFetchKey = roomKey(cur, worker);
+wrFetchedAt = Date.now();
 if (!hostSupportsBotsWorkroom(ctx, cur._hostId)) {
-return runWorkroomAction(cur, async () => {
-if (cur.status === "needs_you") {
-await rpcHost(ctx, cur._hostId, { action: "bots.item.answer", item_id: cur.uid, answer_text: textVal });
-} else {
-await rpcHost(ctx, cur._hostId, { action: "bots.item.update", item_id: cur.uid, comment: textVal });
-}
-wrInput.value = "";
-deleteBotDraft(ctx, dk);
-workroomDeliveryNote = { tone: "delivered", text: t("Answer sent") };
-}, t("Answer sent"));
-}
-return runWorkroomAction(cur, async () => {
-const res = await rpcHost(ctx, cur._hostId, {
-action: "bots.item.followup",
-item_id: cur.uid,
-text: textVal,
-request_id: newWrRequestId(),
-});
-if (res?.item) applyWorkroomItemUpdate(res.item);
-const delivery = String(res?.delivery || "delivered").toLowerCase();
-const routed = res?.routed_to ? String(res.routed_to) : "";
-const reason = res?.reason ? String(res.reason) : "";
-if (delivery === "rejected") {
-const msg = reason ? t("Rejected: {0}", reason) : t("Rejected");
-workroomDeliveryNote = { tone: "rejected", text: msg };
-ctx.toast?.(msg);
+workroomStatus = "fallback";
 return;
 }
+workroomStatus = "loading";
+const settle = (status, res) => {
+if (ctx.signal.aborted || seq !== workroomFetchSeq || workroomItemId !== cur.uid) return;
+workroomStatus = status;
+if (status === "ok") {
+workroomData = res?.workroom || null;
+applyWorkroomItemUpdate(res?.item);
+wrFetchKey = roomKey(currentWorkroomItem(), worker);
+}
+syncWorkroom();
+};
+rpcHost(ctx, cur._hostId, { action: "bots.item.workroom", item_id: cur.uid }).then((res) => settle("ok", res), () => settle("error"));
+}
+async function submitWorkroomFollowup() {
+const cur = currentWorkroomItem();
+const text = wrInput.value.trim();
+if (!cur || !text || itemBusy.has(cur.uid) || !ready()) return;
+const asking = cur.status === "needs_you";
+const answer = asking ? buildFreeTextAnswerPayload(cur, text) : null;
+const modern = hostSupportsBotsWorkroom(ctx, cur._hostId);
+// Only an answer can say which of several open questions it is for.
+const req = asking && (answer.decision_id || !modern)
+? { action: "bots.item.answer", ...answer }
+: modern
+? { action: "bots.item.followup", text, request_id: newWrRequestId() }
+: { action: "bots.item.update", comment: text };
+const giveBack = () => {
+wrPending = null;
+if (workroomItemId !== cur.uid) return;
+wrInput.value = [text, wrInput.value.trim()].filter(Boolean).join("\n");
+setBotDraft(ctx, itemDraftKey(cur), wrInput.value);
+sizeWrInput();
+syncWorkroom();
+};
+wrVoice?.onSend?.(text);
+wrPending = text;
 wrInput.value = "";
-deleteBotDraft(ctx, dk);
-if (delivery === "queued") {
-const msg = routed ? t("Queued for {0}", routed) : t("Queued");
-workroomDeliveryNote = { tone: "queued", text: msg };
-ctx.toast?.(msg);
-} else {
-const msg = routed ? t("Delivered to {0}", routed) : t("Delivered");
-workroomDeliveryNote = { tone: "delivered", text: msg };
-ctx.toast?.(msg);
+sizeWrInput();
+try {
+await runItemAction(cur, async () => {
+const res = await rpcHost(ctx, cur._hostId, { ...req, item_id: cur.uid });
+if (res?.delivery === "rejected") giveBack();
+else {
+wrPending = null;
+clearItemDraft(cur, text);
 }
+workroomDeliveryNote = deliveryNote(req.action, res);
+return res;
 });
+} catch (e) {
+giveBack();
+throw e;
 }
-function stopWorkroomWorker(cur) {
-if (!cur || workroomBusy || !ready()) return;
-return runWorkroomAction(cur, async () => {
-const res = await rpcHost(ctx, cur._hostId, {
-action: "bots.item.stop_worker",
-item_id: cur.uid,
-request_id: newWrRequestId(),
-});
+}
+const WORKROOM_REASONS = [
+[/paused/i, "The bot is paused. Resume it, then send again."],
+[/waiting for approval/i, "The worker is waiting for approval and will read this afterwards."],
+[/multiple worker/i, "Several workers are linked, so the bot will pass this on."],
+[/already settled/i, "The worker has finished, so the bot will pick this up."],
+[/borrowed/i, "This worker runs in your own session. Open the session to stop it."],
+[/not active|no (?:active )?worker|not found/i, "The worker is no longer running."],
+];
+const workroomReason = (raw) => {
+const hit = raw && WORKROOM_REASONS.find(([re]) => re.test(raw));
+return hit ? t(hit[1]) : raw ? safeMsg(raw, t) : "";
+};
+function deliveryNote(action, res) {
+if (action !== "bots.item.followup") return { tone: "delivered", text: t(action === "bots.item.answer" ? "Answer sent" : "Delivered") };
+const tone = ["queued", "rejected"].includes(res?.delivery) ? res.delivery : "delivered";
+const why = workroomReason(res?.reason);
+if (tone === "rejected") return { tone, text: why || t("Rejected") };
+const to = res?.routed_to === "worker_session" ? workroomData?.worker_name || t("Worker") : bot?.name;
+const queued = tone === "queued";
+const head = to ? t(queued ? "Queued for {0}" : "Delivered to {0}", to) : t(queued ? "Queued" : "Delivered");
+return { tone, text: [head, why].filter(Boolean).join(". ") };
+}
+const stopWorkroomWorker = (cur) =>
+runItemAction(cur, async () => {
+const res = await rpcHost(ctx, cur._hostId, { action: "bots.item.stop_worker", item_id: cur.uid, request_id: newWrRequestId() });
 workroomStopConfirm = false;
-if (res?.item) applyWorkroomItemUpdate(res.item);
-if (res?.stopped === true) {
-ctx.toast?.(t("Session stopped"));
-workroomDeliveryNote = { tone: "delivered", text: t("Session stopped") };
-} else {
-const msg = res?.reason ? String(res.reason) : t("Could not stop worker");
-ctx.toast?.(msg);
-workroomDeliveryNote = { tone: "rejected", text: msg };
-}
-loadWorkroom(currentWorkroomItem() || cur);
+workroomDeliveryNote = res?.stopped === true
+? { tone: "delivered", text: t("Session stopped") }
+: { tone: "rejected", text: workroomReason(res?.reason) || t("Could not stop worker") };
+return res;
 });
+// Rebuilds only what changed, so focus, open folds and scroll survive refreshes.
+function repaint(node, sigParts, build) {
+const sig = JSON.stringify(sigParts);
+if (wrSigs.get(node) === sig) return;
+wrSigs.set(node, sig);
+sync(node, build());
 }
-function renderWorkroomDiffBody(cur, off) {
-const nodes = [];
-if (workroomStatus === "loading") {
-nodes.push(el("p", t("Loading…"), "muted"));
-return nodes;
+const openItemImage = (cur) => (path, name) =>
+M.openImageViewer?.({ path, name, hostId: cur._hostId, rpc: (req) => rpcHost(ctx, cur._hostId, req) });
+function foldText(cur, key, text, cls, rich, whole) {
+const box = el("div", rich ? undefined : text, `${cls} bot-fold`);
+if (rich) box.append(typeof M.chat?.renderRichText === "function"
+? M.chat.renderRichText(el, text, { t, preserveLineBreaks: true, onImageChip: openItemImage(cur) })
+: el("p", text));
+if (whole || (text.length <= 160 && text.split("\n").length <= 3)) return [box];
+const more = button("", () => {
+if (!openFolds.delete(key)) openFolds.add(key);
+paint();
+}, "text-button bot-fold-btn");
+const paint = () => {
+const open = openFolds.has(key);
+box.classList.toggle("is-folded", !open);
+relabel(more, t(open ? "Show less" : "Show more"));
+more.setAttribute("aria-expanded", String(open));
+};
+paint();
+return [box, more];
 }
-if (workroomStatus === "ok" && workroomData) {
-const w = workroomData;
-const metaParts = [];
-if (w.worker_name) metaParts.push(`${t("Worker")}: ${w.worker_name}${w.worker_state ? ` (${w.worker_state})` : ""}`);
-if (w.branch) metaParts.push(`${t("Branch")}: ${w.branch}`);
-if (w.cwd) metaParts.push(w.cwd);
-if (w.paused) metaParts.push(t("Paused"));
-if (metaParts.length) nodes.push(el("p", metaParts.join(" · "), "bot-wr-meta"));
-const totalAdd = Number(w.total_added || 0);
-const totalRem = Number(w.total_removed || 0);
-const changed = Array.isArray(w.changed_files) ? w.changed_files : [];
-if (changed.length || totalAdd || totalRem) {
-const box = el("div", undefined, "bot-wr-files");
-const sumLine = el("div", `+${totalAdd} -${totalRem}`);
-box.append(sumLine);
-changed.forEach((f) => {
-const row = el("div", `${f.status ? `${f.status} ` : ""}${f.path || ""} (+${Number(f.added || 0)} -${Number(f.removed || 0)})`);
-box.append(row);
-});
+function decisionSig(cur) {
+const w = waitingQuestion(cur);
+if (!w) return bodySig(latestBotContext(cur)?.text || cur.description);
+return [w.event.id, w.answered, w.decisions.map((d, i) => [
+d.question, d.multi, d.recommended, d.options,
+[...(multiPicks.get(`${cur._hostId || "local"}:${cur.uid}:${w.event.id}:${i}`) || [])],
+])];
+}
+const gateText = (cur) => {
+const said = latestBotContext(cur);
+return said && !isOwnerActor(said.event?.actor) ? cleanLegacyWorkerContext(said.text, t) : "";
+};
+function renderGate(cur, off, text) {
+const open = waitingQuestion(cur);
+// Kept while the question is the same, so a new bot message never interrupts typing.
+const sig = JSON.stringify([off, decisionSig(cur)]);
+if (wrChoices?.sig !== sig) wrChoices = { sig, nodes: buildDecisionNodes(ctx, t, {
+item: cur, disabled: off, ready, onRerender: syncWorkroom,
+onSubmitAnswer: (payload) => runItemAction(cur, () => rpcHost(ctx, cur._hostId, { action: "bots.item.answer", item_id: cur.uid, ...payload }), "Answer sent"),
+}) };
+const choices = wrChoices.nodes;
+return [
+el("strong", t("Needs you")),
+...(text && !open?.decisions.some((d) => String(d.question).trim() === text) ? foldText(cur, "gate", text, "bot-item-context-text", true, !choices.length) : []),
+...(choices.length ? choices : [el("p", t("Review this update, then mark it done or reply with what to change."), "bot-plain-confirm-hint")]),
+];
+}
+// The snapshot fills this in at once; the workroom reply adds the rest.
+function roomWorker(cur) {
+const d = itemWorker(ctx, cur);
+return d || workroomData
+? { ...(d && { dispatch_id: d.id, worker_name: d.worker_name, worker_state: d.status, started_at_ms: d.started_at_ms, ended_at_ms: d.ended_at_ms, worker_summary: d.summary, session_id: d.live && d.session_id }), ...workroomData }
+: null;
+}
+const spanText = (from, to) => (from ? M.formatAge?.(to ? Date.now() - Math.max(60000, to - from) : Number(from), t) || "" : "");
+function heroRows(cur, w, step) {
+const count = itemWorkerIds(cur).length;
+return [
+[cur.status === "canceled" ? "Canceled" : "Done", isClosedItem(cur) && cur.close_note],
+["Done means", cur.done_means],
+["Waiting on", [cur.waiting_reason, cur.waiting_reason && spanText(cur.waiting_since_ms)].filter(Boolean).join(" · ")],
+["Worker", w?.worker_name && [w.worker_name, workerStateLabel(w.worker_state, t), spanText(w.started_at_ms, w.ended_at_ms), count > 1 && t("Workers {0}", count)].filter(Boolean).join(" · ")],
+["Current step", step],
+["Branch", w?.branch],
+].filter(([, v]) => v);
+}
+function renderHero(cur, rows, age) {
+const head = el("div", undefined, "bot-title-line");
+head.append(el("span", statusLabel(cur.status, t), `bot-status-pill ${statusTone(cur.status)}`));
+if (bot?.paused) head.append(el("span", t("Paused"), "bot-status-pill"));
+if (isActivelySnoozed(cur)) head.append(el("span", t("Snoozed"), "bot-status-pill"));
+head.append(el("small", age, "muted"));
+const nodes = [head, el("h3", cleanLegacyWorkerTitle(cur.title || ""), "bot-wr-name")];
+if (cur.description) nodes.push(...foldText(cur, "goal", cur.description, "bot-item-desc", true));
+if (rows.length) {
+const dl = el("dl");
+for (const [label, value] of rows) {
+const row = el("div");
+row.append(el("dt", t(label)), el("dd", value));
+dl.append(row);
+}
+nodes.push(dl);
+}
+const chips = (cur.links || []).map((l) => formatItemLinkNode(ctx, t, l, rows.some(([label]) => label === "Worker"), openItemImage(cur))).filter(Boolean);
+if (chips.length) {
+const box = el("div", undefined, "bot-item-links");
+box.append(...chips);
 nodes.push(box);
 }
-if (w.can_stop === true) {
-if (workroomStopConfirm) {
-const cRow = el("div", undefined, "bot-wr-stop-confirm");
-cRow.append(el("span", t("Stop this running worker?")));
-const yesBtn = button(t("Confirm stop"), () => stopWorkroomWorker(cur), "primary small danger bot-wr-stop-confirm-btn");
-const noBtn = button(t("Cancel"), () => { workroomStopConfirm = false; lastWrContentSig = null; syncWorkroom(); }, "ghost small bot-wr-stop-cancel-btn");
-yesBtn.disabled = off;
-noBtn.disabled = off;
-cRow.append(yesBtn, noBtn);
-nodes.push(cRow);
-} else {
-const stopBtn = button(t("Stop work"), () => { workroomStopConfirm = true; lastWrContentSig = null; syncWorkroom(); }, "secondary small danger bot-wr-stop");
-stopBtn.disabled = off;
-nodes.push(stopBtn);
-}
-}
 return nodes;
 }
-if (workroomStatus === "ok" && workroomData === null) {
-nodes.push(el("p", t("No active workroom session"), "muted"));
+function itemStory(cur, w, step) {
+const story = [];
+const workers = new Map();
+const hiddenWait = activeWaitEventId(cur);
+for (const ev of cur.events || []) {
+if (hiddenWait !== null && ev.id === hiddenWait) continue;
+const at = Number(ev.created_at_ms || 0);
+const report = workerReport(ev);
+if (report) {
+// Settling is logged when the item is next opened, so an earlier line keeps its time.
+const known = workers.get(report.id);
+if (known) Object.assign(known, { state: report.state, text: report.text || known.text });
+else {
+const entry = { kind: "worker", key: `w${report.id}`, at, ...report };
+workers.set(report.id, entry);
+story.push(entry);
 }
-const meta = el("div", undefined, "bot-wr-meta-card");
-if (cur.description) meta.append(el("p", cur.description, "bot-item-desc muted"));
-if (cur.done_means) meta.append(el("p", `${t("Done means")}: ${cur.done_means}`, "bot-item-done muted"));
-if (cur.waiting_reason) meta.append(el("p", `${t("Waiting on")}: ${cur.waiting_reason}`, "bot-item-wait-line"));
-const links = (cur.links || []).map((l) => formatItemLinkNode(el, l, t, false)).filter(Boolean);
-if (links.length) { const lw = el("div", undefined, "bot-item-links"); lw.append(...links); meta.append(lw); }
-nodes.push(meta);
+} else if (!ev.kind || ev.kind === "commented") {
+story.push({ kind: isOwnerActor(ev.actor) ? "mine" : "bot", key: `e${ev.id}`, at, name: eventActorName(ev, bot ? [bot] : [], t, cur._hostId), text: formatEventText(ev, t) });
+} else story.push({ kind: "note", at, text: formatEventText(ev, t) });
+}
+const latest = w?.dispatch_id && workers.get(w.dispatch_id);
+if (latest) Object.assign(latest, { at: w.ended_at_ms || latest.at, text: w.worker_summary || latest.text });
+else if (w?.worker_summary && w.worker_state !== "active") story.push({ kind: "worker", key: "last", at: w.ended_at_ms || 0, name: w.worker_name, state: w.worker_state, text: w.worker_summary });
+story.sort((a, b) => a.at - b.at);
+if (w?.worker_state === "active") story.push({ kind: "worker", key: "now", name: w.worker_name, state: "active", text: step });
+if (wrPending) story.push({ kind: "mine", key: "pending", name: t("You"), pending: true, text: wrPending });
+return story;
+}
+function storyNode(cur, e) {
+const time = e.pending ? t("Sending…") : e.at ? formatTimestamp(e.at, t) : "";
+if (e.kind === "note") {
+const row = el("p", undefined, "bot-story-note");
+row.append(el("span", e.text), el("span", time));
+return row;
+}
+const card = el("article", undefined, `bot-timeline-item${e.kind === "mine" ? " mine" : ""}`);
+const head = el("div", undefined, "bot-timeline-head");
+head.append(el("strong", e.kind === "worker" ? `${t("Worker")} ${e.name}` : e.name));
+if (e.kind === "worker") head.append(el("span", workerStateLabel(e.state, t), `bot-status-pill ${statusTone(e.state === "active" ? "working" : e.state === "failed" ? "error" : "done")}`));
+head.append(el("span", time));
+card.append(head);
+if (e.text) card.append(...foldText(cur, e.key, e.text, "bot-timeline-body", e.kind !== "mine"));
+return card;
+}
+function renderStory(cur, story) {
+const from = wrShowAll ? 0 : Math.max(0, story.length - 8);
+const nodes = story.slice(from).map((e) => storyNode(cur, e));
+if (from) nodes.unshift(button(t("Show {0} earlier", from), () => { wrShowAll = true; syncWorkroom(); }, "text-button"));
+return nodes.length ? nodes : [el("p", t("No activity yet."), "muted")];
+}
+async function loadFileDiff(cur, row) {
+const { file, body } = row;
+const say = (text, cls = "muted") => el("p", t(text), cls);
+const stale = () => ctx.signal.aborted || wrFiles.get(file.path) !== row;
+row.sig = `${file.added}:${file.removed}`;
+if (!body.children.length) body.append(say("Loading…", "muted bot-late"));
+try {
+const res = await rpcHost(ctx, cur._hostId, { action: "bots.item.workroom.diff", item_id: cur.uid, path: file.path });
+if (stale()) return;
+const patch = String(res?.patch || "").replace(/\n$/, "");
+if (!patch) {
+body.replaceChildren(say(res?.diff_status ? "No current diff for this file." : res?.truncated ? "Diff is too large to display on mobile (128 KB limit). Open this file on desktop to view the full diff." : "No textual diff."));
+return;
+}
+const pre = el("pre", undefined, "git-patch");
+const box = el("div", undefined, "bot-wr-patch");
+box.append(pre);
+body.replaceChildren(box, ...(res.truncated ? [say("This diff is long, so only the first part is shown.")] : []));
+// The row names the file, so start at the first change.
+M.renderDiffLines(pre, patch.replace(/^(?!@@)[\s\S]*?\n(?=@@)/, ""), { el, signal: ctx.signal, isCurrent: () => !stale() });
+} catch {
+if (!stale()) body.replaceChildren(say("Diff could not be loaded."), button(t("Retry"), () => loadFileDiff(cur, row), "secondary small"));
+}
+}
+function deltaNode(added, removed) {
+const box = el("span", undefined, "bot-wr-delta");
+box.append(el("span", `+${Number(added || 0)} `, "diff-add"), el("span", `-${Number(removed || 0)}`, "diff-del"));
+return box;
+}
+function fileNode(cur, file) {
+const isNew = file.status === "??";
+let row = wrFiles.get(file.path);
+if (!row) {
+const canOpen = roomCaps(cur).bots_workroom_diff === true;
+const root = el(canOpen ? "details" : "div", undefined, "bot-wr-file");
+row = { root, head: el(canOpen ? "summary" : "div", undefined, "bot-wr-file-head"), body: el("div") };
+root.append(row.head, row.body);
+if (canOpen) root.addEventListener("toggle", () => root.open && loadFileDiff(cur, row));
+wrFiles.set(file.path, row);
+}
+row.file = file;
+const cut = String(file.path || "").lastIndexOf("/") + 1;
+const name = el("span", undefined, "bot-wr-file-name");
+name.append(el("strong", file.path.slice(cut)), el("small", file.path.slice(0, cut)));
+row.head.replaceChildren(name, isNew ? el("span", t("New file"), "muted") : deltaNode(file.added, file.removed), ...(row.root.open === undefined ? [] : [ctx.icon("chevronDown")]));
+if (row.root.open && row.sig !== `${file.added}:${file.removed}`) loadFileDiff(cur, row);
+return row.root;
+}
+const roomCaps = (cur) => resolveHostConn(ctx, cur._hostId)?.snapshot?.capabilities || (!cur._hostId && ctx.state?.snapshot?.capabilities) || {};
+function renderChanges(cur, w, off) {
+const nodes = [];
+const say = (text, cls = "muted") => nodes.push(el("p", t(text), cls));
+if (workroomStatus === "error") {
+say("Diff could not be loaded.");
+nodes.push(button(t("Retry"), () => { loadWorkroom(cur); syncWorkroom(); }, "secondary small"));
+} else if (workroomStatus === "fallback") say("Update the desktop for mobile workflows");
+else if (!workroomData) say(workroomStatus === "ok" ? "No active workroom session" : "Loading…", workroomStatus === "ok" ? "muted" : "muted bot-late");
+if (workroomData) {
+const files = workroomData.changed_files || [];
+const sum = el("div", undefined, "bot-title-line");
+sum.append(el("strong", t("Changed {0} files", files.length)), deltaNode(workroomData.total_added, workroomData.total_removed));
+nodes.push(sum, ...files.map((f) => fileNode(cur, f)));
+if (files.length >= 50) say("Some changed files are omitted. Open Krill desktop to see all changes.");
+if (workroomData.cwd) nodes.push(el("p", workroomData.cwd, "bot-wr-path muted"));
+}
+const row = el("div", undefined, "bot-item-controls");
+const act = (label, fn, cls, glyph) => {
+const b = button(t(label), fn, cls, glyph);
+b.disabled = off;
+row.append(b);
+};
+// The question pushes the buttons down: keep them above the dock, and keyboard focus on the safe one.
+const confirmStop = (on) => () => {
+const focused = wrChanges.contains(document.activeElement);
+workroomStopConfirm = on;
+syncWorkroom();
+wrScroll.scrollTop = wrScroll.scrollHeight || 0;
+if (focused) wrChanges.querySelector(on ? ".bot-wr-stop-cancel-btn" : ".bot-wr-stop")?.focus?.({ preventScroll: true });
+};
+if (workroomData?.can_stop && workroomStopConfirm) {
+nodes.push(el("p", t("Stop this running worker?"), "bot-wr-stop-ask"));
+act("Confirm stop", () => stopWorkroomWorker(cur), "primary small danger bot-wr-stop-confirm-btn");
+act("Cancel", confirmStop(false), "secondary small bot-wr-stop-cancel-btn");
+} else {
+if (w?.session_id) act("Open session", () => openBotTerminalSession(ctx, t, w.session_id, cur._hostId), "secondary small", "terminal");
+if (workroomData?.can_stop) act("Stop work", confirmStop(true), "secondary small danger bot-wr-stop");
+}
+if (row.children.length) nodes.push(row);
 return nodes;
 }
 function syncWorkroom() {
@@ -9007,63 +8468,53 @@ if (!cur) {
 closeWorkroomView();
 return;
 }
-panelHeaderRow.hidden = true;
-panelBody.hidden = true;
+if (ready() && workroomStatus !== "loading" && roomKey(cur, workerSig(cur)) !== wrFetchKey && (!wrFetchKey || Date.now() - wrFetchedAt > 3000)) loadWorkroom(cur);
+panelHeaderRow.hidden = panelBody.hidden = true;
 wrWrap.hidden = false;
-const off = workroomBusy || !ready();
-const hdrSig = JSON.stringify([cur.uid, cur.title || "", cur.status || "", workroomTab]);
-if (hdrSig !== lastWrHdrSig) {
-lastWrHdrSig = hdrSig;
-wrTitleEl.textContent = cleanLegacyWorkerTitle(cur.title || "");
-wrStatusPill.textContent = statusLabel(cur.status, t);
-wrStatusPill.className = `bot-status-pill ${statusTone(cur.status)}`;
+const off = itemBusy.has(cur.uid) || !ready();
+const asking = cur.status === "needs_you";
+const closed = isClosedItem(cur);
+const w = roomWorker(cur);
+const step = workerStep(ctx, t, cur, workroomData);
+wrTitleEl.textContent = cur.number ? t("Item #{0}", cur.number) : t("Item details");
+wrGate.hidden = !asking;
+const said = asking && gateText(cur);
+repaint(wrGate, [asking, off, asking && decisionSig(cur), said], () => (asking ? renderGate(cur, off, said) : []));
+const rows = heroRows(cur, w, step);
+const age = M.formatAge?.(Number(cur.closed_at_ms || cur.last_activity_at_ms || cur.updated_at_ms), t) || "";
+repaint(wrHero, [cur.status, cur.title, cur.description, cur.links, rows, age, bot?.paused, isActivelySnoozed(cur)], () => renderHero(cur, rows, age));
+const changed = workroomData?.changed_files?.length;
 for (const [id, tb] of wrTabButtons) {
-const activeTab = workroomTab === id;
-tb.className = `bot-seg-tab${activeTab ? " active" : ""}`;
-tb.setAttribute("aria-selected", String(activeTab));
+const on = workroomTab === id;
+tb.className = `bot-seg-tab${on ? " active" : ""}`;
+tb.setAttribute("aria-selected", String(on));
+if (id === "diff") tb.replaceChildren(el("span", t("Changes & session")), ...(changed ? [el("small", ` ${changed}`, "muted")] : []));
 }
-}
-const formOff = !ready();
-if (formOff !== lastWrFormOff || wrSendBtn.disabled !== off) {
-lastWrFormOff = formOff;
-wrInput.disabled = formOff;
-wrSendBtn.disabled = off;
-}
-wrForm.hidden = workroomTab !== "chat";
-wrChatBody.hidden = workroomTab !== "chat";
-wrDiffBody.hidden = workroomTab !== "diff";
-const contentSig = JSON.stringify([
-workroomTab,
-workroomStatus,
-workroomBusy ? 1 : 0,
-workroomStopConfirm ? 1 : 0,
-ready() ? 1 : 0,
-workroomDeliveryNote,
-workroomItemSig(cur),
-workroomTab === "diff" ? workroomData : null,
-]);
-if (contentSig === lastWrContentSig) return;
-lastWrContentSig = contentSig;
+wrTimeline.hidden = workroomTab !== "chat";
+wrChanges.hidden = workroomTab !== "diff";
 if (workroomTab === "chat") {
-const nodes = [];
-const decNodes = buildDecisionNodes(ctx, t, {
-item: cur, disabled: off, ready,
-onRerender: () => { lastWrContentSig = null; syncWorkroom(); },
-onSubmitAnswer: (payload) => runWorkroomAction(cur, () => rpcHost(ctx, cur._hostId, { action: "bots.item.answer", item_id: cur.uid, ...payload }), t("Answer sent")),
-});
-if (decNodes.length) {
-const dWrap = el("div", undefined, "bot-item-decisions");
-dWrap.append(...decNodes);
-nodes.push(dWrap);
-}
-if (workroomDeliveryNote?.text) {
-nodes.push(el("p", workroomDeliveryNote.text, `bot-wr-note is-${workroomDeliveryNote.tone || "delivered"}`));
-}
-nodes.push(renderItemTimeline(el, cur, bot ? [bot] : [], t));
-sync(wrChatBody, nodes);
-} else {
-sync(wrDiffBody, renderWorkroomDiffBody(cur, off));
-}
+const story = itemStory(cur, w, step);
+repaint(wrTimeline, [story, wrShowAll], () => renderStory(cur, story));
+} else repaint(wrChanges, [workroomStatus, workroomData, w?.session_id, workroomStopConfirm, off], () => renderChanges(cur, w, off));
+wrNote.hidden = !workroomDeliveryNote;
+wrNote.textContent = workroomDeliveryNote?.text || "";
+wrNote.className = `bot-wr-note is-${workroomDeliveryNote?.tone || "none"}`;
+wrActions.hidden = Boolean(wrMode);
+wrMore.hidden = wrMode !== "more";
+wrAux.hidden = wrMode !== "wait" && wrMode !== "link";
+wrDoneBtn.hidden = closed;
+wrDoneBtn.className = `${asking && !wrGate.querySelector(".bot-decision-box") ? "primary" : "secondary"} small`;
+wrReopenBtn.hidden = !closed;
+wrWaitBtn.hidden = closed || asking;
+wrSnoozeBtn.hidden = wrCancelBtn.hidden = closed;
+relabel(wrSnoozeBtn, t(isActivelySnoozed(cur) ? "Unsnooze" : "Snooze 4h"));
+relabel(wrWaitBtn, t(cur.status === "waiting" ? "Waiting on" : "Mark waiting"));
+for (const b of [wrDoneBtn, wrReopenBtn, wrWaitBtn, wrSnoozeBtn, wrLinkBtn, wrCancelBtn, wrAuxSave, wrSendBtn]) b.disabled = off;
+const hint = t(asking ? "Type your answer…" : "Follow up in this workroom…");
+wrInput.placeholder = hint;
+wrInput.setAttribute("aria-label", hint);
+wrInput.disabled = !ready();
+wrVoice?.setDisabled?.(off);
 }
 function renderBotPanel() {
 if (!panelOpen) return;
@@ -9110,10 +8561,10 @@ focusPendingRouteItem();
 }
 function focusPendingRouteItem() {
 if (!pendingScrollItemUid || !panelOpen || panelTab !== "items") return false;
-const hit = cardMap.get(pendingScrollItemUid) || [...cardMap.values()].find((e) => e.current?.uid === pendingScrollItemUid);
-if (hit?.card) {
+const hit = items.find((it) => it.uid === pendingScrollItemUid);
+if (hit) {
 pendingScrollItemUid = null;
-hit.card.scrollIntoView?.({ block: "nearest" });
+openWorkroom(hit);
 return true;
 }
 if (loaded && !loading && !includeClosed && !triedClosedForRouteItem && ready()) {
@@ -9149,9 +8600,12 @@ panelBody.scrollLeft = 0;
 });
 }
 }
+// Ages keep moving while nothing else changes.
+const tick = setInterval(() => { if (!globalThis.document?.hidden) renderBotPanel(); }, 30000);
 sheetSignal?.addEventListener?.(
 "abort",
 () => {
+clearInterval(tick);
 panelOpen = false;
 closeWorkroomView();
 panelBtn.classList.toggle("active", false);
@@ -9168,11 +8622,78 @@ const busyMcpTools = new Set();
 let lastPanelTab = null;
 let lastPanelSig = null;
 let pauseBusy = false;
+// One tap opens the item; nothing in the list asks for typing.
+function itemCard(key, item) {
+let c = cardMap.get(key);
+if (!c) {
+c = { card: el("article"), title: el("strong", undefined, "bot-item-title"), line: el("span", undefined, "bot-item-line"), pill: el("span"), info: el("span") };
+const self = c;
+c.card.dataset.item = item.uid;
+c.open = button("", () => openWorkroom(self.current), "bot-workroom-open-btn");
+const meta = el("span", undefined, "bot-item-meta");
+meta.append(c.pill, c.info);
+c.open.append(c.title, c.line, meta);
+c.reply = button(t("Reply"), () => replyToItem(self.current), "icon-button bot-item-reply-btn", "reply");
+c.done = button(t("Done"), () => finishItem(self.current), "icon-button", "check");
+const quick = el("div", undefined, "bot-item-quick");
+quick.append(c.reply, c.done);
+c.card.append(c.open, quick);
+bindSwipeReply(c.card, () => replyToItem(self.current));
+cardMap.set(key, c);
+}
+c.current = item;
+const worker = itemWorker(ctx, item);
+const title = cleanLegacyWorkerTitle(item.title || "");
+const line = itemSummary(ctx, t, item);
+const status = statusLabel(item.status, t);
+const links = (item.links || []).filter((l) => !l?.dispatch).length;
+const workers = itemWorkerIds(item).length;
+const since = worker?.live && item.status === "working" ? worker.started_at_ms : item.status === "waiting" && item.waiting_since_ms || item.closed_at_ms || item.last_activity_at_ms || item.updated_at_ms;
+c.card.className = `bot-item-card${item.status === "needs_you" ? " waiting" : item.status === "waiting" ? " item-waiting" : ""}`;
+c.title.textContent = title;
+c.line.textContent = line;
+c.line.hidden = !line || line === title;
+c.pill.textContent = status;
+c.pill.className = `bot-status-pill ${statusTone(item.status)}`;
+c.info.textContent = [
+isActivelySnoozed(item) && t("Snoozed"),
+M.formatAge?.(Number(since), t),
+links && t("Links {0}", links),
+workers && t("Workers {0}", workers),
+].filter(Boolean).join(" · ");
+c.open.setAttribute("aria-label", [title, status, line].filter(Boolean).join(", "));
+c.done.hidden = isClosedItem(item);
+c.reply.disabled = c.done.disabled = itemBusy.has(item.uid) || !ready();
+return c.card;
+}
+function renderItems() {
+const grouped = itemStatusFilter === "all";
+const shown = items
+.filter((it) => grouped || itemGroup(it.status) === itemStatusFilter)
+.sort((a, b) => (ITEM_STATUS_RANK[a?.status] ?? 3) - (ITEM_STATUS_RANK[b?.status] ?? 3));
+const nodes = [];
+const keys = new Set();
+let group = null;
+for (const it of shown) {
+const g = itemGroup(it.status);
+if (grouped && g !== group) {
+group = g;
+const { head, count } = itemGroupHeads.get(g);
+// Later pages can add to a group, so a partial count says so.
+count.textContent = `${shown.filter((x) => itemGroup(x.status) === g).length}${itemsCursor ? "+" : ""}`;
+nodes.push(head);
+}
+const key = it._hostId ? `${it._hostId}:${it.uid}` : it.uid;
+keys.add(key);
+nodes.push(itemCard(key, it));
+}
+for (const k of [...cardMap.keys()]) if (!keys.has(k)) cardMap.delete(k);
+sync(itemsWrap, nodes.length ? nodes : [el("p", t("No items match this filter."), "empty")]);
+}
 function renderWorkNodes() {
 const nodes = [];
 if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
 if (failure) nodes.push(el("p", failure, "account-error"));
-// Persistent Items section with collapsible summary cards
 addItemBtn.disabled = !ready();
 closedBtn.className = includeClosed ? "filter-chip active" : "filter-chip";
 closedBtn.setAttribute("aria-pressed", String(includeClosed));
@@ -9185,48 +8706,9 @@ b.className = activeFilter ? "filter-chip active" : "filter-chip";
 b.setAttribute("aria-pressed", String(activeFilter));
 b.disabled = !ready() || loading;
 }
-const filteredItems = (
-itemStatusFilter === "all"
-? items.slice()
-: itemStatusFilter === "done"
-? items.filter((it) => it.status === "done" || it.status === "canceled")
-: items.filter((it) => it.status === itemStatusFilter)
-).sort((a, b) => (ITEM_STATUS_RANK[a?.status] ?? 3) - (ITEM_STATUS_RANK[b?.status] ?? 3));
-renderItemsList(ctx, t, {
-items: filteredItems,
-bots: bot ? [bot] : [],
-showBot: false,
-ready,
-onReload: () => load(true),
-cardMap,
-container: itemsWrap,
-collapsible: true,
-expandedIds: expandedItems,
-collapsedIds: collapsedItems,
-onBeforeSubSheet: () => {
-snapshotPanelScroll();
-markItemsOpenedIfNeeded();
-},
-onSubSheet: (sig, shouldReturn) => attachPanelReturn(sig, panelTab, shouldReturn, savedPanelScrollTop),
-onOpenWorkroom: (it) => openWorkroom(it),
-onReplyItem: (it) => {
-ctx.closeSheet?.();
-chatHandle?.setReplyTarget?.({ itemId: it.uid, isBotItem: true, excerpt: it.title || it.description || "" });
-},
-onToggleExpand: (key, autoExpandNeeds) => {
-if (autoExpandNeeds) {
-if (collapsedItems.has(key)) collapsedItems.delete(key);
-else collapsedItems.add(key);
-} else if (expandedItems.has(key)) {
-expandedItems.delete(key);
-} else {
-expandedItems.add(key);
-}
-draw();
-},
-});
+renderItems();
 moreItemsBtn.disabled = Boolean(moreBusy) || !ready();
-sync(itemSec, itemsCursor ? [itemHead, itemStatusTabs, itemFilters, itemsWrap, moreItemsBtn] : [itemHead, itemStatusTabs, itemFilters, itemsWrap]);
+sync(itemSec, [itemStatusTabs, itemFilters, itemsWrap, ...(itemsCursor ? [moreItemsBtn] : [])]);
 nodes.push(itemSec);
 const offerCards = renderOffersCards();
 if (offerCards.length) {
@@ -10485,7 +9967,7 @@ cleanup() {
 clearTimeout(detailSnapRefreshTimer);
 detailSnapRefreshTimer = null;
 panelOpen = false;
-for (const entry of cardMap.values()) entry.cardVoice?.cleanup?.();
+resetWorkroom(null);
 cardMap.clear();
 unmountChat();
 },

@@ -14,9 +14,12 @@
         "updated_at_ms": 2000,
         "events": [
           {
-            "id": "ev-1",
-            "actor": "bot:b-va",
+            "id": 1,
+            "item_uid": "it-work",
+            "kind": "commented",
+            "actor": { "bot": { "bot_id": "b-va" } },
             "text": "Started implementing left-swipe guard",
+            "decisions": [],
             "created_at_ms": 1900
           }
         ]
@@ -45,8 +48,118 @@
         "total_removed": 7,
         "can_stop": true,
         "can_followup": true,
-        "paused": false
+        "paused": false,
+        "worker_summary": null,
+        "session_id": 41,
+        "live_status": "working",
+        "live_status_title": "Guarding swipes inside code blocks",
+        "started_at_ms": 1700000000000,
+        "ended_at_ms": null
       }
+    }
+  },
+  "workroom_settled": {
+    "request": {
+      "action": "bots.item.workroom",
+      "item_id": "it-work"
+    },
+    "response": {
+      "ok": true,
+      "item": {
+        "uid": "it-work",
+        "title": "Fix mobile swipe",
+        "status": "needs_you",
+        "version": 9,
+        "updated_at_ms": 1700000900000,
+        "links": [{ "dispatch": "disp-101" }],
+        "events": [
+          {
+            "id": 1,
+            "item_uid": "it-work",
+            "kind": "commented",
+            "actor": { "bot": { "bot_id": "b-va" } },
+            "text": "Started implementing left-swipe guard",
+            "decisions": [],
+            "created_at_ms": 1700000000000
+          },
+          {
+            "id": 2,
+            "item_uid": "it-work",
+            "kind": "commented",
+            "actor": { "owner": { "device": "mobile" } },
+            "text": "Ignore code blocks",
+            "decisions": [],
+            "created_at_ms": 1700000300000
+          },
+          {
+            "id": 3,
+            "item_uid": "it-work",
+            "kind": "commented",
+            "actor": { "system": { "reason": "workroom-dispatch-settled" } },
+            "text": "[dispatch:disp-101 settled] worker=mobile-swipe-worker status=succeeded cwd=/tmp/krill-swipe branch=worktree/swipe summary=Swipe guard finished",
+            "decisions": [],
+            "created_at_ms": 1700000900000
+          }
+        ]
+      },
+      "workroom": {
+        "dispatch_id": "disp-101",
+        "worker_name": "mobile-swipe-worker",
+        "worker_state": "succeeded",
+        "branch": "worktree/swipe",
+        "cwd": "/tmp/krill-swipe",
+        "changed_files": [
+          {
+            "path": "crates/krilld/src/mobile/assets/screens/chat.js",
+            "status": "M",
+            "added": 18,
+            "removed": 6
+          },
+          {
+            "path": "notes/swipe.md",
+            "status": "??",
+            "added": 0,
+            "removed": 0
+          }
+        ],
+        "total_added": 18,
+        "total_removed": 6,
+        "can_stop": false,
+        "can_followup": true,
+        "paused": false,
+        "worker_summary": "Swipe guard finished.\nCode blocks and tables no longer start a reply.\nA cancelled touch resets the card.\nNode checks pass.",
+        "session_id": null,
+        "live_status": null,
+        "live_status_title": null,
+        "started_at_ms": 1700000000000,
+        "ended_at_ms": 1700000600000
+      }
+    }
+  },
+  "workroom_diff": {
+    "request": {
+      "action": "bots.item.workroom.diff",
+      "item_id": "it-work",
+      "path": "crates/krilld/src/mobile/assets/screens/chat.js"
+    },
+    "response": {
+      "path": "crates/krilld/src/mobile/assets/screens/chat.js",
+      "patch": "diff --git a/crates/krilld/src/mobile/assets/screens/chat.js b/crates/krilld/src/mobile/assets/screens/chat.js\nindex 1111111..2222222 100644\n--- a/crates/krilld/src/mobile/assets/screens/chat.js\n+++ b/crates/krilld/src/mobile/assets/screens/chat.js\n@@ -10,3 +10,4 @@ function bindSwipe(card) {\n const start = touch.clientX;\n-const reply = true;\n+if (inCodeBlock(event.target)) return;\n+const reply = start > 0;\n",
+      "truncated": false,
+      "diff_status": null
+    }
+  },
+  "workroom_diff_none": {
+    "request": {
+      "action": "bots.item.workroom.diff",
+      "item_id": "it-work",
+      "path": "crates/krilld/src/mobile/assets/app.css"
+    },
+    "response": {
+      "path": "crates/krilld/src/mobile/assets/app.css",
+      "patch": "",
+      "truncated": false,
+      "diff_status": "no_current_diff"
     }
   },
   "workroom_null": {
@@ -88,15 +201,21 @@
         "updated_at_ms": 2200,
         "events": [
           {
-            "id": "ev-1",
-            "actor": "bot:b-va",
+            "id": 1,
+            "item_uid": "it-work",
+            "kind": "commented",
+            "actor": { "bot": { "bot_id": "b-va" } },
             "text": "Started implementing left-swipe guard",
+            "decisions": [],
             "created_at_ms": 1900
           },
           {
-            "id": "ev-2",
-            "actor": "owner",
+            "id": 2,
+            "item_uid": "it-work",
+            "kind": "commented",
+            "actor": { "owner": { "device": "mobile" } },
             "text": "Ignore code blocks",
+            "decisions": [],
             "created_at_ms": 2200
           }
         ]
@@ -150,7 +269,7 @@
       "delivery": "rejected",
       "routed_to": null,
       "dispatch_id": "disp-101",
-      "reason": "worker already finished"
+      "reason": "bot is paused"
     }
   },
   "stop_worker_stopped": {

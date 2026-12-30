@@ -1432,6 +1432,7 @@ LONG_RPC_ACTIONS = new Set([
 "bots.item.answer",
 "bots.item.update",
 "bots.item.workroom",
+"bots.item.workroom.diff",
 "bots.item.followup",
 "bots.item.stop_worker",
 "bots.reply",

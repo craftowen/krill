@@ -3407,7 +3407,41 @@ pub struct BotWorkroomFileChange {
     pub removed: u64,
 }
 
+/// Serde adapter for fields added after a struct's postcard layout was frozen: JSON carries the
+/// value, binary formats write zero bytes and read the default back.
+mod json_only {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        T: Serialize,
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            value.serialize(serializer)
+        } else {
+            serializer.serialize_unit()
+        }
+    }
+
+    pub(super) fn deserialize<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+    where
+        T: Deserialize<'de> + Default,
+        D: Deserializer<'de>,
+    {
+        if deserializer.is_human_readable() {
+            T::deserialize(deserializer)
+        } else {
+            <()>::deserialize(deserializer).map(|()| T::default())
+        }
+    }
+}
+
 /// Worktree and worker summary attached to a [`BotItemWorkroom`].
+///
+/// `dispatch_id..=paused` is the frozen v0.6.0 postcard layout. Fields after it are [`json_only`]
+/// and cross the binary wire in a trailing extension (`rpc.rs`), because an N-1 decoder would
+/// otherwise read their bytes as the item's waiting meta.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotWorkroomDetails {
     #[serde(default)]
@@ -3433,6 +3467,23 @@ pub struct BotWorkroomDetails {
     pub can_followup: bool,
     #[serde(default)]
     pub paused: bool,
+    /// Final report of the linked worker, bounded by the daemon.
+    #[serde(default, with = "json_only")]
+    pub worker_summary: Option<String>,
+    /// Session that still runs the linked worker, so clients can open it or follow its live card.
+    #[serde(default, with = "json_only")]
+    pub session_id: Option<crate::SessionId>,
+    /// Agent state of that session while the worker is active (`working`, `waiting`, `blocked`,
+    /// `done`).
+    #[serde(default, with = "json_only")]
+    pub live_status: Option<String>,
+    /// Terminal title of that session while the worker is active (its current step).
+    #[serde(default, with = "json_only")]
+    pub live_status_title: Option<String>,
+    #[serde(default, with = "json_only")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, with = "json_only")]
+    pub ended_at_ms: Option<u64>,
 }
 
 /// Live workroom view returned by [`super::BotRpcRequest::GetBotItemWorkroom`].

@@ -37,6 +37,11 @@ function fixture(screen='orchestration',options={}){
 }
 const deferred=()=>{let resolve,reject;const promise=new Promise((y,n)=>{resolve=y;reject=n;});return {promise,resolve,reject};};
 const emit=(node,type)=>node.dispatchEvent(new Event(type,{cancelable:true}));
+// Bot Work sheet and the item view inside it, driven the way a thumb does: only visible, enabled buttons count.
+const seen=n=>{for(;n;n=n.parentElement)if(n.hidden)return false;return true;};
+const tap=(host,label)=>{const b=host.querySelectorAll('button').find(x=>x.getAttribute('aria-label')===label&&seen(x));assert(b,`visible button "${label}"`);assert(!b.disabled,`enabled button "${label}"`);return b.action();};
+const openWork=async f=>{await f.find('.bot-panel-btn').action();const host=f.ctx.el('div'),ac=new AbortController();host.close=()=>ac.abort();f.sheets.at(-1)[3](host,ac.signal);return host;};
+const openItem=async(host,uid)=>{const card=host.querySelectorAll('.bot-item-card').find(c=>!uid||c.dataset.item===uid);assert(card,`list row ${uid||''}`);await card.querySelector('.bot-workroom-open-btn').action();const view=host.querySelector('.bot-wr-view');assert(seen(view),'one tap on a row opens the item');return view;};
 async function orchestration(){
  let pending=deferred();const q={id:'question-1',summary:'같은 질문',body:'설명을 읽고 답하세요',run_id:'run-1',task_id:'task-1',from:'worker-a',to:'user'},run={id:'run-1',title:'배포 준비',status:'active'},task={id:'task-1',run_id:'run-1',title:'변경 검토',status:'running'};
  const f=fixture('orchestration',{state:{snapshot:{orchestration:{questions:[q],gates:[],runs:[run],tasks:[task]}}},rpc:req=>req.action==='question_reply'?pending.promise:{}}),input=f.find('textarea'),list=f.find('#orchestration');input.focus();input.value='한글 조합 중인 초안';input.selectionStart=3;input.selectionEnd=6;emit(input,'input');list.scrollTop=177;const moves=input.parentElement.parentElement.moves;
@@ -750,7 +755,7 @@ async function tabBarAndLayoutContracts(){
  assert(!css.includes('.home-fab{'),'MOB-25: orphaned .home-fab rule removed');
  assert(/\.workspace-bottom-bar\{[^}]*\bflex:\s*none\b/.test(css)&&/\.workspace-bottom-bar\{[^}]*\bflex-wrap:\s*nowrap\b/.test(css),'.workspace-bottom-bar stays flex:none and nowrap');
  assert(/\.tab-bar\{[^}]*background:\s*var\(--bg-base\)/.test(css)&&/\.tab-bar\{[^}]*border-top:\s*1px solid var\(--border-subtle\)/.test(css),'.tab-bar uses Orca bgBase + borderSubtle');
- assert(/\.bot-item-head-right\{[^}]*min-width:0;max-width:100%/.test(css)&&/\.bot-owner-chip\{[^}]*max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap/.test(css),'long bot names truncate in the flex:none item header instead of pushing Details out of the clipped card');
+ assert(/\.bot-workroom-open-btn\{[^}]*flex:1;min-width:0/.test(css)&&/\.bot-item-line\{[^}]*overflow:hidden;text-overflow:ellipsis;white-space:nowrap/.test(css)&&/\.bot-item-quick\{[^}]*flex:none/.test(css),'long item text truncates inside its row instead of pushing Reply and Done out of the clipped card');
  assert(/\.tab-bar\{[^}]*max\(env\(safe-area-inset-bottom\),16px\)/.test(css),'.tab-bar reserves >=16px safe-area bottom inset');
  assert(!/\.tab-bar\{[^}]*--keyboard-inset/.test(css),'.tab-bar does not subtract --keyboard-inset (hidden when keyboard-open; sub-80px deltas cannot collapse bottom padding)');
  assert(css.includes('html.ios-home-indicator .tab-bar{padding-bottom:max(env(safe-area-inset-bottom),34px)}'),'iOS Face ID standalone PWA reserves 34px bottom safe-area floor on .tab-bar');
@@ -1063,21 +1068,23 @@ async function botsScreens(){
   }
  });
  await wf.flush();
- await wf.find('.bot-panel-btn').action();
- const workBody=wf.ctx.el('div');
- wf.sheets.at(-1)[3](workBody);
- assert(workBody.textContent.includes('Ship release?'));
- await workBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Approve').action();
+ const workBody=await openWork(wf);
+ assert(workBody.querySelector('.bot-item-line').textContent.includes('Ship release?'),'the row itself says what the bot is asking');
+ const itemView=await openItem(workBody,'item-1');
+ await tap(itemView.querySelector('.bot-wr-gate'),'Approve');
  assert(wf.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='item-1'&&c.option_index===0));
- await workBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Snooze 4h').action();
+ await tap(itemView,'More options');
+ await tap(itemView,'Snooze 4h');
  assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='item-1'&&typeof c.snoozed_until_ms?.set==='number'));
  itemData[0].snoozed_until_ms=Date.now()+100000;
- await wf.find('.bot-panel-btn').action();
- const workBody2=wf.ctx.el('div');
- wf.sheets.at(-1)[3](workBody2);
- await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Unsnooze').action();
+ workBody.close();
+ const workBody2=await openWork(wf);
+ const snoozedView=await openItem(workBody2,'item-1');
+ await tap(snoozedView,'More options');
+ await tap(snoozedView,'Unsnooze');
  assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.snoozed_until_ms==='clear'));
- await workBody2.querySelector('.bot-item-card').descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Done').action();
+ await tap(snoozedView,'List');
+ await tap(workBody2.querySelector('.bot-item-card'),'Done');
  assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.status==='done'));
  await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Dismiss').action();
  assert(wf.calls.some(c=>c.action==='bots.suggestions.dismiss'&&c.suggestion_id==='sug-1'));
@@ -1200,11 +1207,10 @@ async function botsScreens(){
  const panelTabs=panelHost.descendants().filter(n=>n.dataset?.botTab);
  assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['items','chats','settings'],'Bot Panel sheet has Items, Chats, and Settings gear button (Orca MobileBotPanel)');
  const findInPanel=(lbl)=>panelHost.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===lbl);
- // Items tab inside Bot Panel: collapsible item cards + inline Automations + Look Around + External reply
- const itemDetails=panelHost.querySelector('.bot-item-details');
- assert(itemDetails&&itemDetails.hidden,'item details start collapsed in Items tab');
- await findInPanel('Details').action();
- assert(!panelHost.querySelector('.bot-item-details').hidden,'tapping Details expands item details inside open panel');
+ // Items tab inside Bot Panel: one-tap rows + inline Automations + Look Around + External reply
+ assert(!panelHost.querySelectorAll('.bot-item-card').some(c=>c.querySelector('textarea,input')),'list rows carry no input fields');
+ await tap(await openItem(panelHost),'List');
+ assert(!seen(panelHost.querySelector('.bot-wr-view'))&&seen(panelHost.querySelector('.bot-item-card')),'List returns from the item to the rows');
  await findInPanel('Look Around').action();
  assert(df.calls.some(c=>c.action==='bots.look_around'&&c.bot_id==='b1'));
  const replyBox=panelHost.querySelector('.bot-reply-card').querySelector('textarea');
@@ -1407,11 +1413,9 @@ async function botsScreens(){
  const koBox=vm.createContext({navigator:{language:'ko'}});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),koBox);
  const K=koBox.KrillMobile.i18n;
- for(const key of ['Quick switch','Back to bots','New Chat','Home Chat','Work','Start chat','Active workers','Run now','Pause','Resume','Enable','No scheduled automations configured.','Bot status','Provider & model','Failed automation','Access request','Needs attention','Open in terminal','Switch bot','Bot panel','Bot settings','More actions','1 item needs you','View','1 chat','Switch chat','Stop active work']){
+ for(const key of ['Back to bots','Home Chat','Work','Start chat','Run now','Pause','Resume','Enable','No scheduled automations configured.','Bot status','Provider & model','Open in terminal','Switch bot','Bot panel','Bot settings','More actions','View','1 chat','Switch chat','Stop active work']){
   assert.notEqual(K.t(key),key,`missing ko translation for "${key}"`);
  }
- assert.equal(K.t('{0} active',2),'2개 실행 중');
- assert.equal(K.t('{0} items need you',3),'3개 항목 확인 필요');
  assert.equal(K.t('Chats ({0})',2),'채팅 (2)');
  console.log('PASS mobile bots screens (Orca 1.4.274): compact header, 44px tab bar, swipe, conditional needs strip, botPanel sheet, deep-link, refusals, ko i18n, no innerHTML');
 }
@@ -1809,13 +1813,11 @@ async function mobileAuditWave2Regressions(){
    },
   });
   await uf.flush();
-  await uf.find('.bot-panel-btn').action();
-  const workHost=uf.ctx.el('div');
-  uf.sheets.at(-1)[3](workHost);
-  const commentArea=workHost.querySelector('.bot-item-card').querySelector('textarea');
+  const workHost=await openWork(uf);
+  const commentArea=(await openItem(workHost,'i1')).querySelector('textarea');
   commentArea.focus();commentArea.value='typing comment';emit(commentArea,'input');
   uf.view.update();
-  assert.equal(workHost.querySelector('.bot-item-card').querySelector('textarea'),commentArea,'M-12: item textarea reused in place');
+  assert.equal(workHost.querySelector('.bot-wr-form').querySelector('textarea'),commentArea,'M-12: item textarea reused in place');
   assert.equal(uf.doc.activeElement,commentArea,'M-12: item textarea keeps focus on draw()');
   assert.equal(commentArea.value,'typing comment');
   uf.abort.abort();
@@ -1899,8 +1901,8 @@ async function mobileAuditWave2Regressions(){
   f.abort.abort();
  }
 
- // M-14: app.css defines spacing layout for .bots-items-list and .bot-item-decisions.
- assert(/\.bots-items-list,\.bot-item-decisions\{display:flex;flex-direction:column;gap:10px\}/.test(cssSrc),'M-14: .bots-items-list and .bot-item-decisions gap rules present');
+ // M-14: app.css defines spacing layout for .bots-items-list.
+ assert(/\.bots-items-list\{display:flex;flex-direction:column;gap:10px\}/.test(cssSrc),'M-14: .bots-items-list gap rule present');
 
  // M-15: i18n.js provides Korean translations for all 5 connector error categories.
  {
@@ -2093,34 +2095,39 @@ async function todoUxDacRegressions(){
  });
  uf.ctx.closeSheet=()=>{};
  await uf.flush();
- await uf.find('.bot-panel-btn').action();
- const panelRoot=uf.ctx.el('div');
- uf.sheets.at(-1)[3](panelRoot);
+ const panelRoot=await openWork(uf);
+ const rowOf=uid=>panelRoot.querySelectorAll('.bot-item-card').find(n=>n.dataset.item===uid);
 
- // A: Text-only needs_you card shows bot's latest comment, hides raw dispatch: disp-9901, and submits via bots.item.answer!
- const textCard=panelRoot.descendants().find(n=>n.dataset?.item==='it-text-only');
+ // A: Text-only needs_you item shows the bot's latest comment, hides raw dispatch: disp-9901, and submits via bots.item.answer!
+ const textCard=rowOf('it-text-only');
  assert(textCard,'text-only needs_you card rendered');
  assert(textCard.textContent.includes('Should we add a prorated refund exception line?'),'A: latest bot comment rendered on text-only needs_you card');
- assert(!textCard.textContent.includes('disp-9901'),'A: raw dispatch ID hidden on compact card');
- const textArea=textCard.querySelector('textarea');
- assert(textArea,'A: inline reply box shown for text-only needs_you item');
+ const view=await openItem(panelRoot,'it-text-only');
+ assert(view.querySelector('.bot-wr-gate').textContent.includes('Should we add a prorated refund exception line?'),'A: the decision card repeats what the bot asked');
+ assert(!panelRoot.textContent.includes('disp-9901'),'A: raw dispatch ID never shown');
+ const textArea=view.querySelector('.bot-wr-form').querySelector('textarea');
+ assert.equal(textArea.placeholder,'Type your answer…','A: reply box asks for the answer');
  textArea.value='Add one line for prorated refunds.';
  emit(textArea,'input');
- await textCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Send answer').action();
+ await tap(view,'Send');
  assert(uf.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='it-text-only'&&c.answer_text==='Add one line for prorated refunds.'),'root-cause fix: text-only needs_you calls bots.item.answer instead of bots.item.update');
 
  // Stale decisions after owner reply + new text-only needs_you must NOT reappear.
- const staleCard=panelRoot.descendants().find(n=>n.dataset?.item==='it-stale-dec');
- assert(staleCard&&!staleCard.textContent.includes('OldA'),'waitingQuestion hides stale answered decisions');
- assert(staleCard.textContent.includes('Need fresh feedback on paragraph 2.'),'shows fresh bot context comment');
+ await tap(view,'List');
+ assert(rowOf('it-stale-dec').textContent.includes('Need fresh feedback on paragraph 2.'),'shows fresh bot context comment');
+ const staleGate=(await openItem(panelRoot,'it-stale-dec')).querySelector('.bot-wr-gate');
+ assert(!staleGate.textContent.includes('OldA'),'waitingQuestion hides stale answered decisions');
+ assert(staleGate.textContent.includes('Need fresh feedback on paragraph 2.'),'the decision card uses the fresh comment');
 
  // Multi-question + answered line + Recommended badge + Multi-select toggle & submit with decision_id!
- const multiCard=panelRoot.descendants().find(n=>n.dataset?.item==='it-multi-q');
+ await tap(view,'List');
+ assert(rowOf('it-multi-q').textContent.includes('Notify channels?'),'the row names the first question still open');
+ const multiCard=await openItem(panelRoot,'it-multi-q');
  assert(multiCard.textContent.includes('Target env? → Staging'),'answered question collapses to summary line');
  assert(multiCard.textContent.includes('Recommended'),'Recommended badge rendered on recommended option');
  assert(multiCard.textContent.includes('Multi-select'),'Multi-select badge rendered on multi decision');
- assert(!multiCard.textContent.includes('disp-7182'),'raw dispatch ID hidden on compact card');
- assert(multiCard.textContent.includes('PR #208'),'human-readable PR link rendered');
+ assert(!panelRoot.textContent.includes('disp-7182'),'raw dispatch ID never shown');
+ assert(multiCard.querySelector('.bot-wr-hero').textContent.includes('PR #208'),'human-readable PR link rendered');
  const slackBtn=multiCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Slack');
  const blogBtn=multiCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Blog');
  await slackBtn.action();
@@ -2130,35 +2137,36 @@ async function todoUxDacRegressions(){
  await submitMulti.action();
  assert(uf.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='it-multi-q'&&c.decision_id==='10:1'&&c.answer_text==='Notify channels? → Slack, Blog'),'multi-select submits joined named answer with exact decision_id');
 
- // C: Activity button opens C-sheet with full Activity timeline, Linked task, Snooze 4h, Done, Add link.
- const detailBtn=multiCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Activity');
- await detailBtn.action();
- const sheetSpec=uf.sheets.at(-1);
- assert.equal(sheetSpec[0],'Rollout check','C: detail sheet opens with item title');
- const sheetBody=uf.ctx.el('div');
- sheetSpec[3](sheetBody);
- assert(sheetBody.textContent.includes('Activity')&&sheetBody.textContent.includes('Checks passed. Please pick target and channels.')&&sheetBody.textContent.includes('Target env? → Staging'),'C: full event timeline shown in detail sheet');
- assert(sheetBody.textContent.includes('Linked task')&&!sheetBody.textContent.includes('disp-7182'),'C: dispatch link rendered as human-readable Linked task');
- await sheetBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Snooze 4h').action();
- assert(uf.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='it-multi-q'&&typeof c.snoozed_until_ms?.set==='number'),'C: Snooze 4h works from detail sheet');
- await sheetBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Done').action();
- assert(uf.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='it-multi-q'&&c.status==='done'),'C: Done works from detail sheet');
- await sheetBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Add link').action();
- const linkInp=sheetBody.querySelector('input');
+ // C: the same view holds the title, goal, full timeline and every action. No second sheet is needed.
+ const sheetsBefore=uf.sheets.length;
+ assert.equal(multiCard.querySelector('.bot-wr-name').textContent,'Rollout check','C: item view shows the full title');
+ assert(multiCard.querySelector('.bot-wr-hero').textContent.includes('All rollout questions answered'),'C: done means stays visible');
+ const story=multiCard.querySelector('.bot-timeline').textContent;
+ assert(story.includes('Checks passed. Please pick target and channels.')&&story.includes('Target env? → Staging'),'C: full event timeline shown in the item view');
+ assert(multiCard.textContent.includes('Linked task'),'C: dispatch link rendered as human-readable Linked task');
+ await tap(multiCard,'More options');
+ await tap(multiCard,'Snooze 4h');
+ assert(uf.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='it-multi-q'&&typeof c.snoozed_until_ms?.set==='number'),'C: Snooze 4h works from the item view');
+ await tap(multiCard,'Done');
+ assert(uf.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='it-multi-q'&&c.status==='done'),'C: Done works from the item view');
+ await tap(multiCard,'More options');
+ await tap(multiCard,'Add link');
+ const linkInp=multiCard.querySelector('input');
+ assert(seen(linkInp),'C: link field replaces the buttons in place');
  linkInp.value='https://krill.page/docs';
- await sheetBody.querySelectorAll('button').filter(b=>b.getAttribute('aria-label')==='Add link').at(-1).action();
- assert(uf.calls.some(c=>c.action==='bots.item.link'&&c.item_id==='it-multi-q'&&c.link?.url==='https://krill.page/docs'),'C: Add link works from detail sheet');
+ await tap(multiCard.querySelector('.bot-wr-aux'),'Add link');
+ assert.equal(uf.sheets.length,sheetsBefore,'C: every item action stays in one sheet');
+ assert(uf.calls.some(c=>c.action==='bots.item.link'&&c.item_id==='it-multi-q'&&c.link?.url==='https://krill.page/docs'),'C: Add link works from the item view');
  uf.abort.abort();
 
  // 2. Korean i18n coverage for all new To Do D+A+C copy.
  const koBox=vm.createContext({navigator:{language:'ko'}});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),koBox);
  const K=koBox.KrillMobile.i18n;
- for(const key of ['Choices needed','Approvals needed','Blocked & errors','Recommended','Send answer','Type your answer…','Select at least one option','Activity','No activity yet.','Auto','Linked task','Open chat','Item details','Add a comment…','Latest update','Multi-select','Answered','File']){
+ for(const key of ['Recommended','Send answer','Type your answer…','Select at least one option','Activity','No activity yet.','Auto','Linked task','Item details','Multi-select','Answered','File']){
   assert.notEqual(K.t(key),key,`missing ko translation for "${key}"`);
  }
  assert.equal(K.t('Submit ({0})',2),'2개 선택 보내기');
- assert.equal(K.t('Details ({0})',3),'상세 (3)');
  console.log('PASS To Do D+A+C regressions: action groups, bot context, bots.item.answer, decision_id, multi-select, detail sheet, agy bot, ko i18n, security');
 }
 async function voicePipitoRegressions(){
@@ -2339,7 +2347,7 @@ async function sweepW2MobileRegressions(){
  const botsSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/bots.js'),'utf8');
  const i18nSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8');
 
- // MB-02 + MB-53 + MB-55: Multi-decision detail sheet stays open and refreshes after Q1, closes after Q2; Done clears draft; Add link uses type=text.
+ // MB-02 + MB-53 + MB-55: the item view stays open and refreshes after Q1 and Q2; Done sends and clears the draft; Add link uses type=text.
  {
   let closeCount=0;
   let itemState={
@@ -2366,30 +2374,28 @@ async function sweepW2MobileRegressions(){
   });
   uf.ctx.closeSheet=()=>{closeCount++;};
   await uf.flush();
-  await uf.find('.bot-panel-btn').action();
-  const workRoot=uf.ctx.el('div');
-  uf.sheets.at(-1)[3](workRoot);
-  const card=workRoot.descendants().find(n=>n.dataset?.item==='it-mb02');
-  await card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Activity').action();
-  const body=uf.ctx.el('div');
-  uf.sheets.at(-1)[3](body);
-  // MB-55: Add link input in detail sheet is type=text (allows file paths).
-  const sheetInputs=body.querySelectorAll('input');
-  assert(sheetInputs.some(inp=>inp.type==='text'&&inp.getAttribute('aria-label')==='Link URL'),'MB-55: detail sheet link input uses type=text');
-  // MB-02: Answer Q1 -> sheet stays open and refreshes Q1 to answered while keeping Q2 open.
-  await body.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='A1').action();
-  assert.equal(closeCount,0,'MB-02: detail sheet stays open when open decisions remain');
-  assert(body.textContent.includes('First? → A1'),'MB-02: answered Q1 reflected in refreshed detail sheet');
-  const b2Btn=body.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='B2');
-  assert(b2Btn,'MB-02: Q2 buttons remain rendered in detail sheet');
-  await b2Btn.action();
-  assert.equal(closeCount,1,'MB-02: detail sheet closes after final decision answered');
+  const body=await openItem(await openWork(uf),'it-mb02');
+  const gate=body.querySelector('.bot-wr-gate');
+  // MB-55: Add link input is type=text (allows file paths).
+  await tap(body,'More options');await tap(body,'Add link');
+  const linkField=body.querySelectorAll('input').find(inp=>seen(inp)&&inp.getAttribute('aria-label')==='Link URL');
+  assert.equal(linkField?.type,'text','MB-55: link input uses type=text');
+  await assert.rejects(async()=>tap(body.querySelector('.bot-wr-aux'),'Add link'),/Enter a link/,'an empty link is refused');
+  await tap(body.querySelector('.bot-wr-aux'),'Back');
+  // MB-02: Answer Q1 -> view stays open and refreshes Q1 to answered while keeping Q2 open.
+  await tap(gate,'A1');
+  assert(gate.textContent.includes('First? → A1'),'MB-02: answered Q1 reflected in the decision card');
+  await tap(gate,'B2');
+  assert.equal(closeCount,0,'MB-02: answering never closes the item, so what happens next stays visible');
+  assert(seen(body)&&!seen(gate),'MB-02: the decision card leaves once the last question is answered');
+  assert.equal(body.querySelector('.bot-status-pill').textContent,'Working','MB-02: the new status shows at once');
   // MB-53: Done with closing comment clears input and draftKey.
   const ta=body.querySelector('textarea');
   ta.value='Closing note';emit(ta,'input');
   assert.equal(uf.state.drafts.get('bot-item:it-mb02'),'Closing note');
-  await body.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Done').action();
-  assert.equal(ta.value,'','MB-53: Done clears detail sheet textarea');
+  await tap(body,'Done');
+  assert(uf.calls.some(c=>c.action==='bots.item.update'&&c.status==='done'&&c.comment==='Closing note'),'MB-53: Done sends the note');
+  assert.equal(ta.value,'','MB-53: Done clears the textarea');
   assert.equal(uf.state.drafts.has('bot-item:it-mb02'),false,'MB-53: Done removes draftKey from state.drafts');
   uf.abort.abort();
  }
@@ -2534,30 +2540,29 @@ async function sweepW2MobileRegressions(){
   wf.abort.abort();
  }
 
- // MB-48 + MB-55: renderItemsList updates sync/onReload across re-renders; Add link sheet input uses type=text.
+ // MB-48: a reused row always shows and acts on the latest item data.
  {
-  let reloadCount=0;
+  let row={uid:'i-48',owner_bot_id:'b1',title:'Task',status:'needs_you'};
   const uf=fixture('bots',{
    route:{botId:'b1'},
    state:{snapshot:{capabilities:{bots:true}}},
    rpc:req=>{
     if(req.action==='bots.list')return {bots:[{id:'b1',name:'Initial Name',agent_id:'claude'}]};
-    if(req.action==='bots.items')return {items:[{uid:'i-48',owner_bot_id:'b1',title:'Task',status:'needs_you'}]};
+    if(req.action==='bots.items')return {items:[row]};
     return {requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
    },
   });
   await uf.flush();
-  await uf.find('.bot-panel-btn').action();
-  const workRoot=uf.ctx.el('div');
-  uf.sheets.at(-1)[3](workRoot);
-  const card=workRoot.descendants().find(n=>n.dataset?.item==='i-48');
-  await card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Add link').action();
-  const linkSheetBody=uf.ctx.el('div');
-  uf.sheets.at(-1)[3](linkSheetBody);
-  assert.equal(linkSheetBody.querySelector('input').type,'text','MB-55: renderItemsList Add link input uses type=text');
-  assert(botsSrc.includes('entry.sync = syncItem;')&&botsSrc.includes('entry.onReload = onReload;'),'MB-48: renderItemsList refreshes entry.sync and entry.onReload on each render');
+  const workRoot=await openWork(uf);
+  const card=workRoot.querySelector('.bot-item-card');
+  row={...row,title:'Renamed task',status:'working',updated_at_ms:2000};
+  await tap(workRoot,'Include closed');
+  assert.equal(workRoot.querySelector('.bot-item-card'),card,'MB-48: the row node is reused');
+  assert.equal(card.querySelector('.bot-item-title').textContent,'Renamed task');
+  const view=await openItem(workRoot,'i-48');
+  assert.equal(view.querySelector('.bot-wr-name').textContent,'Renamed task','MB-48: a reused row opens the latest item');
+  assert(!seen(view.querySelector('.bot-wr-gate')),'MB-48: the latest status decides what is asked');
   uf.abort.abort();
-  assert.equal(reloadCount,0);
  }
 
  // MB-49 + MB-50: Bots Hub sends status="needs_you" & multi-host partial failure still shows healthy host data.
@@ -2622,7 +2627,7 @@ async function sweepW2MobileRegressions(){
   af.abort.abort();
  }
 
- // MB-58: Plain needs_you confirmation card strips legacy worker prefix/worktree path, stays expanded (unclamped), shows clear guidance hint, hides disabled Waiting button, and tucks secondary controls under More options.
+ // MB-58: Plain needs_you confirmation strips the legacy worker prefix/worktree path, is never folded, shows a clear guidance hint, hides the Waiting button, and tucks secondary controls under More options.
  {
   const cf=fixture('bots',{
    route:{botId:'b1'},
@@ -2635,28 +2640,28 @@ async function sweepW2MobileRegressions(){
      owner_bot_id:'b1',
      title:'haesol-gcal-fix: 해솔 ERP 작업자. worktree /Users/owen/Documents/wProject/haesol-tax-system',
      status:'needs_you',
-     events:[{id:1,kind:'commented',actor:{type:'bot',bot_id:'b1'},text:"Worker 'haesol-gcal-fix' finished: Fixed and confirmed in production. Cause: 6 all-day education events were edited cleanly.",created_at_ms:Date.now(),decisions:[]}],
+     events:[{id:1,kind:'commented',actor:{type:'bot',bot_id:'b1'},text:"Worker 'haesol-gcal-fix' finished: Fixed and confirmed in production. Cause: 6 all-day education events were edited cleanly.\nChecked\nTwice\nOn both calendars.",created_at_ms:Date.now(),decisions:[]}],
      links:[{kind:'dispatch',target:'disp-99'}],
     }]};
     return {requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
    },
   });
   await cf.flush();
-  await cf.find('.bot-panel-btn').action();
-  const workRoot=cf.ctx.el('div');
-  cf.sheets.at(-1)[3](workRoot);
-  const card=workRoot.querySelector('.bot-item-card');
-  assert(card&&card.className.includes('is-expanded'),'MB-58: plain needs_you card gets is-expanded so context text is never 3-line clamped');
-  const titleEl=card.querySelector('.bot-item-title');
+  const workRoot=await openWork(cf);
+  const titleEl=workRoot.querySelector('.bot-item-title');
   assert(!titleEl.textContent.includes('/Users/owen')&&!titleEl.textContent.includes('worktree'),'MB-58: legacy worktree path stripped from card title');
+  const card=await openItem(workRoot,'it-legacy-confirm');
+  assert(!card.querySelector('.bot-wr-name').textContent.includes('/Users/owen'),'MB-58: legacy worktree path stripped from the item title');
   const ctxEl=card.querySelector('.bot-item-context-text');
+  assert(!ctxEl.classList.contains('is-folded'),'MB-58: the message to confirm is never folded');
   assert(!ctxEl.textContent.includes("Worker 'haesol-gcal-fix' finished:")&&ctxEl.textContent.includes('Fixed and confirmed in production'),'MB-58: legacy worker prefix stripped from latest update');
   const hint=card.querySelector('.bot-plain-confirm-hint');
   assert(hint&&!hint.hidden,'MB-58: plain needs_you confirmation card shows clear guidance prompt');
-  const waitBtn=card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Waiting');
-  assert(waitBtn&&waitBtn.hidden,'MB-58: disabled Waiting button is hidden on needs_you cards');
-  const moreBox=card.querySelector('.bot-item-more-actions');
-  assert(moreBox&&moreBox.querySelectorAll('button').some(b=>b.getAttribute('aria-label')==='Activity'),'MB-58: secondary controls live inside More options disclosure');
+  const labelled=label=>card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')===label);
+  assert(labelled('Mark waiting')&&!seen(labelled('Mark waiting')),'MB-58: Waiting button is hidden while the bot needs you');
+  assert(!seen(labelled('Cancel item'))&&!seen(labelled('Snooze 4h')),'MB-58: secondary controls stay behind More options');
+  await tap(card,'More options');
+  assert(seen(labelled('Cancel item'))&&seen(labelled('Snooze 4h')),'MB-58: More options shows them');
   cf.abort.abort();
  }
 
@@ -2774,20 +2779,23 @@ async function sweepR2MobileRegressions(){
    },
   });
   await uf.flush();
-  await uf.find('.bot-panel-btn').action();
-  const workRoot=uf.ctx.el('div');
-  uf.sheets.at(-1)[3](workRoot);
-  // On mdItem: Q0 is answered via historical raw Markdown, so card surfaces Q1 ("Region?") options US/EU.
-  assert(workRoot.textContent.includes('US')&&workRoot.textContent.includes('EU'),'R2M-01: raw Markdown historical answer marks Q0 answered so Q1 is active');
+  const workRoot=await openWork(uf);
+  // On mdItem: Q0 is answered via historical raw Markdown, so the item surfaces Q1 ("Region?") options US/EU.
+  assert(workRoot.querySelector('.bot-item-line').textContent.includes('Region?'),'R2M-01: the row asks the open question');
+  const mdGate=(await openItem(workRoot,'item-r2m01-md')).querySelector('.bot-wr-gate');
+  assert(mdGate.textContent.includes('US')&&mdGate.textContent.includes('EU'),'R2M-01: raw Markdown historical answer marks Q0 answered so Q1 is active');
+  assert(!mdGate.querySelectorAll('button').some(b=>b.getAttribute('aria-label')==='Prod'),'R2M-01: the answered question offers no buttons');
+  await tap(workRoot,'List');
   // On dupItem: BOTH identical-question decisions are answered -> no C/D buttons left open.
+  await openItem(workRoot,'item-r2m01-dup');
   assert(!workRoot.descendants().some(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='C'),'R2M-01: duplicate question line slot 1 recognized as answered');
   uf.abort.abort();
  }
 
- // R2M-25: Detail sheet refreshes snooze button label & click payload/toast after partial answer unsnoozes item.
+ // R2M-25: the item view refreshes snooze button label & click payload/toast after partial answer unsnoozes item.
  {
   const toasts=[];
-  const snoozedMulti={
+  let snoozedMulti={
    uid:'item-r2m25',number:3,owner_bot_id:'b1',title:'Snoozed Multi',status:'needs_you',
    snoozed_until_ms:Date.now()+3600*1000,
    events:[
@@ -2804,13 +2812,12 @@ async function sweepR2MobileRegressions(){
     if(req.action==='bots.list')return {bots:[{id:'b1',name:'B1',agent_id:'claude'}]};
     if(req.action==='bots.items')return {items:[snoozedMulti]};
     if(req.action==='bots.item.answer'){
-     return {
-      item:{
-       ...snoozedMulti,
-       snoozed_until_ms:null,
-       events:[...snoozedMulti.events,{id:31,kind:'commented',actor:{owner:{device:'mobile'}},text:'Q1? → A1',decisions:[],created_at_ms:2000}],
-      },
+     snoozedMulti={
+      ...snoozedMulti,
+      snoozed_until_ms:null,
+      events:[...snoozedMulti.events,{id:31,kind:'commented',actor:{owner:{device:'mobile'}},text:'Q1? → A1',decisions:[],created_at_ms:2000}],
      };
+     return {item:snoozedMulti};
     }
     return {requests:[],suggestions:[],statuses:[],sessions:[],groups:[]};
    },
@@ -2819,24 +2826,17 @@ async function sweepR2MobileRegressions(){
   let closeCount=0;
   uf.ctx.closeSheet=()=>{closeCount++;};
   await uf.flush();
-  await uf.find('.bot-panel-btn').action();
-  const panelEl=uf.ctx.el('div');
-  uf.sheets.at(-1)[3](panelEl);
-  // Open detail sheet via Activity button.
-  const detailsBtn=panelEl.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Activity');
-  assert(detailsBtn,'R2M-25: Activity detail button present');
-  detailsBtn.action();
-  const sheet=uf.sheets.at(-1);
-  const body=uf.ctx.el('div');
-  sheet[3](body);
+  const body=await openItem(await openWork(uf),'item-r2m25');
   const findBtn=lbl=>body.querySelectorAll('button').find(b=>b.textContent===lbl||b.getAttribute('aria-label')===lbl);
   assert(findBtn('Unsnooze'),'R2M-25: starts with Unsnooze label when item is snoozed');
+  assert(body.querySelector('.bot-wr-hero').textContent.includes('Snoozed'),'R2M-25: the summary says the item is snoozed');
   await findBtn('A1').action();
   assert.equal(closeCount,0,'R2M-25: sheet stays open after partial answer');
   const snoozeNow=findBtn('Snooze 4h');
   assert(snoozeNow,'R2M-25: snooze button refreshes to Snooze 4h after partial answer clears snoozed_until_ms');
   assert.equal(snoozeNow.getAttribute('aria-label'),'Snooze 4h');
-  await snoozeNow.action();
+  await tap(body,'More options');
+  await tap(body,'Snooze 4h');
   const upd=uf.calls.find(c=>c.action==='bots.item.update'&&c.item_id==='item-r2m25');
   assert(upd&&typeof upd.snoozed_until_ms?.set==='number','R2M-25: clicking refreshed Snooze 4h sends set payload');
   assert(toasts.at(-1)==='Snooze 4h','R2M-25: toast matches live action label Snooze 4h');
@@ -3186,7 +3186,7 @@ async function mobileI18nAuditRegressions(){
     {id:1,kind:'status',actor:{bot:{bot_id:'active'}},text:'status -> needs_you',created_at_ms:Date.now()-60000},
     {id:2,kind:'snoozed',actor:{owner:{device:'mac'}},text:'snoozed until 1764000000000',created_at_ms:Date.now()-50000},
     {id:3,kind:'unsnoozed',actor:{owner:{device:'mac'}},text:'unsnoozed',created_at_ms:Date.now()-40000},
-    {id:4,kind:'edited',actor:{owner:{device:'mac'}},text:'{"fields":["title","done_means"]}',created_at_ms:Date.now()-30000},
+    {id:4,kind:'edited',actor:{owner:{device:'mac'}},text:'{"fields":{"title":{"from":"A","to":"Check"},"doneMeans":{"from":"","to":"Green"}}}',created_at_ms:Date.now()-30000},
     {id:5,kind:'linked',actor:{owner:{device:'mac'}},text:'dispatch:disp-123',created_at_ms:Date.now()-20000},
    ]}]};
    if(req.action==='bots.upcoming')return {schedules:[{id:'s1',running:false,last_error:'connector worker panicked'}]};
@@ -3213,24 +3213,24 @@ async function mobileI18nAuditRegressions(){
     {id:1,kind:'status',actor:{bot:{bot_id:'active'}},text:'status -> needs_you',created_at_ms:Date.now()-60000},
     {id:2,kind:'snoozed',actor:{owner:{device:'mac'}},text:'snoozed until 1764000000000',created_at_ms:Date.now()-50000},
     {id:3,kind:'unsnoozed',actor:{owner:{device:'mac'}},text:'unsnoozed',created_at_ms:Date.now()-40000},
-    {id:4,kind:'edited',actor:{owner:{device:'mac'}},text:'{"fields":["title","done_means"]}',created_at_ms:Date.now()-30000},
+    {id:4,kind:'edited',actor:{owner:{device:'mac'}},text:'{"fields":{"title":{"from":"A","to":"Check"},"doneMeans":{"from":"","to":"Green"}}}',created_at_ms:Date.now()-30000},
     {id:5,kind:'linked',actor:{owner:{device:'mac'}},text:'dispatch:disp-123',created_at_ms:Date.now()-20000},
-   ]}]};
+    {id:6,kind:'status',actor:{owner:{device:'mac'}},text:'status -> waiting: CI on PR #42',created_at_ms:Date.now()-10000},
+    {id:7,kind:'edited',actor:{owner:{device:'mac'}},text:'updated item',created_at_ms:Date.now()-5000},
+   ]},{uid:'it2',owner_bot_id:'active',title:'Shipped',status:'done',close_note:'Merged and deployed',description:'Goal',events:[]}]};
    return {sessions:[],statuses:[],requests:[],suggestions:[],schedules:[],groups:[]};
   }});
   await uf2.flush();
-  await uf2.find('.bot-panel-btn').action();
-  const workPanel2=uf2.ctx.el('div');
-  uf2.sheets.at(-1)[3](workPanel2);
-  const detailBtn=workPanel2.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===I.t('Activity'));
-  assert(detailBtn,'Activity button present on bot detail work card');
-  await detailBtn.action();
-  const body=uf2.ctx.el('div');uf2.sheets.at(-1)[3](body);
-  const tl=body.textContent;
+  const work=await openWork(uf2);
+  assert.equal(work.querySelectorAll('.bot-item-card').find(c=>c.dataset.item==='it2').querySelector('.bot-item-line').textContent,'Merged and deployed','a finished row says how it ended');
+  assert((await openItem(work,'it2')).querySelector('.bot-wr-hero').textContent.includes('완료Merged and deployed'),'a finished item shows its closing note');
+  const tl=(await openItem(work,'it1')).querySelector('.bot-timeline').textContent;
   assert(tl.includes('상태가 확인 필요(으)로 변경됨'),'status event localized');
   assert(tl.includes('까지 보류됨')&&!tl.includes('1764000000000'),'snoozed event formats epoch timestamp');
   assert(tl.includes('보류 해제됨'),'unsnoozed event localized');
   assert(tl.includes('제목, 완료 기준 수정됨')&&!tl.includes('{"fields"'),'edited JSON fields localized');
+  assert(tl.includes('항목을 수정했습니다'),'an edit without fields still reads as one');
+  assert(tl.includes('상태가 대기 중(으)로 변경됨: CI on PR #42'),'a past wait keeps its reason');
   assert(tl.includes('연결된 작업 연결됨')&&!tl.includes('disp-123'),'linked dispatch event localized');
   uf2.abort.abort();
 
@@ -3267,14 +3267,19 @@ async function botItemWaitingRegressions(){
   rpc:async req=>{
    calls.push(req);
    if(req.action==='bots.list')return {bots:[{id:'b1',name:'Release Bot',agent_id:'agy'}]};
-   if(req.action==='bots.items')return {items:req.status==='needs_you'?[]:[waitItem]};
+   if(req.action==='bots.items')return {items:req.status==='needs_you'||waitItem.status==='done'?[]:[{...waitItem}]};
    if(req.action==='bots.access.list')return {requests:[]};
    if(req.action==='bots.connectors.status')return {statuses:[]};
    if(req.action==='bots.suggestions.list')return {suggestions:[]};
    if(req.action==='bots.sessions.list')return {sessions:[]};
    if(req.action==='bots.groups.list')return {groups:[]};
    if(req.action==='bots.upcoming')return {schedules:[]};
-   if(req.action==='bots.item.update')return {item:{...waitItem,waiting_reason:req.waiting_reason}};
+   if(req.action==='bots.item.update'){
+    // Like the daemon: once the wait is over, the reply leaves its two fields out.
+    waitItem.status=req.status;waitItem.waiting_reason=req.waiting_reason;
+    if(req.status!=='waiting'){delete waitItem.waiting_reason;delete waitItem.waiting_since_ms;}
+    return {item:{...waitItem}};
+   }
    return {};
   },
  });
@@ -3283,34 +3288,35 @@ async function botItemWaitingRegressions(){
  await uf.flush();
  await new Promise(r=>setTimeout(r,20));
  assert(calls.some(c=>c.action==='bots.items'&&Array.isArray(c.capabilities)&&c.capabilities.includes('bots.item-waiting.v1')),'modern host sends bots.item-waiting.v1 capability');
- await uf.find('.bot-panel-btn').action();
- const workPanel=uf.ctx.el('div');
- uf.sheets.at(-1)[3](workPanel);
+ const workPanel=await openWork(uf);
  const card=workPanel.descendants().find(n=>n.dataset?.item==='it-wait-1');
  assert(card,'waiting item card rendered');
  assert(card.className.includes('item-waiting')&&!card.className.includes(' waiting'),'waiting card uses distinct item-waiting class');
  const pill=card.querySelector('.bot-status-pill');
  assert(pill&&pill.textContent==='Waiting'&&pill.className.includes('item-waiting'),'distinct Waiting pill rendered');
- const waitLine=card.querySelector('.bot-item-wait-line');
- assert(waitLine&&!waitLine.hidden&&waitLine.textContent.includes('CI on PR #42'),'waiting_reason rendered directly under item title');
- // Opening detail sheet renders "Waiting on" card at end of Activity and hides duplicate latest status->waiting line.
- const detailBtn=card.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Activity');
- await detailBtn.action();
- const sheetSpec=uf.sheets.at(-1);
- const sheetBody=uf.ctx.el('div');
- sheetSpec[3](sheetBody);
- const waitCard=sheetBody.querySelector('.bot-wait-card');
- assert(waitCard&&waitCard.textContent.includes('Waiting on')&&waitCard.textContent.includes('CI on PR #42'),'Waiting on card rendered in item detail Activity');
- assert(!sheetBody.textContent.includes('status -> waiting: CI on PR #42'),'duplicate latest status -> waiting event hidden while Waiting');
- // Updating wait reason from detail sheet sends bots.item.update with status:"waiting" and waiting_reason.
- const waitToggle=sheetBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Waiting');
- await waitToggle.action();
- const waitInp=sheetBody.querySelectorAll('input').find(i=>i.getAttribute('aria-label')==='Waiting on');
- assert(waitInp,'waiting reason input rendered');
+ const waitLine=card.querySelector('.bot-item-line');
+ assert(waitLine&&!waitLine.hidden&&waitLine.textContent==='CI on PR #42','waiting_reason rendered directly under item title');
+ // The item view keeps "Waiting on" in the summary and hides the duplicate latest status->waiting line.
+ const itemView=await openItem(workPanel,'it-wait-1');
+ const hero=itemView.querySelector('.bot-wr-hero');
+ assert(hero.textContent.includes('Waiting on')&&hero.textContent.includes('CI on PR #42'),'Waiting on is always visible in the item summary');
+ assert(!itemView.textContent.includes('status -> waiting: CI on PR #42'),'duplicate latest status -> waiting event hidden while Waiting');
+ // Updating the reason sends bots.item.update with status:"waiting" and waiting_reason.
+ assert(!itemView.descendants().some(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Mark waiting'&&seen(n)),'an item that already waits is not offered to wait again');
+ await tap(itemView,'Waiting on');
+ const waitInp=itemView.querySelectorAll('input').find(i=>i.getAttribute('aria-label')==='Waiting on');
+ assert(waitInp&&seen(waitInp),'waiting reason input rendered');
+ assert.equal(waitInp.value,'CI on PR #42','the current reason is ready to edit');
+ waitInp.value='two\nlines';
+ await assert.rejects(async()=>tap(itemView,'Mark waiting'),/single line/,'a reason must stay one line');
+ assert(!calls.some(c=>c.action==='bots.item.update'),'an invalid reason is never sent');
  waitInp.value='Review from Alice';
- const saveWaitBtn=sheetBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Mark waiting');
- await saveWaitBtn.action();
- assert(calls.some(c=>c.action==='bots.item.update'&&c.item_id==='it-wait-1'&&c.status==='waiting'&&c.waiting_reason==='Review from Alice'),'detail sheet updates waiting_reason via bots.item.update');
+ await tap(itemView,'Mark waiting');
+ assert(calls.some(c=>c.action==='bots.item.update'&&c.item_id==='it-wait-1'&&c.status==='waiting'&&c.waiting_reason==='Review from Alice'),'item view updates waiting_reason via bots.item.update');
+ assert(hero.textContent.includes('Review from Alice'),'the returned item shows at once');
+ assert(!seen(waitInp),'the field folds away after saving');
+ await tap(itemView,'Done');
+ assert(!hero.textContent.includes('Review from Alice'),'an ended wait leaves the item');
  uf.abort.abort();
 
  // Korean i18n translations for Waiting item UI.
@@ -3322,7 +3328,7 @@ async function botItemWaitingRegressions(){
  for(const key of ['What is it waiting on?','Mark waiting','Marked waiting']){
   assert.notEqual(K.t(key),key,`missing ko translation for "${key}"`);
  }
- console.log('PASS bot item Waiting regressions: capability, filter, badge, waiting_reason under title, detail Waiting on card, ko i18n');
+ console.log('PASS bot item Waiting regressions: capability, filter, badge, waiting_reason under title, Waiting on in the item summary, ko i18n');
 }
 async function botInstantLoadingRegressions(){
  const fakePng=Buffer.from('fake-png-bytes').toString('base64');
@@ -3763,9 +3769,8 @@ async function v0334MobileFixesRegressions(){
   f.ctx.connections=[host];
   f.ctx.filteredConnections=()=>[host];
   await f.flush();
-  await f.find('.bot-panel-btn').action();
-  const pRoot=f.ctx.el('div');
-  f.sheets.at(-1)[3](pRoot);
+  const pRoot=await openWork(f);
+  await openItem(pRoot,'it1');
   const yesBtn=pRoot.descendants().find(n=>n.tagName==='BUTTON'&&n.attrs['aria-label']==='Yes');
   assert(yesBtn,'item decision option button exists in Bot Detail Work');
   const pA1=yesBtn.action(),pA2=yesBtn.action();
@@ -3773,6 +3778,7 @@ async function v0334MobileFixesRegressions(){
   const liveYesBtn=pRoot.descendants().find(n=>n.tagName==='BUTTON'&&n.attrs['aria-label']==='Yes');
   assert.equal(liveYesBtn.disabled,true,'MOB-15: Decision button disabled while in flight');
   resolveAnswer({});await Promise.all([pA1,pA2]);
+  await tap(pRoot,'List');
   const startBtn=pRoot.descendants().find(n=>n.tagName==='BUTTON'&&n.attrs['aria-label']==='Start');
   const pS1=startBtn.action(),pS2=startBtn.action();
   assert.equal(sugCalls,1,'MOB-15: Suggestions Start double-tap fires single RPC');
@@ -5159,8 +5165,9 @@ async function botsSheetUxAuditRegressions(){
  await pBody.descendants().find(n=>n.dataset?.botTab==='items').action();
  const closedChip=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Include closed');
  assert.equal(closedChip.getAttribute('aria-pressed'),'false','BC-06: Include closed sets aria-pressed');
- const linkEl=pBody.descendants().find(n=>n.tagName==='A'&&n.className==='bot-link-chip');
+ const linkEl=(await openItem(pBody,'it-1')).querySelectorAll('a').find(n=>n.className==='bot-link-chip');
  assert(linkEl&&linkEl.textContent.endsWith('…')&&linkEl.title===longUrl,'#11 #15: long link chip truncates with ellipsis and preserves full title');
+ await tap(pBody,'List');
  // #11 #7: Sub-sheet Cancel (+ New Item) reopens parent Bot Panel on same tab when dialog is closed.
  const sheetsBefore=f.sheets.length;
  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='+ New Item').action();
@@ -5863,15 +5870,13 @@ async function botUxFinishRegressions(){
  });
  f.ctx.closeSheet=()=>{};
  await f.flush();
- await f.find('.bot-panel-btn').action();
- const panel=f.ctx.el('div');
- f.sheets.at(-1)[3](panel,new AbortController().signal);
+ const panel=await openWork(f);
  await f.flush();
  assert(f.calls.some(c=>c.action==='bots.items.mark_opened'&&c.bot_id==='b1'&&c.up_to_event_id==='51'),'MOB-7/FLOW-9: opening Work marks bot items opened');
 
- // MOB-4: text-only needs_you is auto-expanded and its numbered choices become buttons that answer the item.
- const fbCard=panel.descendants().find(n=>n.dataset?.item==='it-fallback');
- assert.equal(fbCard.querySelector('.bot-item-details').hidden,false,'MOB-4: text-only needs_you reply box is visible without tapping Details');
+ // MOB-4: a text-only needs_you item turns its numbered choices into buttons that answer it, next to an open reply box.
+ const fbCard=await openItem(panel,'it-fallback');
+ assert(seen(fbCard.querySelector('.bot-wr-form').querySelector('textarea')),'MOB-4: text-only needs_you reply box is visible at once');
  const choiceBtns=fbCard.querySelector('.bot-fallback-choices').querySelectorAll('button');
  assert.deepEqual(choiceBtns.map(b=>b.getAttribute('aria-label')),['새 SHA로 v0.4.26 즉시 출고','GitHub 큐 만료 대기 후 v0.4.25 게시']);
  assert(choiceBtns[0].textContent.includes('Recommended')&&!choiceBtns[1].textContent.includes('Recommended'),'(1, 추천) marks only the first choice recommended');
@@ -5881,7 +5886,8 @@ async function botUxFinishRegressions(){
  assert(!f.calls.some(c=>c.action==='bots.item.update'),'fallback choice never posts a plain comment');
 
  // MOB-2: open-ended decision gets its own input with decision_id; partial answers offer Send anyway (skip_remaining).
- const openCard=panel.descendants().find(n=>n.dataset?.item==='it-open');
+ await tap(panel,'List');
+ const openCard=await openItem(panel,'it-open');
  const openForm=openCard.querySelector('.bot-decision-open-form');
  assert(openForm,'MOB-2: open-ended decision renders an inline input');
  const openInput=openForm.querySelector('input');
@@ -5895,14 +5901,14 @@ async function botUxFinishRegressions(){
  f.calls.length=0;
  await anyway.action();
  assert(f.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='it-open'&&c.skip_remaining===true&&c.answer_text==='Target env? → Staging'),'Send anyway resolves the ask with skip_remaining');
- // MOB-2: free text in the card box targets an open decision instead of closing the whole ask.
- const cardArea=openCard.querySelector('textarea');
- cardArea.value='Use the short title';
+ // MOB-2: free text in the reply box targets an open decision instead of closing the whole ask.
+ openCard.querySelector('textarea').value='Use the short title';
  f.calls.length=0;
- await openCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Send answer').action();
+ await tap(openCard.querySelector('.bot-wr-form'),'Send');
  assert(f.calls.some(c=>c.action==='bots.item.answer'&&c.decision_id==='50:1'&&c.answer_text==='Release note title? → Use the short title'),'free text keeps earlier answers by targeting the open decision');
 
  // MOB-3: pending offers render and can be dismissed.
+ await tap(panel,'List');
  assert(panel.textContent.includes('Deploy Bot')&&panel.textContent.includes('Ship releases'),'MOB-3: pending bot offer shown in Work tab');
  f.calls.length=0;
  await panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Not now').action();
@@ -5934,6 +5940,7 @@ async function a2zPrDMobileBotRegressions(){
   {uid:'i-done',number:2,owner_bot_id:'b-ko',status:'done',title:'완료된 작업',events:[],decisions:[]},
  ];
  const f=fixture('bots',{
+  t:koT,
   route:{botId:'b-ko',panel:'work'},
   state:{snapshot:{capabilities:{bots:true,bots_workspace:true},repositories:[{path:'/repo/a',label:'krill'}],agents:[{id:'agy',name:'Antigravity',installed:true}]}},
   rpc:async(req)=>{
@@ -5955,8 +5962,6 @@ async function a2zPrDMobileBotRegressions(){
    return {};
   },
  });
- f.ctx.t=koT;
- f.view.update();
  await f.flush();
  await f.find('.bot-panel-btn').action();
  const panelSheetAc=new AbortController();
@@ -5971,16 +5976,13 @@ async function a2zPrDMobileBotRegressions(){
  await f.flush();
  const shownIds=panel.querySelectorAll('.bot-item-card').map(n=>n.dataset.item);
  assert.deepEqual(shownIds,['i-done'],'H-10(b): Done filter shows only closed items');
- // H-10(c): closed item exposes Reopen ("다시 열기") in detail sheet
- const doneCard=panel.querySelector('.bot-item-card');
- await doneCard.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='활동 이력').action();
- const detailBody=f.ctx.el('div');
- f.sheets.at(-1)[3](detailBody);
- const reopenBtn=detailBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='다시 열기');
- assert(reopenBtn&&!reopenBtn.hidden,'H-10(c): closed item detail shows Reopen button');
- await reopenBtn.action();
+ // H-10(c): closed item exposes Reopen ("다시 열기") in place of Done
+ const detailBody=await openItem(panel,'i-done');
+ assert(!detailBody.querySelectorAll('button').some(b=>b.getAttribute('aria-label')==='완료'&&seen(b)),'H-10(c): a closed item offers no Done');
+ await tap(detailBody,'다시 열기');
  assert(f.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='i-done'&&c.status==='working'),'H-10(c): Reopen sets item status to working');
  // H-11: openEditProjectSheet attaches panel return so aborting sheet returns to Settings tab
+ await tap(panel,'목록');
  await panel.descendants().find(n=>n.dataset?.botTab==='settings').action();
  await f.flush();
  const projBtn=panel.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='프로젝트');
@@ -6727,18 +6729,20 @@ async function imageViewerRegressions(){
   const opened=[];
   const f=fixture('bots',{globals:{},state:{snapshot:{capabilities:{bots:true,image_viewer:true}}}});
   f.M.openImageViewer=o=>opened.push(o);
-  const el=f.ctx.el,t=s=>s;
-  const imgLink=f.M.bots?.formatItemLinkNode?null:null;
-  // Trigger via real item card rendering in bots.js
+  const t=s=>s;
+  const copied=[],toasts=[];f.M.writeClipboardText=async v=>{copied.push(v);};f.ctx.toast=m=>toasts.push(m);
   const botsSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/bots.js'),'utf8');
   const bs=botsSrc.indexOf('const formatItemLinkNode =');const be=botsSrc.indexOf('const formatEventText =');
   const sb={M:f.M,LINK_KIND_LABEL:{file:'File'},safeHref:()=>null};vm.createContext(sb);
   const fmt=vm.runInContext(botsSrc.slice(bs,be)+'\nformatItemLinkNode;',sb);
-  const btn=fmt(el,{file:'/tmp/chart.png'},t,false,(p,n)=>f.M.openImageViewer({path:p,name:n}));
-  const plain=fmt(el,{file:'/tmp/notes.md'},t,false,(p,n)=>f.M.openImageViewer({path:p,name:n}));
+  const open=(p,n)=>f.M.openImageViewer({path:p,name:n});
+  const btn=fmt(f.ctx,t,{file:'/tmp/chart.png'},false,open);
+  const plain=fmt(f.ctx,t,{file:'/tmp/notes.md'},false,open);
   assert.equal(btn.tagName,'BUTTON');assert(String(btn.className).includes('bot-link-image'));
-  btn.dispatchEvent(new Event('click'));assert.equal(opened[0].path,'/tmp/chart.png');assert.equal(opened[0].name,'chart.png');
-  assert.equal(plain.tagName,'SPAN');assert(String(plain.className).includes('muted'));
+  btn.dispatchEvent(new Event('click'));await f.flush();assert.equal(opened[0].path,'/tmp/chart.png');assert.equal(opened[0].name,'chart.png');
+  assert.equal(plain.tagName,'BUTTON');plain.dispatchEvent(new Event('click'));await f.flush();
+  assert.deepEqual([copied,toasts,opened.length],[['/tmp/notes.md'],['Path copied'],1],'a file the phone cannot show is copied as a path');
+  assert.equal(fmt(f.ctx,t,{dispatch:'disp-1'},true,open),null);assert.equal(fmt(f.ctx,t,{dispatch:'disp-1'},false,open).textContent,'Linked task');
   f.abort.abort();
  }
  // 4. Krill Drop View button + inferred image MIME on Download (screens/details.js).
@@ -7510,8 +7514,7 @@ async function v0522MobileSweepRegressions(){
   assert.equal(mountedSids.at(-1),42,'#/bots/b1/chat/42 selects secondary session 42 instead of Home 10');
   fChat.abort.abort();
 
-  // 1c. bots.js #/bots/b1/item/it-9 opens Items drawer directly, expands it-9, and scrolls to it!
-  let scrolledItem=0;
+  // 1c. bots.js #/bots/b1/item/it-9 opens that item itself, and List then shows the others.
   const fItem=fixture('bots',{
    route:{botId:'b1',itemUid:'it-9'},
    state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[]},sessions:new Map(),chatCache:new Map(),ui:{}},
@@ -7520,18 +7523,17 @@ async function v0522MobileSweepRegressions(){
     return {};
    }
   });
-  const origEl=fItem.ctx.el;
-  fItem.ctx.el=(...a)=>{const n=origEl(...a);n.scrollIntoView=()=>{if(n.dataset?.item==='it-9')scrolledItem++;};return n;};
   fItem.view.update();
   await fItem.flush();
   assert(fItem.sheets.length>0,'#/bots/b1/item/it-9 opens Items drawer automatically');
   const panelBody=fItem.ctx.el('div');
   fItem.sheets.at(-1)[3](panelBody,new AbortController().signal);
   await fItem.flush();
-  const targetCard=panelBody.descendants().find(n=>n.dataset?.item==='it-9');
-  assert(targetCard,'target item card rendered in drawer');
-  assert(targetCard.className.includes('is-expanded'),'deep-linked item is expanded');
-  assert(scrolledItem>=1,'deep-linked item scrolled into view');
+  assert(seen(panelBody.querySelector('.bot-wr-view')),'deep link opens the item view');
+  assert.equal(panelBody.querySelector('.bot-wr-name').textContent,'Target Item','deep link opens the right item');
+  await tap(panelBody,'List');
+  assert.equal(panelBody.querySelectorAll('.bot-item-card').filter(seen).length,2,'List shows every item after a deep link');
+  assert.equal(fItem.doc.activeElement?.parentElement?.dataset?.item,'it-9','focus returns to the row of the item just closed');
   fItem.abort.abort();
 
   // 1d. Multi-host #/bots/b2/chat/77 switches from active Host A to owning Host B!
@@ -8211,7 +8213,7 @@ async function v0525AuditAndUxFixesRegressions(){
  }
  // 3) Part B #5 + Perf #5 + Part C #9/#14: loadToolsList stops retrying on error, Needs You sorted first, Settings button active state, decisionsBox keeps input focus across redraw
  {
-  let toolsCalls=0;
+  let toolsCalls=0,later=[];
   const f=fixture('bots',{
    route:{botId:'bot-a'},
    state:{snapshot:{capabilities:{bots:true},sessions:[]}},
@@ -8219,23 +8221,32 @@ async function v0525AuditAndUxFixesRegressions(){
     if(req.action==='bots.list')return {bots:[{id:'bot-a',name:'Alpha',agent_id:'claude'}]};
     if(req.action==='bots.items')return {items:[
      {uid:'it-wait',owner_bot_id:'bot-a',title:'Waiting item',status:'waiting'},
-     {uid:'it-need',owner_bot_id:'bot-a',title:'Needs item',status:'needs_you',events:[{id:'ev1',kind:'question',decisions:[{question:'Why?',options:[]}]}]},
+     {uid:'it-need',owner_bot_id:'bot-a',title:'Needs item',status:'needs_you',events:[{id:'ev1',kind:'question',decisions:[{question:'Why?',options:[]}]},...later]},
     ]};
     if(req.action==='bots.tools.list'){toolsCalls++;throw Error('unsupported');}
     return {};
    },
   });
   await f.flush();
-  f.find('.bot-panel-btn')?.action?.();
-  const panelBody=f.ctx.el('div');f.sheets.at(-1)[3](panelBody,new AbortController().signal);
-  const cards=panelBody.querySelectorAll('.bot-item-card');
-  assert.equal(cards[0].dataset.item,'it-need','Part C #14: Needs You items sorted first in Bot Drawer');
-  const openIn=cards[0].querySelector('.bot-decision-open-form')?.querySelector('input');
+  const panelBody=await openWork(f);
+  assert.equal(panelBody.querySelector('.bot-item-card').dataset.item,'it-need','Part C #14: Needs You items sorted first in Bot Drawer');
+  const needView=await openItem(panelBody,'it-need');
+  const openIn=needView.querySelector('.bot-decision-open-form')?.querySelector('input');
   assert(openIn,'open-ended decision input rendered');
   openIn.focus();
   f.view.update();
-  assert.equal(cards[0].querySelector('.bot-decision-open-form')?.querySelector('input'),openIn,'Perf #5: background redraw preserves open-ended decision input identity');
+  assert.equal(needView.querySelector('.bot-decision-open-form')?.querySelector('input'),openIn,'Perf #5: background redraw preserves open-ended decision input identity');
   assert.equal(f.doc.activeElement,openIn,'Perf #5: background redraw preserves decision input focus');
+  // The bot adds to its question while the answer is being typed.
+  later=[{id:'ev2',kind:'commented',actor:{bot:{bot_id:'bot-a'}},text:'The staging key expires today.',created_at_ms:Date.now()}];
+  f.state.snapshot.bots={needs_you:1};f.view.update();
+  for(const tm of [...f.timers.values()])if(tm.ms===300)tm.fn();
+  await f.flush();
+  assert(needView.querySelector('.bot-timeline').textContent.includes('expires today'),'the later bot message arrived');
+  assert(needView.querySelector('.bot-wr-gate').textContent.includes('expires today'),'the decision card shows what the bot said last');
+  assert.equal(needView.querySelector('.bot-decision-open-form')?.querySelector('input'),openIn,'a later bot message keeps the answer field');
+  assert.equal(f.doc.activeElement,openIn,'a later bot message keeps the typing focus');
+  await tap(panelBody,'List');
   // Switch to Settings tab: button gets active class and failed loadToolsList is called once (no infinite retry)
   const settingsBtn=panelBody.querySelector('.bot-panel-settings-btn');
   settingsBtn.action();await f.flush();
@@ -8723,7 +8734,7 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
   assert.equal(upRpc.length,2,'reconnect with empty daemon language re-syncs');
   assert.deepEqual({...upRpc[1]},{action:'ui.prefs_set',language:'ko',translate_thinking:false});
 
-  // 4. v0.5.29 urgent iPhone bugfix: brand-new bot-item-card with real app.js M.voice.attach synchronously invoking hostId() before entry assignment must not throw TypeError (evaluating 'entry.current') and must resolve exact hostId/targetId
+  // 4. v0.5.29 urgent iPhone bugfix: opening an item with real app.js M.voice.attach, which calls hostId() at once, must not throw and must resolve the exact hostId/targetId
   {
    const voiceSlice=appLines.slice(appLines.findIndex(l=>l.includes('const voiceEncodeWav=')),appLines.findIndex(l=>l.includes('M.voice='))+1).join('\n');
    const hostIdsSeen=[];
@@ -8769,16 +8780,16 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
     },
    };
    await bf.flush();
-   // Open Bot Panel (Items tab) -> creates a brand-new bot-item-card with cardMap empty!
-   await bf.find('.bot-panel-btn').action();
-   const panelBody=bf.ctx.el('div');
-   assert.doesNotThrow(()=>{bf.sheets.at(-1)[3](panelBody);},'brand-new bot-item-card with real M.voice.attach must not throw TypeError on entry.current');
-   const card=panelBody.querySelector('.bot-item-card');
-   assert(card,'bot-item-card rendered cleanly');
-   assert(hostIdsSeen.includes('h-remote'),'cardVoice hostId resolved item._hostId synchronously before entry assignment');
-   assert(targetIdsSeen.includes('itm-voice-1'),'cardVoice targetId resolved item.uid synchronously before entry assignment');
-   const voiceCtl=card.querySelector('.voice-ctl');
-   assert(voiceCtl&&voiceCtl.hidden===false,'cardVoice mic visible because h-remote has voice_available=true');
+   const panelBody=await openWork(bf);
+   assert(!targetIdsSeen.includes('itm-voice-1'),'list rows start no voice control of their own');
+   const itemView=await openItem(panelBody,'itm-voice-1');
+   assert(hostIdsSeen.includes('h-remote'),'item voice resolves item._hostId synchronously');
+   assert(targetIdsSeen.includes('itm-voice-1'),'item voice resolves item.uid synchronously');
+   const form=itemView.querySelector('.bot-wr-form');
+   const voiceCtl=form.querySelector('.voice-ctl');
+   assert(voiceCtl&&voiceCtl.hidden===false,'item mic visible because h-remote has voice_available=true');
+   await tap(panelBody,'List');await openItem(panelBody,'itm-voice-1');
+   assert.equal(form.querySelectorAll('.voice-ctl').length,1,'opening an item again never adds a second mic');
    bf.abort.abort();
   }
 
@@ -8993,12 +9004,40 @@ async function s60MobileStabilityRegressions(){
 }
 async function botMobileVariantARegressions(){
  const contract=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/bot_workroom_mobile_fixtures.json'),'utf8'));
+ // The replies used here carry exactly the keys the daemon contract promises, so neither fixture can drift alone.
+ {
+  const promised=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/bot_workroom_contract.json'),'utf8')).actions;
+  const keys=o=>Object.keys(o).sort();
+  for(const name of ['workroom_active','workroom_settled']){
+   const room=contract[name].response.workroom;
+   assert.deepEqual(keys(room),[...promised.workroom.workroom_keys].sort(),`${name} matches workroom_keys`);
+   for(const f of room.changed_files)assert.deepEqual(keys(f),[...promised.workroom.changed_file_keys].sort());
+  }
+  for(const name of ['workroom_diff','workroom_diff_none']){
+   assert.deepEqual(keys(contract[name].response),[...promised.workroom_diff.data_keys].sort(),`${name} matches data_keys`);
+   assert.deepEqual(keys(contract[name].request),['action',...promised.workroom_diff.request_required].sort());
+   assert(promised.workroom_diff.diff_status_values.includes(contract[name].response.diff_status));
+  }
+ }
  const botObj={id:'b-va',name:'Code Bot',agent_id:'claude',model:'sonnet',paused:false};
  const itemsData=[
   {uid:'it-done',owner_bot_id:'b-va',title:'Badge delay',status:'done',description:'Fixed polling',events:[]},
   {uid:'it-work',owner_bot_id:'b-va',title:'Swipe reply',status:'working',version:1,description:'Implement swipe',links:[{url:'https://example.com/pr/42'}],events:[{id:2,kind:'commented',actor:{bot:{id:'b-va'}},text:'Working on touch handler',created_at_ms:1700000002000}]},
-  {uid:'it-ask',owner_bot_id:'b-va',title:'Token refresh',status:'needs_you',version:1,description:'Pick retry policy',events:[{id:1,kind:'status_changed',to_status:'needs_you',actor:{bot:{id:'b-va'}},text:'Choose retry policy',decisions:[{question:'Retry policy?',options:['Retry 3x','Immediate logout'],recommended:0}],created_at_ms:1700000001000}]},
+  {uid:'it-ask',owner_bot_id:'b-va',title:'Token refresh',status:'needs_you',version:1,description:'Pick retry policy',events:[{id:1,kind:'status',actor:{bot:{bot_id:'b-va'}},text:'status -> needs_you',decisions:[{question:'Retry policy?',options:['Retry 3x','Immediate logout'],recommended:0}],created_at_ms:1700000001000}]},
  ];
+ // List rows say how the linked worker ended, from the snapshot alone, unless the bot wrote something newer.
+ {
+  const at=1700000000000,said=(text,created_at_ms)=>({id:created_at_ms,kind:'commented',actor:{bot:{bot_id:'b-va'}},text,created_at_ms});
+  const workers={ok:['succeeded','Guard added\nTests pass'],bad:['failed','No access'],cut:['stopped',null],old:['succeeded','First pass'],busy:['active',null]};
+  const events={ok:[said('Started',at),said('[dispatch:ok settled] worker=w status=succeeded summary=Guard added',at+90000)],old:[said('Second pass started',at+90000)],busy:[said('Reading the code',at)]};
+  const f=fixture('bots',{route:{botId:'b-va'},
+   state:{connection:{phase:'ready',generation:1},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],orchestration:{dispatches:Object.entries(workers).map(([id,[status,summary]])=>({id,run_id:'r1',worker_name:'w',status,summary,started_at_ms:at,ended_at_ms:status==='active'?null:at+60000}))}},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>req.action==='bots.workspace'?{bot:botObj,bots:[botObj],items:Object.keys(workers).map(uid=>({uid,owner_bot_id:'b-va',title:uid,status:'working',description:'Goal',links:[{dispatch:uid}],events:events[uid]||[]})),statuses:[],suggestions:[],requests:[],sessions:[],etag:'e-w'}:{}});
+  await f.flush();
+  const lines=Object.fromEntries((await openWork(f)).querySelectorAll('.bot-item-card').map(c=>[c.dataset.item,c.querySelector('.bot-item-line').textContent]));
+  assert.deepEqual(lines,{ok:'Guard added',bad:'failed · No access',cut:'Stopped',old:'Second pass started',busy:'Reading the code'},'worker outcome in the list');
+  f.abort.abort();
+ }
  // 1. Legacy daemon (bots_workroom absent/false): NEVER calls bots.item.workroom/followup, uses safe fallback, read-only archive blocks chat, header excludes done items
  {
   const replyTargets=[];
@@ -9036,22 +9075,34 @@ async function botMobileVariantARegressions(){
   f.sheets.at(-1)[3](pb,new AbortController().signal);
   const cardOrder=pb.querySelectorAll('.bot-item-card').map(c=>c.dataset.item);
   assert.deepEqual(cardOrder,['it-ask','it-work','it-done'],'Variant A: work list sorts needs_you -> working -> done');
-  // Item card swipe guard: touchcancel and <pre> touch must NOT trigger reply
+  assert.deepEqual(pb.querySelectorAll('.bot-item-group').map(n=>n.textContent),['Needs you1','In progress1','Done1'],'status groups name themselves with a count');
+  assert.deepEqual(pb.querySelectorAll('.bot-item-line').map(n=>n.textContent),['Retry policy?','Working on touch handler','Fixed polling'],'each row says the one thing that matters now');
+  assert(pb.querySelectorAll('.bot-item-meta')[1].textContent.includes('Links 1'),'a row counts its links');
+  await pb.descendants().find(n=>n.dataset?.statusFilter==='working').action();
+  assert.deepEqual(pb.querySelectorAll('.bot-item-card').map(c=>c.dataset.item),['it-work'],'status filter chips still narrow the list');
+  assert.equal(pb.querySelectorAll('.bot-item-group').length,0,'one filtered status needs no heading');
+  await pb.descendants().find(n=>n.dataset?.statusFilter==='all').action();
+  // Row swipe guard: a vertical scroll and touchcancel must NOT trigger reply
   const askCardForSwipe=pb.querySelectorAll('.bot-item-card')[0];
-  const preEl=f.ctx.el('pre','code block');
-  askCardForSwipe.append(preEl);
   const mkT=(type,x,y,target)=>{const ev=new Event(type);ev.touches=type==='touchend'||type==='touchcancel'?[]:[{clientX:x,clientY:y}];if(target)Object.defineProperty(ev,'target',{value:target});return ev;};
-  preEl.dispatchEvent(mkT('touchstart',200,20,preEl));
-  askCardForSwipe.dispatchEvent(mkT('touchmove',120,22,preEl));
-  askCardForSwipe.dispatchEvent(mkT('touchend',120,22,preEl));
-  assert.equal(replyTargets.length,0,'Must-Fix 3: item card ignores swipe starting in <pre>');
+  askCardForSwipe.dispatchEvent(mkT('touchstart',200,20,askCardForSwipe));
+  askCardForSwipe.dispatchEvent(mkT('touchmove',196,60,askCardForSwipe));
+  askCardForSwipe.dispatchEvent(mkT('touchmove',120,62,askCardForSwipe));
+  askCardForSwipe.dispatchEvent(mkT('touchend',120,62,askCardForSwipe));
+  assert.equal(replyTargets.length,0,'scrolling the list never turns into a reply');
   askCardForSwipe.dispatchEvent(mkT('touchstart',200,20,askCardForSwipe));
   askCardForSwipe.dispatchEvent(mkT('touchmove',120,22,askCardForSwipe));
   askCardForSwipe.dispatchEvent(mkT('touchcancel',120,22,askCardForSwipe));
   assert.equal(replyTargets.length,0,'Must-Fix 3: item card touchcancel cancels swipe without reply');
+  askCardForSwipe.dispatchEvent(mkT('touchstart',200,20,askCardForSwipe));
+  askCardForSwipe.dispatchEvent(mkT('touchmove',120,22,askCardForSwipe));
+  askCardForSwipe.dispatchEvent(mkT('touchend',120,22,askCardForSwipe));
+  assert.equal(replyTargets.length,1,'a left swipe on a row replies in chat');
+  replyTargets.length=0;
   // Reply button on item card forwards real BotItem flag to chatHandle.setReplyTarget
   const rBtn=pb.querySelector('.bot-item-reply-btn');
   assert(rBtn,'Variant A: item card has reply fallback button');
+  assert.equal(rBtn.getAttribute('aria-label'),'Reply');
   await rBtn.action();
   assert.equal(replyTargets.at(-1)?.itemId,'it-ask','Variant A: item reply forwards target to chat composer');
   assert.equal(replyTargets.at(-1)?.isBotItem,true,'Must-Fix 4: item reply marks isBotItem=true');
@@ -9153,7 +9204,8 @@ async function botMobileVariantARegressions(){
   emit(initialInput,'input');
   emit(fuForm,'submit');
   await f.flush();
-  assert(pb.descendants().find(n=>String(n.className||'').includes('bot-wr-note')&&String(n.className||'').includes('is-rejected'))?.textContent.includes('worker already finished'),'Must-Fix 1: shows rejected reason');
+  const rejected=pb.querySelector('.bot-wr-note');
+  assert(rejected.classList.contains('is-rejected')&&rejected.textContent.includes('The bot is paused. Resume it, then send again.'),'Must-Fix 1: shows rejected reason in plain words');
   assert.equal(initialInput.value,'Too late message','Must-Fix 1: rejected followup keeps input draft for retry');
   // Changes & session tab: renders #71 workroom contract fields and Stop work requires confirm
   await pb.descendants().find(n=>n.dataset?.workroomTab==='diff').action();
@@ -9164,19 +9216,164 @@ async function botMobileVariantARegressions(){
   assert(pb.textContent.includes('mobile-swipe-worker'),'Must-Fix 1: renders worker_name');
   assert(pb.textContent.includes('+22 -7'),'Must-Fix 1: renders total_added/total_removed');
   assert(pb.textContent.includes('chat.js'),'Must-Fix 1: renders changed_files path');
+  assert.equal(pb.querySelector('.bot-wr-file').tagName,'DIV','a desktop without per-file patches does not offer to open one');
   // Stop button triggers confirmation step first (does NOT immediately call stop_worker!)
+  pb.querySelector('.bot-wr-content').scrollHeight=900;
   await pb.querySelector('.bot-wr-stop').action();
+  assert.equal(pb.querySelector('.bot-wr-content').scrollTop,900,'the confirm buttons are never left under the dock');
   assert(!f.calls.some(c=>c.action==='bots.item.stop_worker'),'Must-Fix 5: Stop work requires confirmation step');
   await pb.querySelector('.bot-wr-stop-confirm-btn').action();
   await f.flush();
   const stopCall=f.calls.find(c=>c.action==='bots.item.stop_worker');
   assert(stopCall&&stopCall.item_id==='it-work'&&stopCall.request_id&&stopCall.bot_id===undefined,'Must-Fix 1/5: confirmed Stop work sends bots.item.stop_worker with item_id & request_id (no bot_id)');
-  // workroom: null renders cleanly without error
-  wrRes=contract.workroom_null.response;
-  await pb.querySelector('.bot-wr-stop-cancel-btn')?.action?.();
-  await pb.descendants().find(n=>n.dataset?.workroomTab==='chat').action();
-  wrRes={ok:true,item:contract.workroom_null.response.item,workroom:null};
-  pb.querySelector('.bot-wr-back').action();
+  assert(pb.querySelector('.bot-wr-note').textContent.includes('Session stopped'),'the result of stopping is said once, in place');
+  // A worker that cannot be stopped says why instead of looking stopped.
+  stopRes=contract.stop_worker_not_stopped.response;
+  await pb.querySelector('.bot-wr-stop').action();
+  await tap(pb,'Cancel');
+  assert(!pb.querySelector('.bot-wr-stop-confirm-btn')&&f.calls.filter(c=>c.action==='bots.item.stop_worker').length===1,'Cancel leaves the worker alone');
+  await tap(pb,'Stop work');await tap(pb,'Confirm stop');await f.flush();
+  assert(pb.querySelector('.bot-wr-note').classList.contains('is-rejected')&&pb.querySelector('.bot-wr-note').textContent.includes('no longer running'),'a worker that cannot be stopped says why');
+  f.abort.abort();
+ }
+ // 2b. An item without a worker, and a workroom reply that fails: the goal, reason and actions never disappear.
+ {
+  let fail=true;
+  const f=fixture('bots',{
+   route:{botId:'b-va'},
+   state:{connection:{phase:'ready',generation:1},snapshot:{capabilities:{bots:true,bots_bundle:true,bots_workroom:true,bots_workroom_diff:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[{...contract.workroom_null.response.item,owner_bot_id:'b-va'}],statuses:[],suggestions:[],requests:[],sessions:[],etag:'e-null'};
+    if(req.action==='bots.item.workroom'){if(fail)throw Error('timeout');return contract.workroom_null.response;}
+    return {};
+   },
+  });
+  await f.flush();
+  const view=await openItem(await openWork(f),'it-meta');
+  const hero=view.querySelector('.bot-wr-hero');
+  for(const part of ['Draft release notes','Waiting on changelog review','Notes approved','Owner review'])assert(hero.textContent.includes(part),`summary keeps "${part}" before the reply`);
+  await f.flush();
+  await view.descendants().find(n=>n.dataset?.workroomTab==='diff').action();
+  assert(view.textContent.includes('Diff could not be loaded.'),'a failed reply is said, not hidden');
+  fail=false;
+  await tap(view,'Retry');await f.flush();
+  assert(view.textContent.includes('No active workroom session'),'an item without a worker says so');
+  assert(!view.textContent.includes('Diff could not be loaded.'));
+  for(const part of ['Waiting on changelog review','Notes approved','Owner review'])assert(hero.textContent.includes(part),`summary keeps "${part}" after the reply`);
+  f.abort.abort();
+ }
+ // 2c. Finished worker: report card, one entry per worker, real patch per file, quiet untracked file, retry and long-diff note.
+ {
+  const settled=contract.workroom_settled.response,chatPath=settled.workroom.changed_files[0].path;
+  let diffRes=()=>{throw Error('timeout');};
+  const f=fixture('bots',{
+   route:{botId:'b-va'},
+   state:{connection:{phase:'ready',generation:1},snapshot:{capabilities:{bots:true,bots_bundle:true,bots_workroom:true,bots_workroom_diff:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[{...settled.item,owner_bot_id:'b-va',done_means:'Swipes work'}],statuses:[],suggestions:[],requests:[],sessions:[],etag:'e-set'};
+    if(req.action==='bots.item.workroom')return settled;
+    if(req.action==='bots.item.workroom.diff')return diffRes(req);
+    if(req.action==='bots.item.followup')return {ok:true,item:settled.item,delivery:'delivered',routed_to:'bot_home',reason:'worker already settled; routed to bot home'};
+    return {};
+   },
+  });
+  await f.flush();
+  const pb=await openWork(f);
+  assert.equal(pb.querySelector('.bot-item-line').textContent,'Swipe guard finished','a row shows the report, never the raw settled record');
+  const view=await openItem(pb,'it-work');
+  await f.flush();
+  const story=view.querySelector('.bot-timeline'),cards=story.querySelectorAll('.bot-timeline-item');
+  assert.deepEqual(cards.map(c=>c.querySelector('strong').textContent),['Code Bot','You','Worker mobile-swipe-worker'],'who did what, in order');
+  const report=cards.at(-1);
+  assert(report.textContent.includes('Node checks pass.')&&report.textContent.includes('Done'),'the full worker report replaces the short record');
+  assert(!story.textContent.includes('[dispatch:')&&!story.textContent.includes('cwd='),'raw records never reach the story');
+  const body=report.querySelector('.bot-fold');
+  assert(body.classList.contains('is-folded'),'a long report starts at three lines');
+  await tap(report,'Show more');
+  assert(!body.classList.contains('is-folded'));
+  f.view.update();
+  assert.equal(story.querySelectorAll('.bot-timeline-item').at(-1),report,'an open report survives a background refresh');
+  assert(cards[1].classList.contains('mine'),'your own instructions stand apart');
+  const hero=view.querySelector('.bot-wr-hero').textContent;
+  assert(hero.includes('mobile-swipe-worker')&&hero.includes('worktree/swipe')&&hero.includes('Swipes work'),'worker, branch and goal stay in the summary');
+  assert(!hero.includes('Linked task'),'a named worker needs no second chip');
+  // Changes tab: the file row opens its own patch.
+  await view.descendants().find(n=>n.dataset?.workroomTab==='diff').action();
+  assert.equal(view.descendants().find(n=>n.dataset?.workroomTab==='diff').textContent,'Changes & session 2');
+  const [chatRow,noteRow]=view.querySelectorAll('.bot-wr-file');
+  assert.equal(chatRow.tagName,'DETAILS');assert.equal(chatRow.querySelector('strong').textContent,'chat.js','the file name comes before its folder');
+  assert.equal(noteRow.tagName,'DETAILS','a file the worker just created opens like any other');
+  assert(noteRow.textContent.includes('New file')&&!noteRow.textContent.includes('+0'),'an untracked file is not shown as an empty change');
+  const open=async(row=chatRow)=>{row.open=true;emit(row,'toggle');await f.flush();};
+  await open();
+  assert.deepEqual({...f.calls.find(c=>c.action==='bots.item.workroom.diff')},contract.workroom_diff.request);
+  assert(chatRow.textContent.includes('Diff could not be loaded.'));
+  diffRes=()=>contract.workroom_diff.response;
+  await tap(chatRow,'Retry');await f.flush();
+  const pre=chatRow.querySelector('.git-patch');
+  assert(pre.querySelectorAll('.diff-added').some(n=>n.textContent.includes('+if (inCodeBlock'))&&pre.querySelectorAll('.diff-deleted').some(n=>n.textContent.includes('-const reply = true;')),'added and removed lines are marked');
+  assert(!pre.textContent.includes('diff --git')&&pre.textContent.startsWith('@@'),'the patch starts at the first change');
+  assert(!chatRow.textContent.includes('only the first part'));
+  f.view.update();
+  assert.equal(view.querySelector('.git-patch'),pre,'an open patch survives a background refresh');
+  diffRes=()=>({...contract.workroom_diff.response,truncated:true});
+  chatRow.open=false;emit(chatRow,'toggle');await open();
+  assert(chatRow.textContent.includes('only the first part is shown'),'a cut patch says so');
+  diffRes=()=>contract.workroom_diff_none.response;
+  chatRow.open=false;emit(chatRow,'toggle');await open();
+  assert(chatRow.textContent.includes('No current diff for this file.'),'a file that no longer differs says so');
+  diffRes=req=>({path:req.path,patch:'--- /dev/null\n+++ b/notes/swipe.md\n@@ -0,0 +1,1 @@\n+Swipe notes\n',truncated:false,diff_status:null});
+  await open(noteRow);
+  assert.equal(noteRow.querySelector('.diff-added').textContent.trim(),'+Swipe notes','a new file shows its content');
+  diffRes=req=>({path:req.path,patch:'',truncated:true,diff_status:null});
+  noteRow.open=false;emit(noteRow,'toggle');await open(noteRow);
+  assert(noteRow.textContent.includes('Diff is too large to display on mobile'),'a huge new file says why it stays closed');
+  // A finished worker cannot read the text, so the note says who will.
+  const reply=view.querySelector('.bot-wr-form').querySelector('textarea');
+  reply.value='One more thing';emit(reply,'input');emit(view.querySelector('.bot-wr-form'),'submit');await f.flush();
+  assert.equal(view.querySelector('.bot-wr-note').textContent,'Delivered to Code Bot. The worker has finished, so the bot will pick this up.');
+  await tap(view,'Done');
+  assert(!seen(view.querySelector('.bot-wr-note')),'the note leaves with the next action');
+  f.abort.abort();
+ }
+ // 2d. Several open questions: typed text must say which one it answers, so it never goes out as a plain follow-up.
+ {
+  const ask={uid:'it-two',owner_bot_id:'b-va',title:'Two questions',status:'needs_you',events:[
+   ...Array.from({length:9},(_,i)=>({id:i+1,kind:'commented',actor:{bot:{bot_id:'b-va'}},text:`note ${i+1}`,created_at_ms:1700000000000+i})),
+   {id:20,kind:'commented',actor:{bot:{bot_id:'b-va'}},text:'Pick',decisions:[{question:'Env?',options:['A','B']},{question:'Title?',options:[]}],created_at_ms:1700000002000},
+  ]};
+  let hold=null;
+  const f=fixture('bots',{
+   route:{botId:'b-va'},
+   state:{connection:{phase:'ready',generation:1},snapshot:{capabilities:{bots:true,bots_bundle:true,bots_workroom:true},sessions:[]},sessions:new Map(),chatCache:new Map()},
+   rpc:async req=>{
+    if(req.action==='bots.workspace')return {bot:botObj,bots:[botObj],items:[{...ask}],statuses:[],suggestions:[],requests:[],sessions:[],etag:'e-two'};
+    if(req.action==='bots.item.workroom')return {ok:true,item:{...ask},workroom:null};
+    if(req.action==='bots.item.answer'){hold=deferred();return hold.promise;}
+    return {};
+   },
+  });
+  await f.flush();
+  const view=await openItem(await openWork(f),'it-two');
+  await f.flush();
+  const story=view.querySelector('.bot-timeline');
+  assert.equal(story.querySelectorAll('.bot-timeline-item').length,8);
+  await tap(view,'Show 2 earlier');
+  assert.equal(story.querySelectorAll('.bot-timeline-item').length,10,'the whole history is one tap away');
+  const input=view.querySelector('.bot-wr-form').querySelector('textarea');
+  input.value='Staging please';emit(input,'input');
+  const sending=tap(view.querySelector('.bot-wr-form'),'Send').catch(e=>e);
+  await f.flush();
+  assert(!f.calls.some(c=>c.action==='bots.item.followup'));
+  const sent=f.calls.find(c=>c.action==='bots.item.answer');
+  assert(sent.decision_id&&sent.answer_text==='Title? → Staging please','the answer names its question');
+  assert.equal(input.value,'','the field clears at once');
+  assert(story.textContent.includes('Staging please')&&story.textContent.includes('Sending…'),'the message shows right away as sending');
+  input.value='one more thing';emit(input,'input');
+  hold.reject(Error('network lost'));await sending;
+  assert.equal(input.value,'Staging please\none more thing','a failed send gives the text back without losing newer typing');
+  assert.equal(f.state.drafts.get('bot-item:it-two'),input.value);
+  assert(!story.textContent.includes('Sending…'),'nothing keeps looking like it is still going out');
   f.abort.abort();
  }
  // 3. can_stop: false hides Stop work button; workroom: null handled cleanly
@@ -9200,14 +9397,14 @@ async function botMobileVariantARegressions(){
   assert(!pb.querySelector('.bot-wr-stop'),'Must-Fix 5: Stop work hidden when can_stop is false');
   f.abort.abort();
  }
- // 4. client.js 45s timeout list includes all 3 workroom actions
+ // 4. client.js 45s timeout list includes every workroom action
  {
   const clientSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/client.js'),'utf8');
-  for(const act of ['bots.item.workroom','bots.item.followup','bots.item.stop_worker']){
+  for(const act of ['bots.item.workroom','bots.item.workroom.diff','bots.item.followup','bots.item.stop_worker']){
    assert(clientSrc.includes(`"${act}"`),`Must-Fix 5: client.js LONG_RPC_ACTIONS missing ${act}`);
   }
  }
- console.log('PASS botMobileVariantARegressions: #71 contract fixture, capability gating, persistent IME textarea, swipe guards, confirmation stop, can_stop, active count, 45s timeout');
+ console.log('PASS botMobileVariantARegressions: contract fixtures, capability gating, grouped rows, persistent IME textarea, swipe guards, worker report, file patches, give-back on failure, confirmation stop, can_stop, active count, 45s timeout');
 }
 // The timer also keeps Node alive: with only unref'd timers left it would exit 0 halfway through.
 if(require.main===module){const watchdog=setTimeout(()=>{console.error('Screen checks did not settle');process.exit(1);},60000);main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));}

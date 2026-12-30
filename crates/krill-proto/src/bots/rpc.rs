@@ -26,8 +26,8 @@ use super::types::{
     BotMemoryTidyConfig, BotMemoryTidyStatus, BotMemoryTopicInfo, BotNotifications, BotOffer,
     BotParallelTurn, BotRecentChat, BotScheduleConfig, BotSessionKind, BotSessionLifecycle,
     BotSessionSummary, BotSettingsExtras, BotSlug, BotSuggestion, BotToolRelayStatus,
-    BotToolServerStatus, ComposioConnectionInfo, DefaultTrackerBots, ExternalBotCandidate,
-    ExternalBotSourceApp, ExternalSource, LookAroundEvery, TidyEvery,
+    BotToolServerStatus, BotWorkroomDetails, ComposioConnectionInfo, DefaultTrackerBots,
+    ExternalBotCandidate, ExternalBotSourceApp, ExternalSource, LookAroundEvery, TidyEvery,
 };
 
 /// Dedicated client-to-daemon frame kind for Krill Bots RPC.
@@ -2488,6 +2488,49 @@ fn decode_multi_meta<'a>(
     Ok(next)
 }
 
+/// [`BotWorkroomDetails`] fields added after v0.6.0, carried after the waiting and multi metas.
+/// N-1 decoders ignore bytes after the multi meta.
+type WorkroomLiveMeta<S> = (
+    Option<S>,
+    Option<crate::SessionId>,
+    Option<S>,
+    Option<S>,
+    Option<u64>,
+    Option<u64>,
+);
+
+fn workroom_live_meta(w: &BotWorkroomDetails) -> WorkroomLiveMeta<&str> {
+    (
+        w.worker_summary.as_deref(),
+        w.session_id,
+        w.live_status.as_deref(),
+        w.live_status_title.as_deref(),
+        w.started_at_ms,
+        w.ended_at_ms,
+    )
+}
+
+fn workroom_has_live_meta(w: &BotWorkroomDetails) -> bool {
+    workroom_live_meta(w) != WorkroomLiveMeta::default()
+}
+
+fn decode_workroom_live_meta(
+    tail: &[u8],
+    w: &mut BotWorkroomDetails,
+) -> Result<(), crate::ipc::Error> {
+    let (meta, _rest) = postcard::take_from_bytes::<WorkroomLiveMeta<String>>(tail)
+        .map_err(crate::ipc::Error::Codec)?;
+    (
+        w.worker_summary,
+        w.session_id,
+        w.live_status,
+        w.live_status_title,
+        w.started_at_ms,
+        w.ended_at_ms,
+    ) = meta;
+    Ok(())
+}
+
 /// Indices of `decisions` whose `multi` flag must ride the `UpdateItem` request trailer.
 fn decision_multi_indices(decisions: &[BotItemDecision]) -> Vec<u32> {
     decisions
@@ -2809,11 +2852,20 @@ impl BotRpcResponse {
                 );
             }
             Self::BotItemWorkroom(w)
-                if item_has_waiting_meta(&w.item) || item_has_multi_meta(&w.item) =>
+                if item_has_waiting_meta(&w.item)
+                    || item_has_multi_meta(&w.item)
+                    || workroom_has_live_meta(&w.workroom) =>
             {
+                let live = workroom_has_live_meta(&w.workroom);
                 append_waiting_meta(&mut body, &w.item)?;
-                if item_has_multi_meta(&w.item) {
+                if live || item_has_multi_meta(&w.item) {
                     append_multi_meta(&mut body, &w.item)?;
+                }
+                if live {
+                    body.extend(
+                        postcard::to_stdvec(&workroom_live_meta(&w.workroom))
+                            .map_err(crate::ipc::Error::Codec)?,
+                    );
                 }
             }
             Self::BotItemFollowUp(r)
@@ -2946,9 +2998,12 @@ impl BotRpcResponse {
                         state.streaming_reasoning_translated = translated;
                     }
                     Self::BotItemWorkroom(w) => {
-                        let rest = decode_waiting_meta(tail, &mut w.item)?;
+                        let mut rest = decode_waiting_meta(tail, &mut w.item)?;
                         if !rest.is_empty() {
-                            let _ = decode_multi_meta(rest, &mut w.item)?;
+                            rest = decode_multi_meta(rest, &mut w.item)?;
+                        }
+                        if !rest.is_empty() {
+                            decode_workroom_live_meta(rest, &mut w.workroom)?;
                         }
                     }
                     Self::BotItemFollowUp(r) => {

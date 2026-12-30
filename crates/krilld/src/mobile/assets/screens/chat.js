@@ -7573,6 +7573,7 @@ sReasonBody = null,
 sReasonHead = null,
 sReasonBtn = null,
 sReasonTxt = null,
+sReasonTitle = null,
 streamingBodyEl = null,
 streamingFixedEl = null,
 streamingTailEl = null,
@@ -7625,7 +7626,7 @@ streamingCard.remove();
 resize?.unobserve(streamingCard);
 observedTail.delete(streamingCard);
 streamingCard = null;
-streamingReasonEl = sReasonBody = sReasonHead = sReasonBtn = sReasonTxt = null;
+streamingReasonEl = sReasonTitle = sReasonBody = sReasonHead = sReasonBtn = sReasonTxt = null;
 streamingBodyEl = null;
 streamingFixedEl = null;
 streamingTailEl = null;
@@ -7665,12 +7666,12 @@ const sIconWrap = el("span", undefined, "chat-reasoning-icon");
 const sBrain = svgIcon("brain");
 sIconWrap.setAttribute("aria-hidden", "true");
 if (sBrain) sIconWrap.append(sBrain);
-const sHeadline = el("span", t("Thinking"), "chat-reasoning-headline");
+sReasonTitle = el("span", undefined, "chat-reasoning-headline");
 const sCaretWrap = el("span", undefined, "chat-reasoning-caret");
 const sCaret = svgIcon("chevronRight");
 sCaretWrap.setAttribute("aria-hidden", "true");
 if (sCaret) sCaretWrap.append(sCaret);
-sSummary.append(sIconWrap, sHeadline, sCaretWrap);
+sSummary.append(sIconWrap, sReasonTitle, sCaretWrap);
 rememberDetails(streamingReasonEl, "__live__");
 sReasonBody = el("div", undefined, "chat-reasoning-body chat-streaming-reasoning-body");
 sReasonHead = el("div", undefined, "chat-reasoning-body-head");
@@ -7706,6 +7707,7 @@ if (sigChanged) {
 streamingSig = sig;
 streamingRenderedAt = now;
 streamingReasonEl.hidden = !shownR;
+sReasonTitle.textContent = t(text ? "Reasoning" : "Thinking");
 sReasonTxt.textContent = shownR || "";
 sReasonHead.hidden = !canToggle;
 if (canToggle) syncOrigBtn(sReasonBtn, showOrig);
@@ -9432,30 +9434,8 @@ body.append(list, otherRow, statusNote, actions);
 card._syncQuestion = syncCard;
 syncCard();
 }
-function renderDiffContent(container, value) {
-if (typeof M.renderDiffLines === "function") {
-M.renderDiffLines(container, value, {
-el,
-signal: ctx.signal,
-uiTextScale: state.preferences?.uiTextScale,
-});
-return;
-}
-container.replaceChildren();
-for (const line of String(value ?? "").split("\n")) {
-const truncated = line.length > MAX_DIFF_LINE_CHARS,
-display = truncated
-? `${line.slice(0, MAX_DIFF_LINE_CHARS)} … (+${line.length - MAX_DIFF_LINE_CHARS} chars truncated)`
-: line,
-span = el(
-"span",
-display + "\n",
-`diff-line ${line.startsWith("+") && !line.startsWith("+++") ? "diff-added" : line.startsWith("-") && !line.startsWith("---") ? "diff-deleted" : line.startsWith("@@") ? "diff-hunk" : ""}${truncated ? " diff-line-truncated" : ""}`,
-);
-if (truncated && span.dataset) span.dataset.truncated = "true";
-container.append(span);
-}
-}
+const renderDiffContent = (container, value) =>
+M.renderDiffLines(container, value, { el, signal: ctx.signal, uiTextScale: state.preferences?.uiTextScale });
 function openDiff(filePath) {
 run(async () => {
 const normalizePrefix = (p) =>
@@ -9658,6 +9638,8 @@ suppressedByDismiss ||
 (!liveQuestion && !progress && !sessionErr && !(botSession && exitedNow) &&
 state.connection?.phase === "ready" &&
 !["Waiting", "Blocked", "Working"].includes(status));
+// Plain work already shows in the transcript, so here it is only read out.
+statusLine.className = `chat-status${status === "Working" && !receipt && !draft && !liveQuestion ? " sr-only" : ""}`;
 statusBadge.textContent = badge;
 statusBadge.dataset.state = status;
 statusText.textContent = fullStatusMsg;
@@ -9676,13 +9658,19 @@ skeleton.hidden = !(
 !optimisticText() &&
 state.connection?.phase === "ready"
 );
+const previewing = hasLiveStreamingPreview();
 streamingDots.hidden = !(
 state.connection?.phase === "ready" &&
 workingNow &&
+skeleton.hidden &&
 !liveQuestion &&
-!hasLiveStreamingPreview() &&
+!previewing &&
 !entry.botChatState?.pending_prompt?.request_id
 );
+// One moving sign of work per screen: while the dots or the thinking mark show, header and tab dots hold still.
+if (previewing && !entry.botChatState.streaming_text) shell.dataset.work = "thinking";
+else if (!streamingDots.hidden) shell.dataset.work = "dots";
+else delete shell.dataset.work;
 syncTailRunSummary();
 syncAgent();
 }
@@ -9730,7 +9718,7 @@ fallbackPermCard = null;
 fallbackPermMode = null;
 fallbackPermBusy = false;
 streamingCard = null;
-streamingReasonEl = sReasonBody = sReasonHead = sReasonBtn = sReasonTxt = null;
+streamingReasonEl = sReasonTitle = sReasonBody = sReasonHead = sReasonBtn = sReasonTxt = null;
 streamingBodyEl = null;
 streamingSig = "";
 structuredPromptCard = null;

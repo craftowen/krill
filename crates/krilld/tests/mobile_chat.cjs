@@ -130,13 +130,18 @@ function fixture(options = {}) {
     ...(options.window ? { window: options.window } : {}),
   };
   vm.createContext(sandbox);
-  vm.runInContext(
-    fs.readFileSync(
-      path.join(__dirname, "../src/mobile/assets/screens/chat.js"),
-      "utf8",
-    ),
-    sandbox,
-  );
+  const load = (file) =>
+    vm.runInContext(
+      fs.readFileSync(
+        path.join(__dirname, `../src/mobile/assets/screens/${file}.js`),
+        "utf8",
+      ),
+      sandbox,
+    );
+  // The page always loads home.js first. Only its shared diff renderer matters here.
+  load("home");
+  sandbox.KrillMobile = { renderDiffLines: sandbox.KrillMobile.renderDiffLines };
+  load("chat");
   if (options.lang) {
     vm.runInContext(
       fs.readFileSync(
@@ -5745,14 +5750,22 @@ async function unboundEmptyAndVisibilityTransitions() {
     assert(draftSaved > 0);
 
     // Streaming dots toggle on Working state
-    const dots = p1b.find("chat-streaming-dots");
+    const dots = p1b.find("chat-streaming-dots"),
+      view = p1b.find("chat-view"),
+      line = p1b.find("chat-status");
     assert.equal(dots.hidden, true);
+    assert.equal(view.dataset.work, undefined);
     p1b.state.sessions.get(7).state = "Working";
     p1b.update();
     assert.equal(dots.hidden, false);
+    assert.equal(view.dataset.work, "dots", "the transcript owns the one moving sign of work");
+    assert.equal(line.className, "chat-status sr-only", "plain work is not repeated above the composer");
+    assert.equal(line.hidden, false, "it is still announced");
     p1b.state.sessions.get(7).state = "Waiting";
     p1b.update();
     assert.equal(dots.hidden, true);
+    assert.equal(view.dataset.work, undefined, "header and tab dots move again once the transcript is still");
+    assert.equal(line.className, "chat-status", "waiting for you stays in plain sight");
 
     const enterEv = new Event("keydown", { cancelable: true });
     enterEv.key = "Enter";
@@ -10971,6 +10984,21 @@ async function unboundEmptyAndVisibilityTransitions() {
         assert(preview.textContent.includes("Checking plan"), "streaming reasoning shown");
         assert(preview.textContent.includes("Partial answer..."), "streaming text shown");
         assert.equal(liveView.find("chat-streaming-dots").hidden, true, "streaming dots hidden while live streaming preview is visible");
+        const liveShell = liveView.find("chat-view");
+        assert.equal(liveShell.dataset.work, undefined, "thinking is over once the answer is growing, so its mark stops");
+        const liveTitle = () => liveView.find("chat-reasoning-headline").textContent;
+        assert.equal(liveTitle(), "Reasoning", "nothing claims to be thinking while the answer is growing");
+        const partial = stateSnap.streaming_text;
+        stateSnap.streaming_text = "";
+        await new Promise((r) => setTimeout(r, 70)); // the preview repaints at most every 60 ms
+        await liveView.refreshBotChatState(true);
+        await flush();
+        assert.equal(liveShell.dataset.work, "thinking", "while only thinking streams, its mark is the one moving sign");
+        assert.equal(liveTitle(), "Thinking");
+        assert.equal(liveView.find("chat-streaming-dots").hidden, true);
+        stateSnap.streaming_text = partial;
+        await liveView.refreshBotChatState(true);
+        await flush();
 
         // Structured pending permission prompt renders Approve/Deny and invokes bots.chat.respond_prompt
         const promptCard = liveView.find("chat-card chat-permission chat-structured-prompt");
@@ -11854,6 +11882,8 @@ async function unboundEmptyAndVisibilityTransitions() {
         const cssAudit = fs.readFileSync(path.join(__dirname, "../src/mobile/assets/app.css"), "utf8");
         assert(cssAudit.includes(".chat-composer-suggestions:is([data-kind=models],[data-kind=agents],[data-kind=options])"), "#229-3/v0.5.28: sheet selector matches models, agents, and options");
         assert(cssAudit.includes("#mobile-app .chat-status-row .voice-btn{width:38px;height:38px;min-width:38px;min-height:38px;"), "#230-1/#229-4: voice-btn overridden to 38x38 in composer");
+        assert(cssAudit.includes(".screen:has(:not([hidden])>[data-work]) .status-dot.working{animation:none}"), "header and tab dots hold still while the transcript shows its own sign of work");
+        assert(cssAudit.includes("[data-work=thinking] .chat-streaming-reasoning>summary .chat-reasoning-icon{animation:"), "the thinking mark moves only while thinking");
         assert(cssAudit.includes("@media(max-width:430px){#mobile-app .composer-leading>.chat-search-toggle{display:none}#mobile-app .composer-pill{max-width:100%;min-width:0}"), "#230-1/v0.5.28: search toggle hidden <=430px and single unified pill uses full available width");
         assert(cssAudit.includes(".voice-ctl[hidden]{display:none}"), "v0.5.28: hidden voice-ctl collapses completely");
         assert(!cssAudit.includes(".status-dot.waiting,.status-dot.blocked{"), "#230-14: .status-dot.blocked no longer inherits .waiting question-mark SVG mask");

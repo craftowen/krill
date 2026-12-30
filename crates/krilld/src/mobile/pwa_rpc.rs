@@ -1,6 +1,7 @@
 //! 모바일 JSON 요청을 기존 IPC·M8 원자 저장소로 연결한다. 인증 전에는 호출하지 않는다.
 use super::devices::hex;
 use super::e2ee::{invalid, random};
+use crate::bots::workroom;
 use crate::registry::Registry;
 use krill_proto::os::{
     ffi::{OsStrExt, OsStringExt},
@@ -1587,6 +1588,11 @@ enum Action {
     #[serde(rename = "bots.item.workroom")]
     BotsItemWorkroom {
         item_id: String,
+    },
+    #[serde(rename = "bots.item.workroom.diff")]
+    BotsItemWorkroomDiff {
+        item_id: String,
+        path: String,
     },
     #[serde(rename = "bots.item.followup")]
     BotsItemFollowUp {
@@ -4985,6 +4991,11 @@ impl Backend {
                     })),
                     _ => Err(invalid()),
                 }
+            }
+            Action::BotsItemWorkroomDiff { item_id, path } => {
+                self.ensure_bots_active()?;
+                let item_id = validate_bot_token(&item_id, 128)?;
+                self.bot_item_workroom_diff(&item_id, &path)
             }
             Action::BotsItemFollowUp {
                 item_id,
@@ -8822,6 +8833,7 @@ impl Backend {
             "image_viewer",
             "bots",
             "bots_workroom",
+            "bots_workroom_diff",
             "bots_item_waiting",
             "bots_bundle",
             "bots_session_restart",
@@ -9072,6 +9084,18 @@ impl Backend {
             found.insert(cwd, value);
         }
         found
+    }
+    /// One changed file's patch for the work detail sheet, read from the linked worker's worktree.
+    fn bot_item_workroom_diff(&self, item_id: &str, path: &str) -> io::Result<Value> {
+        let registry = self.registry.upgrade().ok_or_else(invalid)?;
+        let mgr = registry.bots().map_err(io::Error::other)?;
+        let root = workroom::workroom_cwd(mgr, &registry, item_id)
+            .map_err(io::Error::other)?
+            .and_then(|cwd| git_root(&cwd).ok());
+        let found = root.map_or(Ok(None), |root| workroom_patch(&root, path))?;
+        let diff_status = found.is_none().then_some("no_current_diff");
+        let (patch, truncated) = found.unwrap_or_default();
+        Ok(json!({"path":path,"patch":patch,"truncated":truncated,"diff_status":diff_status}))
     }
     fn git(&self, session: u64, path: Option<&str>) -> io::Result<Value> {
         let cwd = self.cwd(session)?;
@@ -9698,8 +9722,37 @@ fn read_patch(cwd: &Path, path: &str) -> io::Result<String> {
     untracked_patch(cwd, path)
 }
 
+/// Patch of one file Git reports as changed in `root`, tracked or new. `None` for anything else, so
+/// ignored files and paths outside the repository stay unreadable.
+fn workroom_patch(root: &Path, path: &str) -> io::Result<Option<(String, bool)>> {
+    if let Some(found) = workroom::tracked_file_patch(root, path) {
+        return Ok(Some(found));
+    }
+    let listed = bounded_command(
+        mobile_git_command(root).args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            path,
+        ]),
+        Duration::from_secs(3),
+        16 * 1024,
+    )
+    .unwrap_or_default();
+    if path.is_empty() || listed.strip_suffix(b"\0") != Some(path.as_bytes()) {
+        return Ok(None);
+    }
+    match untracked_patch(root, path) {
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Ok(Some((String::new(), true))),
+        patch => Ok(Some(workroom::bound_patch(&patch?))),
+    }
+}
+
 fn untracked_patch(root: &Path, path: &str) -> io::Result<String> {
     const LIMIT: u64 = 128 * 1024;
+    let too_large = |message: &str| io::Error::new(io::ErrorKind::FileTooLarge, message);
     let target = root.join(path);
     let meta = match fs::symlink_metadata(&target) {
         Ok(meta) => meta,
@@ -9710,7 +9763,7 @@ fn untracked_patch(root: &Path, path: &str) -> io::Result<String> {
         return Ok(String::new());
     }
     if meta.len() > LIMIT {
-        return Err(io::Error::other("File exceeds 128 KiB diff limit"));
+        return Err(too_large("File exceeds 128 KiB diff limit"));
     }
     let canonical_root = fs::canonicalize(root)?;
     if !fs::canonicalize(&target)?.starts_with(&canonical_root) {
@@ -9727,7 +9780,7 @@ fn untracked_patch(root: &Path, path: &str) -> io::Result<String> {
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMIT {
-        return Err(io::Error::other("File exceeds 128 KiB diff limit"));
+        return Err(too_large("File exceeds 128 KiB diff limit"));
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Ok(format!("Binary files /dev/null and b/{path} differ\n"));
@@ -9751,7 +9804,7 @@ fn untracked_patch(root: &Path, path: &str) -> io::Result<String> {
         }
     }
     if u64::try_from(patch.len()).unwrap_or(u64::MAX) > LIMIT {
-        return Err(io::Error::other("mobile command output exceeds limit"));
+        return Err(too_large("mobile command output exceeds limit"));
     }
     Ok(patch)
 }
@@ -19299,6 +19352,26 @@ value = "{}"
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// The phone tests replay these replies, so they must keep the shapes the daemon sends.
+    #[test]
+    fn pwa_rpc_workroom_mobile_fixtures_match_daemon_types() {
+        let fixtures: HashMap<String, Value> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/bot_workroom_mobile_fixtures.json"
+        ))
+        .expect("bot_workroom_mobile_fixtures.json must parse");
+        for (name, fixture) in fixtures {
+            let reply = &fixture["response"];
+            serde_json::from_value::<Option<krill_proto::bots::BotWorkroomDetails>>(
+                reply["workroom"].clone(),
+            )
+            .unwrap_or_else(|err| panic!("{name} workroom: {err}"));
+            serde_json::from_value::<Option<Vec<krill_proto::bots::BotItemEvent>>>(
+                reply["item"]["events"].clone(),
+            )
+            .unwrap_or_else(|err| panic!("{name} events: {err}"));
+        }
+    }
+
     #[test]
     fn pwa_rpc_workroom_contract_fixture_and_prompt_reply_fields() {
         let contract: Value = serde_json::from_str(include_str!(
@@ -19460,6 +19533,73 @@ value = "{}"
             );
         }
         assert_eq!(file0["path"], "app.js");
+        assert_eq!(details["worker_summary"], Value::Null);
+        assert_eq!(details["session_id"], Value::Null);
+        assert_eq!(details["started_at_ms"], 1);
+        assert_eq!(details["ended_at_ms"], Value::Null);
+
+        // bots.item.workroom.diff: committed work and new files open; ignored files, paths outside
+        // the worktree and unchanged files do not.
+        let diff_contract = &contract["actions"]["workroom_diff"];
+        assert_eq!(
+            caps[diff_contract["capability_flag"].as_str().unwrap()],
+            true
+        );
+        fs::write(repo.join(".gitignore"), "secret.env\n").unwrap();
+        fs::write(repo.join("secret.env"), "TOKEN=1\n").unwrap();
+        fs::write(repo.join("new file.md"), "hello\n").unwrap();
+        let diff =
+            |path: &str| -> Value {
+                let raw: Value = serde_json::from_str(&backend.request(
+                &json!({"action": diff_contract["action"], "item_id": item_id, "path": path})
+                    .to_string(),
+            ))
+            .unwrap();
+                assert_eq!(raw["ok"], true, "{raw}");
+                let mut keys: Vec<&str> = raw["data"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                keys.sort_unstable();
+                assert_eq!(json!(keys), diff_contract["data_keys"]);
+                raw["data"].clone()
+            };
+        let committed = diff("app.js");
+        assert!(
+            committed["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+console.log(2);"),
+            "{committed}"
+        );
+        assert_eq!(committed["diff_status"], Value::Null);
+        assert_eq!(committed["truncated"], false);
+        // A bracketed name is not a pattern, even next to a file that pattern would match.
+        fs::write(repo.join("[ab].md"), "bracket\n").unwrap();
+        fs::write(repo.join("a.md"), "other\n").unwrap();
+        for (name, line) in [("new file.md", "+hello"), ("[ab].md", "+bracket")] {
+            let patch = diff(name);
+            assert!(patch["patch"].as_str().unwrap().contains(line), "{patch}");
+        }
+        // Too large to show: by size, or only once every line carries its "+".
+        fs::write(repo.join("huge.log"), "x".repeat(200 * 1024)).unwrap();
+        fs::write(repo.join("lines.log"), "x\n".repeat(60 * 1024)).unwrap();
+        for name in ["huge.log", "lines.log"] {
+            assert_eq!(diff(name)["truncated"], true, "{name}");
+        }
+        for refused in [
+            "secret.env",
+            "../wt-pwa/app.js",
+            "/etc/hosts",
+            "nope.js",
+            "",
+        ] {
+            let out = diff(refused);
+            assert_eq!(out["patch"], "", "{refused}: {out}");
+            assert_eq!(out["diff_status"], "no_current_diff", "{refused}: {out}");
+        }
 
         // Excluded v1 fields must not be present.
         for excluded in contract["excluded_v1_fields"].as_array().unwrap() {

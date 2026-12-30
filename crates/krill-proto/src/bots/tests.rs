@@ -5156,6 +5156,12 @@ fn bot_workroom_rpc_roundtrip_tags_and_waiting_meta() {
             can_stop: true,
             can_followup: true,
             paused: false,
+            worker_summary: Some("Report body".to_owned()),
+            session_id: Some(crate::SessionId(31)),
+            live_status: Some("working".to_owned()),
+            live_status_title: Some("Running tests".to_owned()),
+            started_at_ms: Some(1_000),
+            ended_at_ms: None,
         },
     }));
     let followup_resp = BotRpcResponse::BotItemFollowUp(Box::new(BotItemFollowUpResult {
@@ -5226,4 +5232,108 @@ fn bot_workroom_rpc_roundtrip_tags_and_waiting_meta() {
         .unwrap()
         .unwrap();
     assert_eq!(BotRpcResponse::decode(kind, &body).unwrap(), bare_resp);
+}
+
+/// Workroom fields added after v0.6.0 must not move a single byte an N-1 decoder reads, and JSON
+/// written by a v0.6.0 daemon must still parse.
+#[test]
+fn bot_workroom_live_fields_keep_v060_binary_layout() {
+    /// `BotWorkroomDetails` as released in v0.6.0.
+    #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct WorkroomV060 {
+        dispatch_id: Option<String>,
+        worker_name: Option<String>,
+        worker_state: Option<String>,
+        branch: Option<String>,
+        cwd: Option<String>,
+        changed_files: Vec<BotWorkroomFileChange>,
+        total_added: u64,
+        total_removed: u64,
+        can_stop: bool,
+        can_followup: bool,
+        paused: bool,
+    }
+
+    let old = WorkroomV060 {
+        dispatch_id: Some("disp-1".to_owned()),
+        total_added: 5,
+        can_followup: true,
+        ..WorkroomV060::default()
+    };
+    let bare = BotWorkroomDetails {
+        dispatch_id: Some("disp-1".to_owned()),
+        total_added: 5,
+        can_followup: true,
+        ..BotWorkroomDetails::default()
+    };
+    let live = BotWorkroomDetails {
+        worker_summary: Some("Report body".to_owned()),
+        session_id: Some(crate::SessionId(31)),
+        live_status: Some("working".to_owned()),
+        live_status_title: Some("Running tests".to_owned()),
+        started_at_ms: Some(1_000),
+        ended_at_ms: Some(2_000),
+        ..bare.clone()
+    };
+    let old_bytes = postcard::to_stdvec(&old).unwrap();
+    assert_eq!(postcard::to_stdvec(&bare).unwrap(), old_bytes);
+    assert_eq!(postcard::to_stdvec(&live).unwrap(), old_bytes);
+    assert_eq!(
+        postcard::from_bytes::<BotWorkroomDetails>(&old_bytes).unwrap(),
+        bare
+    );
+
+    let old_json = serde_json::to_string(&old).unwrap();
+    assert_eq!(
+        serde_json::from_str::<BotWorkroomDetails>(&old_json).unwrap(),
+        bare
+    );
+    let live_json = serde_json::to_string(&live).unwrap();
+    assert_eq!(
+        serde_json::from_str::<BotWorkroomDetails>(&live_json).unwrap(),
+        live
+    );
+    assert_eq!(
+        serde_json::from_str::<WorkroomV060>(&live_json).unwrap(),
+        old
+    );
+
+    // A plain item (no waiting or multi meta) still carries the live fields across the binary wire,
+    // and the live trailer is appended after everything a v0.6.0 decoder reads.
+    let item = BotItem {
+        uid: "bot-w#1".to_owned(),
+        number: 1,
+        owner_bot_id: BotId::new("bot-w").unwrap(),
+        title: "Plain".to_owned(),
+        description: None,
+        done_means: None,
+        status: BotItemStatus::Working,
+        close_note: None,
+        links: Vec::new(),
+        events: Vec::new(),
+        snoozed_until_ms: None,
+        version: 1,
+        last_activity_at_ms: 1,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        closed_at_ms: None,
+        waiting_reason: None,
+        waiting_since_ms: None,
+    };
+    let body_of = |workroom: BotWorkroomDetails| {
+        let resp = BotRpcResponse::BotItemWorkroom(Box::new(BotItemWorkroom {
+            item: item.clone(),
+            workroom,
+        }));
+        let frame = resp.encode().unwrap();
+        let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(BotRpcResponse::decode(kind, &body).unwrap(), resp);
+        body
+    };
+    let bare_body = body_of(bare);
+    let live_body = body_of(live);
+    assert!(live_body.len() > bare_body.len());
+    assert!(live_body.starts_with(&bare_body));
 }

@@ -19,9 +19,24 @@
         "total_removed",
         "can_stop",
         "can_followup",
-        "paused"
+        "paused",
+        "worker_summary",
+        "session_id",
+        "live_status",
+        "live_status_title",
+        "started_at_ms",
+        "ended_at_ms"
       ],
       "changed_file_keys": ["path", "status", "added", "removed"]
+    },
+    "workroom_diff": {
+      "action": "bots.item.workroom.diff",
+      "capability_flag": "bots_workroom_diff",
+      "request_required": ["item_id", "path"],
+      "request_optional": [],
+      "envelope_keys": ["ok", "data"],
+      "data_keys": ["diff_status", "patch", "path", "truncated"],
+      "diff_status_values": [null, "no_current_diff"]
     },
     "followup": {
       "action": "bots.item.followup",
