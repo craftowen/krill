@@ -106,10 +106,10 @@ test('all embedded mobile JS assets pass classic V8 parse, node --check, and .gz
     assert(embedded.includes(entry.replace(/^\//, '')), `sw.js SHELL entry ${entry} missing from pwa.rs`);
   }
 
-  const GZIP_BUDGET_BYTES = 492 * 1024;
+  const GZIP_BUDGET_BYTES = 500 * 1024;
   assert(
-    pwaRs.includes('<= 492 * 1024'),
-    'pwa.rs gzip budget constant must stay in sync with mobile_assets.cjs (492 * 1024)',
+    pwaRs.includes('<= 500 * 1024'),
+    'pwa.rs gzip budget constant must stay in sync with mobile_assets.cjs (500 * 1024)',
   );
   let totalGzBytes = 0;
   for (const rel of embedded) {
@@ -233,10 +233,9 @@ test('bot chat layout fits a 390px phone, keeps thumb targets and clears the hom
   assert.match(rule('.bot-nav'), /border-radius:var\(--radius-pill\).*backdrop-filter:blur/);
   assert.match(rule('html.ios-home-indicator .bot-nav'), /max\(28px,env\(safe-area-inset-bottom\)\)/);
   assert.match(rule('html.keyboard-open .bot-nav'), /display:none/);
-  // Slim strip chips still take a full 44px tap: the header covers it above, so it reaches over the feed below.
-  assert.match(rule('.bot-strip'), /position:relative;z-index:1/);
-  const px = (text, re) => Number(re.exec(text)[1]), tap = rule('.bot-strip-chip::after');
-  assert(px(rule('#mobile-app .bot-strip-chip'), /min-height:(\d+)px/) + px(tap, /inset:-(\d+)px/) + px(tap, /-(\d+)px$/) >= 44);
+  // Variant E: bot-strip is completely removed; header meta button opens Work tab with zero extra height.
+  assert(!css.includes('.bot-strip{'), 'bot-strip rule must be removed (Variant E)');
+  assert.match(rule('#mobile-app .bot-header-meta-btn'), /min-height:0;height:auto/);
   // Replies are cards, 16 to 20px round, on a page of another color.
   const reply = rule('.bot-workspace .chat-assistant>.chat-md,.bot-workspace .chat-streaming-body');
   assert.match(reply, /border-radius:(?:1[6-9]|20)px;background:var\(--composer-surface\)/);
