@@ -6125,8 +6125,8 @@ async function voiceStreamingStopRaceRegressions(){
   await micBtn.action();
   await Promise.resolve();
   pushSamples();
-  const feedIv=intervals.find(i=>i.ms===900);
-  assert(feedIv,'feed interval registered');
+  const feedIv=intervals.find(i=>i.ms===250);
+  assert(feedIv,'250ms feed interval registered');
   feedIv.fn();
   await Promise.resolve();
   assert(calls.includes('voice.stream_feed'),'feed started in flight');
@@ -6157,7 +6157,7 @@ async function voiceStreamingStopRaceRegressions(){
   await micBtn.action();
   await Promise.resolve();
   pushSamples();
-  intervals.find(i=>i.ms===900).fn();
+  intervals.find(i=>i.ms===250).fn();
   await Promise.resolve();
   pushSamples();
   const stopP=ctl.stop(false);
@@ -6168,6 +6168,125 @@ async function voiceStreamingStopRaceRegressions(){
   assert(calls.includes('voice.stream_finish'),'stream_finish runs after feed resolves');
   assert(!calls.includes('voice.transcribe'),'successful stream does not need WAV fallback');
   assert.equal(ta.value,'streamed ok');
+  f.abort.abort();
+ }
+ // Case 3: pipelined transport (feed exposes .dispatched) -> stop(false) sends stream_finish WITHOUT awaiting feed response RTT.
+ {
+  const calls=[];
+  let resolveFeed=null;
+  const {f,ta,ctl,intervals,pushSamples}=makeBox(req=>{
+   calls.push(req.action);
+   if(req.action==='voice.stream_start')return Promise.resolve({stream_id:'st-pipe'});
+   if(req.action==='voice.stream_feed'){
+    const p=new Promise(res=>{resolveFeed=res;});
+    p.dispatched=Promise.resolve(true);
+    return p;
+   }
+   if(req.action==='voice.stream_finish')return Promise.resolve({silence:false,text:'pipelined ok'});
+   return Promise.resolve({ok:true});
+  });
+  const micBtn=ctl.el.children[0];
+  await micBtn.action();
+  await Promise.resolve();
+  pushSamples();
+  intervals.find(i=>i.ms===250).fn();
+  pushSamples();
+  const stopP=ctl.stop(false);
+  for(let i=0;i<6;i++)await Promise.resolve();
+  assert(calls.includes('voice.stream_finish'),'pipelined stop fires stream_finish before feed response resolves');
+  resolveFeed({ok:true});
+  await stopP;
+  assert.equal(ta.value,'pipelined ok');
+  f.abort.abort();
+ }
+ // Case 4: st.ready triggers immediate first flush if PCM already buffered, plus 16kHz AudioContext/getUserMedia fallback, warm cooldown, Int16Array 1-pass encode, silence trim & chunked transcribe pipeline.
+ {
+  const acOpts=[],gumOpts=[],warmCalls=[],events={};
+  let now=100000,resolveStart=null,audioProc=null,gumCalls=0;
+  const f=fixture('home',{});
+  const E=f.ctx.el('div').constructor;
+  class EvEl extends E{
+   addEventListener(name,fn){(events[name]||=[]).push(fn);}
+   removeEventListener(name,fn){events[name]=(events[name]||[]).filter(v=>v!==fn);}
+  }
+  const box=vm.createContext({
+   M:{},el:f.ctx.el,button:f.ctx.button,t:s=>s,error:()=>{},
+   document:{body:new E('body'),getElementById:()=>null},
+   navigator:{mediaDevices:{getUserMedia:async opt=>{gumOpts.push(opt);if(++gumCalls===1){const e=new Error('over');e.name='OverconstrainedError';throw e;}return {getTracks:()=>[{stop(){}}]};}},vibrate:()=>{}},
+   AudioContext:class{
+    constructor(opt){acOpts.push(opt);if(opt?.sampleRate===16000&&acOpts.length===1)throw new Error('unsupported');this.sampleRate=16000;this.state='running';this.destination={};}
+    createMediaStreamSource(){return {connect(){},disconnect(){}};}
+    createScriptProcessor(){const p={connect(){},disconnect(){},onaudioprocess:null};audioProc=p;return p;}
+    suspend(){this.state='suspended';return Promise.resolve();}
+    resume(){this.state='running';return Promise.resolve();}
+    close(){this.state='closed';return Promise.resolve();}
+   },
+   isSecureContext:true,Float32Array,Int16Array,Uint16Array,ArrayBuffer,DataView,Uint8Array,
+   btoa:s=>Buffer.from(s,'binary').toString('base64'),
+   setInterval:()=>({cleared:false}),clearInterval:()=>{},setTimeout:()=>1,clearTimeout:()=>{},
+   Date:class extends Date{static now(){return now;}},Math,Promise,Error,Event,
+  });
+  vm.runInContext(voiceSlice,box);
+  const ta=new EvEl('textarea'),host=new E('div');
+  const feedCalls=[];
+  const snap={capabilities:{voice_available:true}};
+  const ctl=box.M.voice.attach(ta,host,{
+   ctx:{rpc:async req=>{
+    if(req.action==='voice.warm'){warmCalls.push(req);return {ok:true};}
+    if(req.action==='voice.stream_start')return new Promise(res=>{resolveStart=res;});
+    if(req.action==='voice.stream_feed'){feedCalls.push(req);return {ok:true};}
+    if(req.action==='voice.stream_finish')return {silence:false,text:'trimmed'};
+    return {ok:true};
+   },t:s=>s},
+   getSnapshot:()=>snap,
+   targetKind:'session',targetId:'77',
+  });
+  // Proactive voice.warm on focus with 30s cooldown
+  for(const fn of events.focus||[])fn();
+  for(const fn of events.focus||[])fn();
+  await Promise.resolve();
+  assert.equal(warmCalls.length,1,'warm fires once within 30s cooldown');
+  now+=31000;
+  for(const fn of events.focus||[])fn();
+  await Promise.resolve();
+  assert.equal(warmCalls.length,2,'warm fires again after 30s cooldown');
+  // 16kHz AudioContext fallback + getUserMedia ideal 16kHz fallback
+  const micBtn=ctl.el.children[0];
+  await micBtn.action();
+  assert.deepEqual(JSON.parse(JSON.stringify(gumOpts[0])),{audio:{channelCount:1,sampleRate:{ideal:16000}}});
+  assert.deepEqual(JSON.parse(JSON.stringify(gumOpts[1])),{audio:true});
+  assert.deepEqual(JSON.parse(JSON.stringify(acOpts[0])),{sampleRate:16000});
+  assert.equal(acOpts[1],undefined);
+  // Push PCM BEFORE stream_start resolves -> st.ready flushes immediately without waiting for 250ms timer
+  audioProc.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(1024).fill(0.25)}});
+  resolveStart({stream_id:'st-imm'});
+  for(let i=0;i<5;i++)await Promise.resolve();
+  assert.equal(feedCalls.length,1,'st.ready flushes buffered PCM immediately');
+  await ctl.stop(false);
+  // 1-pass Int16Array encode (native 16kHz + 48kHz->16kHz resample) & toBase64 fast-path
+  const pcm16=box.M.voice.encodePcmS16le([new Float32Array([0,0.5,-0.5,1,-1])],16000);
+  assert.equal(pcm16.length,10);
+  const pcm48=box.M.voice.encodePcmS16le([new Float32Array(4800).fill(0.5)],48000);
+  assert.equal(pcm48.length,3200);
+  const b64Obj={toBase64:()=>'NATIVE_B64'};
+  assert.equal(box.M.voice.toB64(b64Obj),'NATIVE_B64');
+  // Silence trimming keeps 120ms (3840B) pad after speech and short tail for pure silence
+  const speech=new Uint8Array(16000*2);
+  new Int16Array(speech.buffer).fill(1000,1000,2000);
+  const trimmed=box.M.voice.trimPcm(speech,false);
+  assert.equal(trimmed.length,(2000+1920)*2,'tail trimmed with 120ms padding');
+  const allSilence=new Uint8Array(16000*2);
+  assert.equal(box.M.voice.trimPcm(allSilence,false).length,1920*2,'pure silence preserves <=120ms tail');
+  // Multi-chunk voiceTranscribe pipelines all chunks without waiting for prior chunk responses
+  const sentChunks=[];
+  const resolvers=[];
+  const trP=box.M.voice.transcribeBytes(req=>{
+   sentChunks.push(req.chunk_index);
+   return new Promise(res=>{resolvers.push({idx:req.chunk_index,res});});
+  },new Uint8Array(600000),{targetKind:'session',targetId:'77'});
+  assert.deepEqual(sentChunks,[0,1,2],'all multi-chunks dispatched concurrently');
+  for(const r of resolvers)r.res(r.idx===2?{silence:false,text:'chunked ok'}:{chunk_accepted:true});
+  assert.equal((await trP).text,'chunked ok');
   f.abort.abort();
  }
  console.log('PASS mobile voice streaming stop-race regressions');

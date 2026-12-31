@@ -1197,3 +1197,238 @@ fn map_connect_error_maps_refused_and_timeout_to_not_running_only() {
     ));
     assert_eq!(other.kind(), io::ErrorKind::PermissionDenied);
 }
+
+#[test]
+fn bridge_discovery_cache_hit_and_invalidation_retry() {
+    let dir = temp_dir("discovery-cache");
+    let bridge_path = dir.join("bridge.json");
+
+    let mock1 = MockPipito::start("tok-1", |req| match req.path.as_str() {
+        "/local/stream/start" => (
+            200,
+            r#"{"ok":true,"stream_id":"s-cache-1","live":true}"#.to_owned(),
+        ),
+        "/local/stream/feed" => (200, r#"{"ok":true}"#.to_owned()),
+        _ => (404, r#"{"ok":false}"#.to_owned()),
+    });
+    mock1.write_bridge_file(&bridge_path);
+
+    let bridge = BridgeClient::new(Some(bridge_path.clone()));
+    let resp = bridge
+        .stream_start(&StreamStartPayload {
+            sample_rate: 16_000,
+            refine: false,
+            mode: "refine",
+            target_lang: None,
+            vocab: &[],
+            surrounding: "",
+            app: "Krill",
+            app_category: "code",
+        })
+        .unwrap();
+    assert_eq!(resp.stream_id, "s-cache-1");
+
+    // Delete bridge.json: within 5s TTL, stream_feed still succeeds from in-memory cache (0 disk reads).
+    fs::remove_file(&bridge_path).unwrap();
+    bridge.stream_feed("s-cache-1", &[1, 2, 3, 4]).unwrap();
+    assert!(
+        mock1
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == "/local/stream/feed"),
+        "cached discovery must hit mock1 without reading disk"
+    );
+
+    // Drop mock1 and write mock2 -> ConnectionRefused invalidates cache, reloads mock2, retries once.
+    drop(mock1);
+    let mock2 = MockPipito::start("tok-2", |req| match req.path.as_str() {
+        "/local/stream/feed" => (200, r#"{"ok":true}"#.to_owned()),
+        _ => (404, r#"{"ok":false}"#.to_owned()),
+    });
+    mock2.write_bridge_file(&bridge_path);
+    bridge.stream_feed("s-cache-1", &[5, 6]).unwrap();
+    assert_eq!(
+        mock2
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/local/stream/feed")
+            .count(),
+        1,
+        "after NotConnected, bridge must reload mock2 and retry stream_feed once"
+    );
+
+    // Seed stale token on live mock3 port -> 401 invalidates cache, reloads valid token, retries once.
+    let mock3 = MockPipito::start("tok-3-valid", |req| match req.path.as_str() {
+        "/local/stream/feed" => (200, r#"{"ok":true}"#.to_owned()),
+        _ => (404, r#"{"ok":false}"#.to_owned()),
+    });
+    fs::write(
+        &bridge_path,
+        serde_json::json!({
+            "version": 1,
+            "pid": std::process::id(),
+            "port": mock3.port,
+            "token": "tok-3-stale",
+            "started_at_ms": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Warm cache with stale token via live_discovery().
+    assert!(bridge.live_discovery().is_some());
+    // Replace bridge.json with the valid token while stale token sits in memory cache.
+    mock3.write_bridge_file(&bridge_path);
+    bridge.stream_feed("s-cache-1", &[7, 8]).unwrap();
+    assert_eq!(
+        mock3
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/local/stream/feed")
+            .count(),
+        2,
+        "401 with cached stale token must invalidate cache, reload token, and retry once"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stream_pipe_async_ordered_feed_tail_merge_error_cancel_and_cap() {
+    let dir = temp_dir("stream-pipe");
+    let bridge_path = dir.join("bridge.json");
+    let received_feed = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let received_finish = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let feed_delay_once = Arc::new(AtomicBool::new(true));
+    let fail_feed = Arc::new(AtomicBool::new(false));
+    let rf = Arc::clone(&received_feed);
+    let rfin = Arc::clone(&received_finish);
+    let fd = Arc::clone(&feed_delay_once);
+    let ff = Arc::clone(&fail_feed);
+
+    let mock = MockPipito::start("pipe-tok", move |req| match req.path.as_str() {
+        "/local/stream/start" => (
+            200,
+            r#"{"ok":true,"stream_id":"s-pipe-1","live":true}"#.to_owned(),
+        ),
+        "/local/stream/feed" => {
+            if ff.load(Ordering::Acquire) {
+                return (404, r#"{"ok":false,"error":"expired"}"#.to_owned());
+            }
+            if fd.swap(false, Ordering::AcqRel) {
+                thread::sleep(Duration::from_millis(120));
+            }
+            rf.lock().unwrap().push(req.body.as_bytes().to_vec());
+            (200, r#"{"ok":true}"#.to_owned())
+        }
+        "/local/stream/finish" => {
+            rfin.lock().unwrap().push(req.body.as_bytes().to_vec());
+            (
+                200,
+                r#"{"ok":true,"silence":false,"raw":"ok","text":"ok","refined":false,"asr_ms":10,"refine_ms":0}"#
+                    .to_owned(),
+            )
+        }
+        "/local/stream/cancel" => (200, r#"{"ok":true}"#.to_owned()),
+        _ => (404, r#"{"ok":false}"#.to_owned()),
+    });
+    mock.write_bridge_file(&bridge_path);
+
+    let svc = VoiceService::with_bridge_override(Some(&dir), Some(bridge_path));
+    let (sid, _) = svc
+        .stream_start(StreamStartInput {
+            target_kind: Some(VoiceTargetKind::Session),
+            target_id: Some("1"),
+            target_cwd: None,
+            refine_override: Some(false),
+            target_lang: None,
+            sample_rate: 16_000,
+        })
+        .unwrap();
+
+    // Feed 1 starts async (slow 120ms); Feeds 2 & 3 enqueue and return immediately without blocking.
+    let started = Instant::now();
+    svc.stream_feed(&sid, b"AA").unwrap();
+    svc.stream_feed(&sid, b"BB").unwrap();
+    svc.stream_feed(&sid, b"CC").unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "async stream_feed must return immediately, took {:?}",
+        started.elapsed()
+    );
+    // Finish waits only for in-flight Feed 1 and merges queued Feeds 2 & 3 with tail in FIFO order.
+    let res = svc.stream_finish(&sid, b"DD").unwrap();
+    assert_eq!(res.text, "ok");
+
+    let mut reconstructed = Vec::new();
+    for part in received_feed.lock().unwrap().iter() {
+        reconstructed.extend_from_slice(part);
+    }
+    let fin = received_finish.lock().unwrap();
+    assert_eq!(fin.len(), 1, "exactly one stream_finish request expected");
+    reconstructed.extend_from_slice(&fin[0]);
+    assert_eq!(
+        reconstructed, b"AABBCCDD",
+        "async feed + merged tail must preserve exact FIFO bytes"
+    );
+
+    // Background feed error propagates to stream_finish without invoking /local/stream/finish.
+    fail_feed.store(true, Ordering::Release);
+    let (sid_err, _) = svc
+        .stream_start(StreamStartInput {
+            target_kind: Some(VoiceTargetKind::Session),
+            target_id: Some("1"),
+            target_cwd: None,
+            refine_override: Some(false),
+            target_lang: None,
+            sample_rate: 16_000,
+        })
+        .unwrap();
+    svc.stream_feed(&sid_err, b"XX").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Err(err) = svc.stream_feed(&sid_err, b"YY") {
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            break;
+        }
+        assert!(Instant::now() < deadline, "feed error must propagate");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let fin_before = fin.len();
+    drop(fin);
+    let finish_err = svc.stream_finish(&sid_err, b"ZZ").unwrap_err();
+    assert_eq!(finish_err.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        received_finish.lock().unwrap().len(),
+        fin_before,
+        "stream_finish must not call bridge after feed failure"
+    );
+
+    // Cancel drops queued data immediately and removes pipe.
+    let (sid_cancel, _) = svc
+        .stream_start(StreamStartInput {
+            target_kind: Some(VoiceTargetKind::Session),
+            target_id: Some("1"),
+            target_cwd: None,
+            refine_override: Some(false),
+            target_lang: None,
+            sample_rate: 16_000,
+        })
+        .unwrap();
+    svc.stream_cancel(&sid_cancel).unwrap();
+    assert!(!svc.streams.lock().unwrap().contains_key(&sid_cancel));
+
+    // Pending byte cap (2 MiB) returns WouldBlock cleanly.
+    let pipe = StreamPipe::new();
+    let big = vec![1u8; MAX_STREAM_PENDING_BYTES];
+    pipe.enqueue(&big).unwrap();
+    let err = pipe.enqueue(&[2u8]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+    fs::remove_dir_all(&dir).ok();
+}

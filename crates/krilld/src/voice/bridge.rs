@@ -1,13 +1,15 @@
 //! Pipito Local Bridge v1 HTTP/1.1 클라이언트(`std::net::TcpStream` 전용).
 //!
-//! `bridge.json`을 호출마다 동적으로 읽어 Pipito 재기동·포트 변경을 재시작 없이 감지한다.
+//! `bridge.json`을 짧은 TTL(5초)로 인메모리 캐시하고, 연결 실패·401/403·경로 변경 시
+//! 즉시 무효화해 디스크에서 재읽기·1회 재시도한다(Pipito 재기동·포트 변경 감지 보존).
 //! `Origin` 헤더를 절대 붙이지 않고 `Authorization: Bearer <token>`만 127.0.0.1로 전송한다.
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use krill_proto::voice::VoiceConnectionStatus;
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,7 @@ const STREAM_START_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_FEED_TIMEOUT: Duration = Duration::from_secs(3);
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(20);
 const LEARN_TIMEOUT: Duration = Duration::from_secs(3);
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STREAM_ID_BYTES: usize = 128;
 const BRIDGE_PATH_ENV: &str = "KRILL_PIPITO_BRIDGE_PATH";
@@ -173,15 +176,48 @@ pub struct ProbeOutcome {
     pub refine_available: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CachedDiscovery {
+    path: PathBuf,
+    info: BridgeDiscovery,
+    cached_at: Instant,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BridgeClient {
     override_path: Option<PathBuf>,
+    discovery_cache: Arc<Mutex<Option<CachedDiscovery>>>,
+}
+
+fn same_endpoint(a: &BridgeDiscovery, b: &BridgeDiscovery) -> bool {
+    a.pid == b.pid && a.port == b.port && a.started_at_ms == b.started_at_ms && a.token == b.token
+}
+
+fn should_retry_with_fresh_discovery(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotConnected
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::PermissionDenied
+    )
 }
 
 impl BridgeClient {
     #[must_use]
     pub fn new(override_path: Option<PathBuf>) -> Self {
-        Self { override_path }
+        Self {
+            override_path,
+            discovery_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn invalidate_cache(&self) {
+        let mut guard = self
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
     }
 
     fn effective_override(&self) -> Option<PathBuf> {
@@ -210,7 +246,7 @@ impl BridgeClient {
         self.bridge_path().is_some_and(|path| path.is_file())
     }
 
-    fn read_discovery(&self) -> io::Result<BridgeDiscovery> {
+    fn read_discovery_fresh(&self) -> io::Result<BridgeDiscovery> {
         let path = self
             .bridge_path()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "bridge path unavailable"))?;
@@ -223,7 +259,76 @@ impl BridgeClient {
                 "unsupported bridge.json schema",
             ));
         }
+        let mut guard = self
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(CachedDiscovery {
+            path,
+            info: info.clone(),
+            cached_at: Instant::now(),
+        });
         Ok(info)
+    }
+
+    /// 짧은 TTL(5초) 캐시에서 `BridgeDiscovery`를 반환한다.
+    /// 캐시 히트 시 디스크 open/read/JSON 파싱/`kill(pid, 0)` 호출을 완전히 생략한다.
+    fn read_discovery_cached(&self) -> io::Result<(BridgeDiscovery, bool)> {
+        let path = self
+            .bridge_path()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "bridge path unavailable"))?;
+        {
+            let mut guard = self
+                .discovery_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref() {
+                if cached.path == path && cached.cached_at.elapsed() < DISCOVERY_CACHE_TTL {
+                    return Ok((cached.info.clone(), true));
+                }
+                if cached.path != path {
+                    *guard = None;
+                }
+            }
+        }
+        self.read_discovery_fresh().map(|info| (info, false))
+    }
+
+    fn read_discovery(&self) -> io::Result<BridgeDiscovery> {
+        self.read_discovery_fresh()
+    }
+
+    /// 캐시된 엔드포인트로 요청을 실행하고, 연결 실패·401/403이면 즉시 캐시를 무효화해
+    /// 디스크에서 새로 읽어 엔드포인트가 바뀌었으면 1회 재시도한다.
+    fn with_cached_discovery<T>(
+        &self,
+        op: impl Fn(&BridgeDiscovery) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let (bridge, from_cache) = self.read_discovery_cached()?;
+        match op(&bridge) {
+            Ok(val) => Ok(val),
+            Err(err) if from_cache && should_retry_with_fresh_discovery(&err) => {
+                self.invalidate_cache();
+                let fresh = self.read_discovery_fresh()?;
+                if is_pid_definitely_dead(fresh.pid) {
+                    self.invalidate_cache();
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "Pipito is not running",
+                    ));
+                }
+                if same_endpoint(&bridge, &fresh) {
+                    return Err(err);
+                }
+                op(&fresh)
+            }
+            Err(err) => {
+                if should_retry_with_fresh_discovery(&err) {
+                    self.invalidate_cache();
+                }
+                Err(err)
+            }
+        }
     }
 
     fn detect_installed(&self) -> bool {
@@ -247,8 +352,12 @@ impl BridgeClient {
 
     /// `bridge.json`을 읽고 기록된 PID가 명백히 종료됐으면 네트워크 호출 없이 즉시 `None`을 반환한다.
     pub(crate) fn live_discovery(&self) -> Option<BridgeDiscovery> {
-        let info = self.read_discovery().ok()?;
+        let Ok(info) = self.read_discovery() else {
+            self.invalidate_cache();
+            return None;
+        };
         if is_pid_definitely_dead(info.pid) {
+            self.invalidate_cache();
             return None;
         }
         Some(info)
@@ -321,23 +430,30 @@ impl BridgeClient {
     }
 
     pub fn warm(&self) -> io::Result<bool> {
-        let bridge = self.read_discovery()?;
-        let (status, body) = http_json_request(
-            &bridge,
-            "POST",
-            "/local/warm",
-            Some(b"{}"),
-            WARM_TIMEOUT,
-            WARM_TIMEOUT,
-        )?;
-        if status != 200 {
-            return Ok(false);
-        }
-        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-        Ok(parsed
-            .get("ok")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false))
+        self.with_cached_discovery(|bridge| {
+            let (status, body) = http_json_request(
+                bridge,
+                "POST",
+                "/local/warm",
+                Some(b"{}"),
+                WARM_TIMEOUT,
+                WARM_TIMEOUT,
+            )?;
+            if status == 401 || status == 403 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Pipito bridge token rejected",
+                ));
+            }
+            if status != 200 {
+                return Ok(false);
+            }
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            Ok(parsed
+                .get("ok")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false))
+        })
     }
 
     pub fn transcribe(&self, payload: &TranscribePayload<'_>) -> io::Result<TranscribeResponse> {
@@ -433,27 +549,34 @@ impl BridgeClient {
         if pcm_s16le.is_empty() {
             return Ok(());
         }
-        let bridge = self.read_discovery()?;
-        let (status, _) = http_binary_stream_request(
-            &bridge,
-            "/local/stream/feed",
-            stream_id,
-            pcm_s16le,
-            HEALTH_TIMEOUT,
-            STREAM_FEED_TIMEOUT,
-        )?;
-        if status == 200 {
-            return Ok(());
-        }
-        if status == 404 {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "Pipito stream expired",
-            ));
-        }
-        Err(io::Error::other(format!(
-            "Pipito stream feed failed (HTTP {status})"
-        )))
+        self.with_cached_discovery(|bridge| {
+            let (status, _) = http_binary_stream_request(
+                bridge,
+                "/local/stream/feed",
+                stream_id,
+                pcm_s16le,
+                HEALTH_TIMEOUT,
+                STREAM_FEED_TIMEOUT,
+            )?;
+            if status == 200 {
+                return Ok(());
+            }
+            if status == 401 || status == 403 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Pipito bridge token rejected",
+                ));
+            }
+            if status == 404 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Pipito stream expired",
+                ));
+            }
+            Err(io::Error::other(format!(
+                "Pipito stream feed failed (HTTP {status})"
+            )))
+        })
     }
 
     pub fn stream_finish(
@@ -461,35 +584,45 @@ impl BridgeClient {
         stream_id: &str,
         tail_pcm_s16le: &[u8],
     ) -> io::Result<TranscribeResponse> {
-        let bridge = self.read_discovery()?;
-        let (status, body) = http_binary_stream_request(
-            &bridge,
-            "/local/stream/finish",
-            stream_id,
-            tail_pcm_s16le,
-            HEALTH_TIMEOUT,
-            TRANSCRIBE_TIMEOUT,
-        )?;
-        if status == 404 {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "Pipito stream expired",
-            ));
-        }
-        decode_transcribe_response(status, &body)
+        let stream_id = validate_stream_id(stream_id)?;
+        self.with_cached_discovery(|bridge| {
+            let (status, body) = http_binary_stream_request(
+                bridge,
+                "/local/stream/finish",
+                stream_id,
+                tail_pcm_s16le,
+                HEALTH_TIMEOUT,
+                TRANSCRIBE_TIMEOUT,
+            )?;
+            if status == 404 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Pipito stream expired",
+                ));
+            }
+            decode_transcribe_response(status, &body)
+        })
     }
 
     pub fn stream_cancel(&self, stream_id: &str) -> io::Result<()> {
-        let bridge = self.read_discovery()?;
-        let _ = http_binary_stream_request(
-            &bridge,
-            "/local/stream/cancel",
-            stream_id,
-            &[],
-            HEALTH_TIMEOUT,
-            WARM_TIMEOUT,
-        )?;
-        Ok(())
+        let stream_id = validate_stream_id(stream_id)?;
+        self.with_cached_discovery(|bridge| {
+            let (status, _) = http_binary_stream_request(
+                bridge,
+                "/local/stream/cancel",
+                stream_id,
+                &[],
+                HEALTH_TIMEOUT,
+                WARM_TIMEOUT,
+            )?;
+            if status == 401 || status == 403 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Pipito bridge token rejected",
+                ));
+            }
+            Ok(())
+        })
     }
 
     pub fn learn(&self, before: &str, after: &str) -> io::Result<Vec<(String, String)>> {
@@ -684,31 +817,37 @@ fn http_raw_request(
     // here only, leaving post-connect read/write transcription timeouts untouched.
     let mut stream =
         TcpStream::connect_timeout(&addr, connect_timeout).map_err(map_connect_error)?;
+    // Nagle + Delayed ACK (40~200ms) 차단.
+    stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(read_timeout))?;
 
     // 주의: Origin 헤더를 절대 포함하지 않는다.
-    let mut header = format!(
+    let body_len = body.map_or(0, |(_, p)| p.len());
+    let mut req_buf = Vec::with_capacity(256_usize.saturating_add(body_len));
+    write!(
+        req_buf,
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n",
         bridge.port, bridge.token
-    );
+    )?;
     if let Some(sid) = validated_stream_id {
-        use std::fmt::Write as _;
-        writeln!(header, "X-Stream-Id: {sid}\r").ok();
+        write!(req_buf, "X-Stream-Id: {sid}\r\n")?;
     }
     if let Some((content_type, payload)) = body {
-        use std::fmt::Write as _;
-        writeln!(header, "Content-Type: {content_type}\r").ok();
-        writeln!(header, "Content-Length: {}\r", payload.len()).ok();
+        write!(
+            req_buf,
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+            payload.len()
+        )?;
     }
-    header.push_str("\r\n");
-
-    stream.write_all(header.as_bytes())?;
+    req_buf.extend_from_slice(b"\r\n");
     if let Some((_, payload)) = body
         && !payload.is_empty()
     {
-        stream.write_all(payload)?;
+        req_buf.extend_from_slice(payload);
     }
+
+    stream.write_all(&req_buf)?;
     stream.flush()?;
 
     let mut raw = Vec::new();

@@ -46,8 +46,7 @@ return ((at += n), s);
 },
 };
 },
-// Mobile clients prove their paired device key to krilld. Google sessions
-// belong to the desktop host and must never gate a phone connection.
+// Auth via paired device key; Google sessions never gate mobile.
 relayFetch = (url, { isCurrent, ...options } = {}) =>
 fetch(url, { ...options, credentials: "omit" });
 function clearRelayReturn() {
@@ -141,7 +140,7 @@ socket.close();
 error ? reject(error) : resolve(reply);
 };
 const timer = setTimeout(() => finish(Object.assign(Error("Desktop route authentication timed out."), { transient: true })), 10000);
-// Let a trailing `close` event deliver its RFC 6455 close code (e.g. 1008) before falling back to generic error.
+// Wait for trailing close code before generic error.
 socket.addEventListener("error", () => {
 if (!finished && !errorTimer) {
 errorTimer = setTimeout(() => finish(Object.assign(Error("Could not connect to desktop backup."), { transient: true })), 50);
@@ -1411,6 +1410,12 @@ isRead = (request) =>
 "voice.config_get",
 "voice.warm",
 ].includes(request?.action),
+VOICE_PIPE = new Set([
+"voice.stream_start",
+"voice.stream_feed",
+"voice.stream_finish",
+"voice.stream_cancel",
+]),
 LONG_RPC_ACTIONS = new Set([
 "handoff",
 "create_workspace",
@@ -1465,6 +1470,7 @@ queue = [],
 waiters = [],
 serial = Promise.resolve(),
 mutationBarrier = Promise.resolve(),
+voiceSend = Promise.resolve(),
 refreshing,
 timer,
 retryTimer,
@@ -1543,9 +1549,7 @@ Object.assign(Error(message), {
 transport: !0,
 diagnosticReason: "websocket_closed",
 });
-// iOS freezes a hidden home-screen app, so time spent hidden measured the freeze, not the desktop:
-// the request gets `ms` of visible time, counted from its start or from the page's last return.
-// A frozen page also fires timers late, possibly before visibilitychange runs; that earns one fresh window.
+// Count only visible time (iOS freezes hidden apps).
 function deadline(operation, ms, message, current = generation) {
 let timeout;
 return Promise.race([
@@ -1870,21 +1874,33 @@ error.diagnosticReason ||
 mutation && submitted && !error.definitive && (uncertainMutation = !0);
 return error;
 };
-// Fast reads pipeline in FIFO order while mutations, snapshots, probes, coalesced and long RPCs serialize.
+// Fast reads & voice stream RPCs pipeline FIFO.
+const voicePipe = !silent && !latest && VOICE_PIPE.has(request?.action);
 const canPipeline =
 !mutation &&
 !silent &&
 !latest &&
 request?.action !== "snapshot" &&
 !LONG_RPC_ACTIONS.has(request?.action);
-const gate = canPipeline ? mutationBarrier : serial;
+const pipe = canPipeline || voicePipe;
+const gate = voicePipe ? voiceSend : pipe ? mutationBarrier : serial;
+let markSent;
+const dispatched = new Promise((r) => (markSent = r));
 const operation = gate.then(() => {
-if (!connected || current !== generation)
+if (!connected || current !== generation) {
+markSent(!1);
 throw transportClosed("Disconnected. The action was not resent.");
+}
 rpcStarted = Date.now();
 latest && ((latest.submitted = !0), (request = latest.request));
+try {
 ask(request);
 submitted = !0;
+markSent(!0);
+} catch (err) {
+markSent(!1);
+throw err;
+}
 return deadline(
 answer(current),
 rpcDeadline(request, probe),
@@ -1894,14 +1910,15 @@ mutation
 current,
 );
 });
+if (voicePipe) voiceSend = dispatched.then(() => {});
 const settled = operation.catch(() => {});
-if (canPipeline) {
+if (pipe) {
 serial = Promise.all([serial, settled]).then(() => {});
 } else {
 serial = settled;
 mutationBarrier = settled;
 }
-return operation
+const out = operation
 .catch((error) => {
 if (
 !silent &&
@@ -1925,6 +1942,8 @@ throw surface(error, current === generation);
 pendingRpc--;
 if (pendingRpc === 0 && pendingUpgradeUrl) maybeApplyPendingUpgrade();
 });
+if (voicePipe) out.dispatched = dispatched;
+return out;
 }
 function rpcLatest(key, request) {
 if (!isRead(request))
@@ -1941,10 +1960,7 @@ latestReads.get(key) === slot && latestReads.delete(key);
 slot.promise
 );
 }
-// 폴링은 직전 etag를 보내고, 바뀐 게 없으면 데몬이 본문을 생략한다(unchanged). 화면도 다시 그리지 않는다.
-// 변경 피드: 새 데몬은 capabilities.change_feed를 알리고, 그걸 본 클라이언트만 snapshot에 feed 간격(ms)을 싣는다.
-// 데몬은 같은 간격으로 같은 스냅샷을 계산해 바뀐 것만 같은 채널로 푸시한다. rev는 늦게 온 옛 스냅샷을 거른다.
-// A liveness probe waits longer than one cellular stall before it gives up on the socket.
+// etag polling + optional change feed; rev drops stale snapshots.
 const FEED_FALLBACK = 5000,
 PROBE_DEADLINE = 8000,
 wanted = () =>
@@ -1955,8 +1971,7 @@ action: "snapshot",
 ...(last?.capabilities?.change_feed &&
 denied !== generation && { feed: wanted() }),
 });
-// 옛 데몬은 모르는 feed 필드를 확정 거절한다. 이 연결에서 피드가 아직 받아들여지지 않았을 때만 그렇게 보고
-// 읽기 요청을 feed 없이 한 번만 다시 묻는다. 이미 켜진 뒤의 오류는 그대로 올리고 피드·재동기화를 유지한다.
+// Older daemons reject `feed`: retry once without it before feed is accepted.
 const downgrade = (request, current, e, again) => {
 if (
 !("feed" in request) ||
@@ -2034,7 +2049,7 @@ downgrade(request, current, e, () => rpc(query(), undefined, mode)),
 ),
 );
 }
-// 숨기면 피드를 멈춘다(feed:0). 진행 중인 갱신이 옛 간격을 실었을 수 있어 그 뒤에 맞춘다.
+// Stop feed when hidden (feed:0).
 const UPGRADE_BASE_MS = 15000,
 UPGRADE_MAX_MS = 120000,
 UPGRADE_1013_COOLDOWN_MS = 60000,
@@ -2212,9 +2227,7 @@ return;
 resume("network");
 }
 conn?.addEventListener?.("change", onConnectionChange);
-// 숨은 탭은 갱신하지 않고(복귀 시 resume이 즉시 갱신), 라이브 터미널이 열려 있으면 화면 스트림이 주가 되므로 간격을 늘린다.
-// 피드가 켜져 있으면 타이머는 로컬 확인만 한다: 간격이 바뀌었으면(터미널 전환) 묻고,
-// 5초 동안 아무 프레임도 없으면 작은 snapshot(since)으로 살아 있는지 묻는다. 5초 안에 답이 없으면 끊고 다시 붙는다.
+// Skip polling while hidden; feed mode only checks idle/interval changes.
 function poll() {
 if ((clearTimeout(timer), !connected || stopped)) return;
 const current = generation;
@@ -2459,8 +2472,7 @@ urls =
 pair || !credentials || rawUrls.length < 2
 ? [rawUrls[0]]
 : (() => {
-// Only a 1008 rejection removes a route. One interrupted while authenticating
-// goes last instead, so a dead other route cannot strand the phone until reload.
+// Only 1008 removes a route; interrupted routes move last.
 const usable = rawUrls.filter((u) => !rejectedRoutes.has(u)),
 list = usable.length ? usable : rawUrls,
 late = (u) => isAuthInterrupted(u);
@@ -2677,9 +2689,7 @@ if (stage < 1) trace?.mark("socket_open", { route });
 }
 if (nextIndex < urls.length) {
 clearTimeout(staggerTimer);
-// Explicit route switches (e.g. Relay -> Tailscale) and previously interrupted
-// routes get a head start (scaled by 2x probe RTT up to 8s for upgrade cutovers)
-// so a fast Relay challenge does not hijack a slower DERP Tailscale leg.
+// Give explicit/interrupted routes a head start over fast Relay challenges.
 const isPreferredSwitch =
 preferredSwitchUrl &&
 url === preferredSwitchUrl &&
@@ -2813,8 +2823,7 @@ C.enc.encode(
 JSON.stringify({ label: options.label || "Mobile browser" }),
 ),
 );
-// 게이트웨이는 proof 프레임만 읽고 나머지를 IPC로 넘기며 협상은 교집합이다. ServerHello를 기다리지 않고
-// ClientHello(전 비트 제시 = 서버 제시값 그대로)와 첫 snapshot 요청을 바로 보내 왕복을 줄인다.
+// Pipeline ClientHello and first snapshot without waiting for ServerHello.
 send(
 frame(
 2,
@@ -2874,8 +2883,7 @@ ensureCurrent();
 if (!resumed) mark("readyMs");
 retryDelay = 1000;
 rejectedRoutes.clear();
-// Only the route that just authenticated is cleared: another that failed mid-handshake stays
-// last, so it cannot win the next race on a fast challenge and fail again.
+// Clear only the route that just authenticated.
 authInterruptedRoutes.delete(attempted);
 retryCount = 0;
 trace?.ok();
@@ -2962,9 +2970,7 @@ routeAlternative = true;
 quick = true;
 }
 }
-// A transport or protocol failure while authenticating is not an explicit rejection: the daemon
-// signals rejections with 1008/4009, and its failure budget answers bad proofs with 1013.
-// Timeouts, interruptions, and stale/malformed frames never trip permanent auth lockout.
+// Non-1008/4009/1013 failures never trigger permanent auth lockout.
 (options.onError?.(e),
 disconnect(e),
 status("disconnected", failed?.message || e.message));
@@ -3029,7 +3035,7 @@ if (stale === "backoff") {
 if (!connecting && !retryTimer) retry();
 return;
 }
-// An attempt started before the background may be stuck on a dead path; the 1013 wait still holds.
+// Restart pre-background attempt; 1013 wait still holds.
 if (stale && connecting && !authBlocked) {
 reconnect(!1);
 return;
@@ -3037,13 +3043,12 @@ return;
 ((retryDelay = 1e3), connect());
 return;
 }
-// A changed network leaves the socket on the old path, so it is replaced at once. After a long
-// background an open socket is asked once with the probe deadline instead of being dropped.
+// Replace socket on network change; probe after long background.
 if (stale === "network" || !socket || socket.readyState > 1) {
 reconnect(!1);
 return;
 }
-// The idle spare socket is the first to lose its NAT mapping, so a long background replaces it.
+// Replace idle spare socket after long background.
 (stale ||
 !warm ||
 warm.socket.readyState === 2 ||
