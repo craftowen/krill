@@ -24,14 +24,48 @@ async function main(){
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   await browser('set','viewport','390','844');await browser('open',`http://127.0.0.1:${server.address().port}/`);
   const evaluate=async code=>JSON.parse(await browser('eval',`(async()=>{${code}})()`));
-  await browser('wait','--fn','window.feed&&feed.scrollHeight>feed.clientHeight');
+  const waitForFn=async(fn,label=fn)=>{
+   try{return await browser('wait','--fn',fn);}
+   catch(error){
+    let diag='';
+    try{
+     const state=await evaluate('const f=window.feed||document.querySelector(".chat-feed"),c=Array.isArray(window.calls)?window.calls:null;let m=null;try{m=typeof window.metrics==="function"?window.metrics():null;}catch(e){m={error:String(e)};}return {metrics:m,feed:f?{top:f.scrollTop,height:f.scrollHeight,client:f.clientHeight,gap:f.scrollHeight-f.scrollTop-f.clientHeight,children:f.children.length}:null,callsLen:c?c.length:null,earlierCalls:c?c.filter(q=>q&&q.end_offset!==undefined).slice(-6):null,lastCalls:c?c.slice(-6):null};');
+     diag=`\nDiagnostics: ${JSON.stringify(state)}`;
+    }catch(diagError){diag=`\nDiagnostics unavailable: ${diagError?.message||diagError}`;}
+    throw new Error(`${label}: ${error?.message||error}${diag}`,{cause:error});
+   }
+  };
+  const waitForFeedSettled=async label=>{
+   await waitForFn('window.feed&&feed.scrollHeight>feed.clientHeight&&feed.scrollTop>0&&Math.abs(feed.scrollHeight-feed.scrollTop-feed.clientHeight)<=2',label);
+   const settled=await evaluate(`
+    const snap=()=>({top:feed.scrollTop,height:feed.scrollHeight,client:feed.clientHeight,gap:feed.scrollHeight-feed.scrollTop-feed.clientHeight,children:feed.children.length});
+    let prev=snap(),stable=0,frames=0;
+    while(frames<60){
+     await new Promise(r=>requestAnimationFrame(r));
+     frames++;
+     const cur=snap();
+     const pinned=cur.height>cur.client&&cur.top>0&&Math.abs(cur.gap)<=2;
+     if(pinned&&cur.top===prev.top&&cur.height===prev.height&&cur.client===prev.client&&cur.children===prev.children){
+      stable++;
+      if(stable>=2)return {ok:true,frames,...cur};
+     }else{
+      stable=0;
+     }
+     prev=cur;
+    }
+    return {ok:false,frames,prev,last:snap(),metrics:metrics()};
+   `);
+   assert(settled.ok,`${label} did not stabilize across animation frames: ${JSON.stringify(settled)}`);
+  };
+  await waitForFeedSettled('initial chat feed pinned to bottom');
   const before=await evaluate('const hist=document.querySelector(".chat-history"),btns=[...document.querySelectorAll("button")].map(b=>b.textContent.trim());return {...metrics(),hasEarlierBtn:btns.includes("Load earlier messages"),histHidden:!!hist?.hidden,histHeight:hist?hist.getBoundingClientRect().height:0};');
   assert(before.earlier>0,'opening chat prefetches the preceding page before the reader scrolls');
   assert.equal(before.hasEarlierBtn,false,'mobile chat omits manual Load earlier messages button');
   assert.equal(before.histHidden,true,'history bar stays hidden when opening chat at latest');
   assert.equal(before.histHeight,0,'hidden history bar takes zero vertical space');
-  await evaluate('window.anchor=feed.children[1];feed.scrollTop=anchor.offsetTop-120;window.anchorTop=anchor.getBoundingClientRect().top;feed.dispatchEvent(new Event("scroll"));return true;');
-  await browser('wait','--fn','metrics().first==="m240"');
+  const scrollSetup=await evaluate('window.anchor=feed.children[1];const prevTop=feed.scrollTop,prevHeight=feed.scrollHeight,prevClient=feed.clientHeight,nextTop=anchor.offsetTop-120;if(!(nextTop>=0&&nextTop<prevTop-1))return {ok:false,prevTop,prevHeight,prevClient,nextTop,anchorOffset:anchor.offsetTop,metrics:metrics()};feed.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));feed.scrollTop=nextTop;window.anchorTop=anchor.getBoundingClientRect().top;feed.dispatchEvent(new Event("scroll"));return {ok:true,prevTop,prevHeight,prevClient,nextTop,afterTop:feed.scrollTop,anchorTop};');
+  assert(scrollSetup.ok,`expected valid upward scroll target above bottom: ${JSON.stringify(scrollSetup)}`);
+  await waitForFn('metrics().first==="m240"','automatic prepend of m240 after scrolling up');
   const after=await evaluate('return {...metrics(),anchorTop:anchor.getBoundingClientRect().top,expected:anchorTop};');
   assert(after.top>0,'prepend preserves room above the reader');
   assert(Math.abs(after.anchorTop-after.expected)<=1,'the visible message stays at the same viewport position');
@@ -46,33 +80,33 @@ async function main(){
   await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
   for(let distance=10;distance<=400;distance+=10){await new Promise(resolve=>setTimeout(resolve,15));await call('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:point.x,y:point.y+distance}]});}
   await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
-  await browser('wait','--fn','metrics().first==="m210"');
+  await waitForFn('metrics().first==="m210"','touch scroll prepend of m210');
   const touched=await evaluate('return {...metrics(),trustedMoves};');assert(touched.trustedMoves>0,'regression drives trusted mobile touch');assert(touched.top>1000,'earlier messages prepend before reaching the top');
   await evaluate('view.unmount();state.chatCache.clear();calls.length=0;records.forEach((record,i)=>{record.kind=i>=270?"tool_call":"assistant";record.tool_name="Read";});window.view=KrillMobile.chat.mount(document.querySelector("main"),{ctx,sessionId:7});window.feed=document.querySelector(".chat-feed");return true;');
-  await browser('wait','--fn','metrics().first==="m240"&&feed.scrollHeight>feed.clientHeight');
+  await waitForFn('metrics().first==="m240"&&feed.scrollHeight>feed.clientHeight','short-feed fill to m240');
   const filled=await evaluate('return {...metrics(),historical:!!state.chatCache.get(7).live};');assert.equal(filled.historical,false,'short-feed fill keeps live polling');assert(filled.top>0,'short-feed fill stays at latest');
   await evaluate('view.unmount();state.chatCache.clear();calls.length=0;records.forEach(record=>record.kind="tool_call");window.view=KrillMobile.chat.mount(document.querySelector("main"),{ctx,sessionId:7});window.feed=document.querySelector(".chat-feed");return true;');
-  await browser('wait','--fn','metrics().first==="m150"');
+  await waitForFn('metrics().first==="m150"','collapsed groups initial fill to m150');
   const collapsed=await evaluate('const r=feed.getBoundingClientRect();return {...metrics(),point:{x:r.x+r.width/2,y:r.y+120}};');assert.equal(collapsed.height,collapsed.client,'collapsed groups leave no native scroll range');
   for(const expected of ['m30','m0']){
    await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[collapsed.point]});
    for(let distance=4;distance<=100;distance+=4){await new Promise(resolve=>setTimeout(resolve,15));await call('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:collapsed.point.x,y:collapsed.point.y+distance}]});}
-   await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await browser('wait','--fn',`metrics().first==="${expected}"`);
+   await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await waitForFn(`metrics().first==="${expected}"`,`collapsed group touch scroll to ${expected}`);
   }
   await evaluate(`view.unmount();state.chatCache.clear();records.forEach(record=>record.kind="assistant");state.snapshot.capabilities={chat_tail:true,chat_composer:true,composer_models:true};window.liveMeta={agent:"codex",model:"gpt-long-model-name-for-small-mobile",effort:"xhigh",context:{percent:37},effort_supported:true,models:[{id:"gpt-long-model-name-for-small-mobile",label:"Current model",efforts:["high","xhigh"]},{id:"other-model",label:"Other model",efforts:["low","high"]}],efforts:[]};window.baseRpc=ctx.rpc;ctx.rpc=async q=>{if(q.action==="chat_composer")return structuredClone(liveMeta);if(q.action==="composer_models")return {supported:true,current:liveMeta.model,items:liveMeta.models};if(q.action==="set_model"){liveMeta.model=q.model;liveMeta.effort=q.effort;calls.push(q);return {applied:true,model:q.model,effort:q.effort};}const res=await baseRpc(q);return {...res,agent:"codex"};};window.view=KrillMobile.chat.mount(document.querySelector("main"),{ctx,sessionId:7});window.feed=document.querySelector(".chat-feed");return true;`);
-  await browser('wait','--fn','document.querySelector(".composer-model-effort")?.dataset?.effort==="xhigh"&&document.querySelector(".composer-model-effort")?.textContent==="XHigh"');
+  await waitForFn('document.querySelector(".composer-model-effort")?.dataset?.effort==="xhigh"&&document.querySelector(".composer-model-effort")?.textContent==="XHigh"','composer effort badge xhigh');
   const evidence=path.resolve(process.argv[2]||`/tmp/krill-release-chat-ui-${process.pid}`);fs.mkdirSync(evidence,{recursive:true});
   for(const width of [320,390]){await browser('set','viewport',String(width),'844');const bounds=await evaluate('const box=selector=>document.querySelector(selector).getBoundingClientRect(),pill=box(".composer-pill"),effort=box(".composer-model-effort"),send=box(".composer-send"),input=box(".chat-input"),attach=box(".composer-icon"),meter=box(".composer-context"),card=box(".chat-composer-box"),row=box(".chat-status-row"),hit=(x,y)=>!!document.elementFromPoint(x,y)?.closest(".composer-pill"),hitPhoto=(x,y)=>!!document.elementFromPoint(x,y)?.closest(".composer-icon"),inRow=b=>b.top>=row.top&&b.bottom<=row.bottom,inCard=b=>b.left>=card.left&&b.right<=card.right&&b.top>=card.top&&b.bottom<=card.bottom;return {width:innerWidth,scroll:document.documentElement.scrollWidth,pill:{left:pill.left,right:pill.right,top:pill.top,height:pill.height},effort:{left:effort.left,right:effort.right},send:{left:send.left},order:attach.right<=pill.left&&pill.right<=meter.left&&meter.right<=send.left&&[attach,pill,meter,send].every(inRow)&&[input,row].every(inCard),input:{left:input.left,right:input.right,bottom:input.bottom,height:input.height},card:{bottom:card.bottom},row:{height:row.height,top:row.top},chipHits:[pill.top+pill.height/2].map(y=>hit(pill.left+pill.width/2,y)),aboveChip:hit(pill.left+pill.width/2,input.bottom-2),photoHits:[[attach.left+attach.width/2,attach.top+attach.height/2]].map(p=>hitPhoto(...p))};');assert.equal(bounds.scroll,width,'composer has no horizontal overflow');assert(bounds.effort.right<=bounds.pill.right&&bounds.effort.left>=bounds.pill.left,'effort remains visible alongside the truncated model');assert(bounds.input.bottom<=bounds.row.top,'input sits above unified status row');assert(bounds.order,'photo, model, context and send share the control row inside unified card');assert(bounds.photoHits.every(Boolean),'photo hit area spans the touch target');assert(bounds.row.height>=38,'control row keeps Orca 38px control height');assert(bounds.chipHits.every(Boolean),'chip hit area spans the touch target');assert(!bounds.aboveChip,'chip hit area stops short of the input row');await browser('screenshot',path.join(evidence,`composer-${width}.png`));}
   await evaluate('document.querySelector(".chat-input").focus();return true;');const typing=await evaluate('const row=document.querySelector(".chat-status-row"),before=feed.clientHeight;state.sessions.get(7).state="Done";view.update();const idle=getComputedStyle(row).display;state.sessions.get(7).state="Waiting";view.update();const waiting=getComputedStyle(row).display;state.sessions.get(7).state="Done";view.update();document.activeElement.blur();return {idle,waiting};');assert.equal(typing.idle,'flex','the control row stays while typing');assert.equal(typing.waiting,'flex','a waiting agent keeps the control row while typing');
-  await browser('click','.composer-pill');await browser('wait','--fn','document.querySelector(".chat-composer-suggestions")?.dataset?.kind==="models"&&document.querySelectorAll(".chat-model-row").length>=2');await browser('click','#chat-option-7-1');await browser('wait','--fn','calls.some(q=>q.action==="set_model"&&q.model==="other-model")');
+  await browser('click','.composer-pill');await waitForFn('document.querySelector(".chat-composer-suggestions")?.dataset?.kind==="models"&&document.querySelectorAll(".chat-model-row").length>=2','model picker open');await browser('click','#chat-option-7-1');await waitForFn('calls.some(q=>q.action==="set_model"&&q.model==="other-model")','set_model rpc call');
   // The model sheet stays open after a model pick (effort can follow); a modal sheet makes the page inert, so close it before typing.
-  await browser('wait','--fn','!document.querySelector(".chat-composer-suggestions")?.dataset?.pending');await evaluate('[...document.querySelectorAll("dialog.chat-model-sheet button")].find(b=>b.textContent.trim()==="Done").click();return true;');await browser('wait','--fn','!document.querySelector("dialog.chat-model-sheet")?.open');
+  await waitForFn('!document.querySelector(".chat-composer-suggestions")?.dataset?.pending','model picker idle');await evaluate('[...document.querySelectorAll("dialog.chat-model-sheet button")].find(b=>b.textContent.trim()==="Done").click();return true;');await waitForFn('!document.querySelector("dialog.chat-model-sheet")?.open','model picker closed');
   // Mobile 390x844 voice dictation stability + immediate scroll-to-bottom & optimistic focus on submit.
   const appSource=fs.readFileSync(path.join(assets,'app.js'),'utf8'),busyExpr=appSource.includes('editable(document.activeElement)||');
   assert(busyExpr,'app.js treats any focused editable element as update-busy even before first dictated word');
   const dictation=await evaluate(`
    const input=document.querySelector(".chat-input");
-   feed.scrollTop=feed.scrollHeight;feed.dispatchEvent(new Event("scroll"));
+   feed.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));feed.scrollTop=feed.scrollHeight;feed.dispatchEvent(new Event("scroll"));
    input.focus();
    const editable=node=>node?.isContentEditable||node?.matches?.("textarea,input:not([type=button]):not([type=submit]):not([type=file]):not([type=checkbox]):not([type=radio]):not([type=range]),select");
    const focusedEmptyBusy=editable(document.activeElement);
@@ -97,7 +131,7 @@ async function main(){
   assert(dictation.pinnedGap<=2,'growing multiline dictation keeps latest chat feed pinned above composer');
   assert.equal(dictation.savedDraft,'음성 커밋 누락 방지 문장','blur commits native dictated text to drafts');
   await evaluate(`
-   feed.scrollTop=200;feed.dispatchEvent(new Event("scroll"));
+   feed.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));feed.scrollTop=200;feed.dispatchEvent(new Event("scroll"));
    window.promptGate=null;window.pollGate=null;
    const prevRpc=ctx.rpc;
    ctx.rpc=async q=>{
@@ -121,12 +155,12 @@ async function main(){
   assert(sendingSnap.gap<=2,'scrolled-up chat feed jumps immediately to bottom on submit');
   assert.equal(sendingSnap.visible,true,'newly submitted message is immediately visible above composer');
   await evaluate('window.promptGate();return true;');
-  await browser('wait','--fn','document.querySelector(".chat-input").value===""&&document.querySelector(".chat-optimistic")?.dataset.phase==="accepted"');
+  await waitForFn('document.querySelector(".chat-input").value===""&&document.querySelector(".chat-optimistic")?.dataset.phase==="accepted"','optimistic accepted phase');
   const acceptedSnap=await evaluate('return {hasOpt:!!document.querySelector(".chat-optimistic"),gap:feed.scrollHeight-feed.scrollTop-feed.clientHeight};');
   assert.equal(acceptedSnap.hasOpt,true,'message does not vanish after input clears while awaiting transcript poll');
   assert(acceptedSnap.gap<=2,'feed stays pinned at bottom when composer clears');
   await evaluate('window.pollGate();return true;');
-  await browser('wait','--fn','!document.querySelector(".chat-optimistic")&&Array.from(document.querySelectorAll(".chat-user")).some(n=>n.innerText.includes("모바일 채팅 최하단 즉시 이동 테스트"))');
+  await waitForFn('!document.querySelector(".chat-optimistic")&&Array.from(document.querySelectorAll(".chat-user")).some(n=>n.innerText.includes("모바일 채팅 최하단 즉시 이동 테스트"))','optimistic message replaced by transcript');
   const settledSnap=await evaluate('const users=Array.from(document.querySelectorAll(".chat-user")).filter(n=>n.innerText.includes("모바일 채팅 최하단 즉시 이동 테스트"));return {count:users.length,gap:feed.scrollHeight-feed.scrollTop-feed.clientHeight,reply:feed.lastElementChild?.innerText||""};');
   assert.equal(settledSnap.count,1,'real transcript user item replaces optimistic card without duplication');
   assert(settledSnap.gap<=2,'feed stays pinned at bottom when agent reply arrives');
@@ -150,12 +184,12 @@ async function main(){
    window.feed=document.querySelector(".chat-feed");
    return true;
   `);
-  await browser('wait','--fn','document.querySelectorAll(".chat-tool-run").length===2&&!document.querySelector(".chat-process-toggle").hidden');
+  await waitForFn('document.querySelectorAll(".chat-tool-run").length===2&&!document.querySelector(".chat-process-toggle").hidden','work-process toggle visible');
   const toggleOpenState=await evaluate(`
    const btn=document.querySelector(".chat-process-toggle"),jump=document.querySelector(".chat-jump-bottom"),comp=document.querySelector(".chat-composer"),runs=[...document.querySelectorAll(".chat-tool-run")];
    runs[1].open=true;runs[1].dispatchEvent(new Event("toggle"));
    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-   feed.scrollTop=0;feed.dispatchEvent(new Event("scroll"));
+   feed.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));feed.scrollTop=0;feed.dispatchEvent(new Event("scroll"));
    const br=btn.getBoundingClientRect(),jr=jump.getBoundingClientRect(),cr=comp.getBoundingClientRect();
    return {btnHidden:btn.hidden,jumpHidden:jump.hidden,expanded:btn.dataset.expanded,runsOpen:runs.map(r=>r.open),br:{top:br.top,bottom:br.bottom,right:br.right,width:br.width,height:br.height},jr:{top:jr.top,bottom:jr.bottom,right:jr.right},cr:{top:cr.top}};
   `);
@@ -166,7 +200,7 @@ async function main(){
   assert(toggleOpenState.br.bottom<=toggleOpenState.jr.top-6,'toggle sits cleanly above jump button');
   assert(toggleOpenState.jr.bottom<=toggleOpenState.cr.top,'floating buttons stay above composer');
   await browser('click','.chat-process-toggle');
-  await browser('wait','--fn','document.querySelector(".chat-process-toggle")?.dataset?.expanded==="false"');
+  await waitForFn('document.querySelector(".chat-process-toggle")?.dataset?.expanded==="false"','bulk collapse work runs');
   const toggleCollapsed=await evaluate(`
    const btn=document.querySelector(".chat-process-toggle"),runs=[...document.querySelectorAll(".chat-tool-run")],br=btn.getBoundingClientRect();
    return {expanded:btn.dataset.expanded,runsOpen:runs.map(r=>r.open),top:br.top,bottom:br.bottom};
@@ -174,7 +208,7 @@ async function main(){
   assert.deepEqual(toggleCollapsed.runsOpen,[false,false],'bulk click collapses all work runs');
   assert(Math.abs(toggleCollapsed.top-toggleOpenState.br.top)<=1,'toggle stays in fixed vertical slot without jumping');
   await browser('click','.chat-process-toggle');
-  await browser('wait','--fn','document.querySelector(".chat-process-toggle")?.dataset?.expanded==="true"');
+  await waitForFn('document.querySelector(".chat-process-toggle")?.dataset?.expanded==="true"','bulk expand work runs');
   const toggleReopened=await evaluate('return [...document.querySelectorAll(".chat-tool-run")].map(r=>r.open);');
   assert.deepEqual(toggleReopened,[true,true],'second click expands all work runs');
   // Mobile 390x844 Bots Hub & Agents list: 16 rows keep >=64px height and scroll instead of squishing inside flex column.
@@ -305,6 +339,7 @@ async function main(){
    await new Promise(r=>setTimeout(r,80));await waitFrames();
    const feedEl=root.querySelector(".chat-feed"),jumpBtn=root.querySelector(".chat-jump-bottom");
    // Scroll up to mid-history
+   feedEl.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));
    feedEl.scrollTop=Math.max(100,Math.floor((feedEl.scrollHeight-feedEl.clientHeight)/2));
    feedEl.dispatchEvent(new Event("scroll"));await waitFrames();
    const midTop=feedEl.scrollTop;
