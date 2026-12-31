@@ -6125,8 +6125,8 @@ async function voiceStreamingStopRaceRegressions(){
   await micBtn.action();
   await Promise.resolve();
   pushSamples();
-  const feedIv=intervals.find(i=>i.ms===900);
-  assert(feedIv,'feed interval registered');
+  const feedIv=intervals.find(i=>i.ms===250);
+  assert(feedIv,'250ms feed interval registered');
   feedIv.fn();
   await Promise.resolve();
   assert(calls.includes('voice.stream_feed'),'feed started in flight');
@@ -6157,7 +6157,7 @@ async function voiceStreamingStopRaceRegressions(){
   await micBtn.action();
   await Promise.resolve();
   pushSamples();
-  intervals.find(i=>i.ms===900).fn();
+  intervals.find(i=>i.ms===250).fn();
   await Promise.resolve();
   pushSamples();
   const stopP=ctl.stop(false);
@@ -6169,6 +6169,318 @@ async function voiceStreamingStopRaceRegressions(){
   assert(!calls.includes('voice.transcribe'),'successful stream does not need WAV fallback');
   assert.equal(ta.value,'streamed ok');
   f.abort.abort();
+ }
+ // Case 3: pipelined transport (feed exposes .dispatched) -> stop(false) sends stream_finish WITHOUT awaiting feed response RTT.
+ {
+  const calls=[];
+  let resolveFeed=null;
+  const {f,ta,ctl,intervals,pushSamples}=makeBox(req=>{
+   calls.push(req.action);
+   if(req.action==='voice.stream_start')return Promise.resolve({stream_id:'st-pipe'});
+   if(req.action==='voice.stream_feed'){
+    const p=new Promise(res=>{resolveFeed=res;});
+    p.dispatched=Promise.resolve(true);
+    return p;
+   }
+   if(req.action==='voice.stream_finish')return Promise.resolve({silence:false,text:'pipelined ok'});
+   return Promise.resolve({ok:true});
+  });
+  const micBtn=ctl.el.children[0];
+  await micBtn.action();
+  await Promise.resolve();
+  pushSamples();
+  intervals.find(i=>i.ms===250).fn();
+  pushSamples();
+  const stopP=ctl.stop(false);
+  for(let i=0;i<6;i++)await Promise.resolve();
+  assert(calls.includes('voice.stream_finish'),'pipelined stop fires stream_finish before feed response resolves');
+  resolveFeed({ok:true});
+  await stopP;
+  assert.equal(ta.value,'pipelined ok');
+  f.abort.abort();
+ }
+ // Case 4: st.ready triggers immediate first flush if PCM already buffered, plus 16kHz AudioContext/getUserMedia fallback, warm cooldown, Int16Array 1-pass encode, silence trim & chunked transcribe pipeline.
+ {
+  const acOpts=[],gumOpts=[],warmCalls=[],events={};
+  let now=100000,resolveStart=null,audioProc=null,gumCalls=0;
+  const f=fixture('home',{});
+  const E=f.ctx.el('div').constructor;
+  class EvEl extends E{
+   addEventListener(name,fn){(events[name]||=[]).push(fn);}
+   removeEventListener(name,fn){events[name]=(events[name]||[]).filter(v=>v!==fn);}
+  }
+  const box=vm.createContext({
+   M:{},el:f.ctx.el,button:f.ctx.button,t:s=>s,error:()=>{},
+   document:{body:new E('body'),getElementById:()=>null},
+   navigator:{mediaDevices:{getUserMedia:async opt=>{gumOpts.push(opt);if(++gumCalls===1){const e=new Error('over');e.name='OverconstrainedError';throw e;}return {getTracks:()=>[{stop(){}}]};}},vibrate:()=>{}},
+   AudioContext:class{
+    constructor(opt){acOpts.push(opt);if(opt?.sampleRate===16000&&acOpts.length===1)throw new Error('unsupported');this.sampleRate=16000;this.state='running';this.destination={};}
+    createMediaStreamSource(){return {connect(){},disconnect(){}};}
+    createScriptProcessor(){const p={connect(){},disconnect(){},onaudioprocess:null};audioProc=p;return p;}
+    suspend(){this.state='suspended';return Promise.resolve();}
+    resume(){this.state='running';return Promise.resolve();}
+    close(){this.state='closed';return Promise.resolve();}
+   },
+   isSecureContext:true,Float32Array,Int16Array,Uint16Array,ArrayBuffer,DataView,Uint8Array,
+   btoa:s=>Buffer.from(s,'binary').toString('base64'),
+   setInterval:()=>({cleared:false}),clearInterval:()=>{},setTimeout:()=>1,clearTimeout:()=>{},
+   Date:class extends Date{static now(){return now;}},Math,Promise,Error,Event,
+  });
+  vm.runInContext(voiceSlice,box);
+  const ta=new EvEl('textarea'),host=new E('div');
+  const feedCalls=[];
+  const snap={capabilities:{voice_available:true}};
+  const ctl=box.M.voice.attach(ta,host,{
+   ctx:{rpc:async req=>{
+    if(req.action==='voice.warm'){warmCalls.push(req);return {ok:true};}
+    if(req.action==='voice.stream_start')return new Promise(res=>{resolveStart=res;});
+    if(req.action==='voice.stream_feed'){feedCalls.push(req);return {ok:true};}
+    if(req.action==='voice.stream_finish')return {silence:false,text:'trimmed'};
+    return {ok:true};
+   },t:s=>s},
+   getSnapshot:()=>snap,
+   targetKind:'session',targetId:'77',
+  });
+  // Proactive voice.warm on focus with 30s cooldown
+  for(const fn of events.focus||[])fn();
+  for(const fn of events.focus||[])fn();
+  await Promise.resolve();
+  assert.equal(warmCalls.length,1,'warm fires once within 30s cooldown');
+  now+=31000;
+  for(const fn of events.focus||[])fn();
+  await Promise.resolve();
+  assert.equal(warmCalls.length,2,'warm fires again after 30s cooldown');
+  // 16kHz AudioContext fallback + getUserMedia ideal 16kHz fallback
+  const micBtn=ctl.el.children[0];
+  await micBtn.action();
+  assert.deepEqual(JSON.parse(JSON.stringify(gumOpts[0])),{audio:{channelCount:1,sampleRate:{ideal:16000}}});
+  assert.deepEqual(JSON.parse(JSON.stringify(gumOpts[1])),{audio:true});
+  assert.deepEqual(JSON.parse(JSON.stringify(acOpts[0])),{sampleRate:16000});
+  assert.equal(acOpts[1],undefined);
+  // Push PCM BEFORE stream_start resolves -> st.ready flushes immediately without waiting for 250ms timer
+  audioProc.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(1024).fill(0.25)}});
+  resolveStart({stream_id:'st-imm'});
+  for(let i=0;i<5;i++)await Promise.resolve();
+  assert.equal(feedCalls.length,1,'st.ready flushes buffered PCM immediately');
+  await ctl.stop(false);
+  // 1-pass Int16Array encode (native 16kHz + 48kHz->16kHz resample) & toBase64 fast-path
+  const pcm16=box.M.voice.encodePcmS16le([new Float32Array([0,0.5,-0.5,1,-1])],16000);
+  assert.equal(pcm16.length,10);
+  const pcm48=box.M.voice.encodePcmS16le([new Float32Array(4800).fill(0.5)],48000);
+  assert.equal(pcm48.length,3200);
+  const b64Obj={toBase64:()=>'NATIVE_B64'};
+  assert.equal(box.M.voice.toB64(b64Obj),'NATIVE_B64');
+  // Silence trimming keeps 120ms (3840B) pad after speech and short tail for pure silence
+  const speech=new Uint8Array(16000*2);
+  new Int16Array(speech.buffer).fill(1000,1000,2000);
+  const trimmed=box.M.voice.trimPcm(speech,false);
+  assert.equal(trimmed.length,(2000+1920)*2,'tail trimmed with 120ms padding');
+  const allSilence=new Uint8Array(16000*2);
+  assert.equal(box.M.voice.trimPcm(allSilence,false).length,1920*2,'pure silence preserves <=120ms tail');
+  // Multi-chunk voiceTranscribe pipelines all chunks without waiting for prior chunk responses
+  const sentChunks=[];
+  const resolvers=[];
+  const trP=box.M.voice.transcribeBytes(req=>{
+   sentChunks.push(req.chunk_index);
+   return new Promise(res=>{resolvers.push({idx:req.chunk_index,res});});
+  },new Uint8Array(600000),{targetKind:'session',targetId:'77'});
+  assert.deepEqual(sentChunks,[0,1,2],'all multi-chunks dispatched concurrently');
+  for(const r of resolvers)r.res(r.idx===2?{silence:false,text:'chunked ok'}:{chunk_accepted:true});
+  assert.equal((await trP).text,'chunked ok');
+  f.abort.abort();
+ }
+ // Case 5: stop(false) re-entrancy, stop(false)->stop(true) cancel race, stop(false)->cleanup() abort, frozen onaudioprocess, and sync throw in voiceTranscribe.
+ {
+  function makeTrackedBox(rpc){
+   let audioProc=null,stoppedTracks=0,suspended=0;
+   const f=fixture('home',{});
+   const E=f.ctx.el('div').constructor;
+   const box=vm.createContext({
+    M:{},el:f.ctx.el,button:f.ctx.button,t:s=>s,error:()=>{},
+    document:{body:new E('body'),getElementById:()=>null},
+    navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[{stop(){stoppedTracks++;}}]})},vibrate:()=>{}},
+    AudioContext:class{
+     constructor(){this.sampleRate=16000;this.state='running';this.destination={};}
+     createMediaStreamSource(){return {connect(){},disconnect(){}};}
+     createScriptProcessor(){const p={connect(){},disconnect(){},onaudioprocess:null};audioProc=p;return p;}
+     suspend(){suspended++;this.state='suspended';return Promise.resolve();}
+     resume(){this.state='running';return Promise.resolve();}
+     close(){this.state='closed';return Promise.resolve();}
+    },
+    isSecureContext:true,Float32Array,Int16Array,Uint16Array,ArrayBuffer,DataView,Uint8Array,
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),
+    setInterval:()=>({cleared:false}),clearInterval:()=>{},setTimeout:()=>1,clearTimeout:()=>{},
+    Date,Math,Promise,Error,Event,
+   });
+   vm.runInContext(voiceSlice,box);
+   const ta=new E('textarea'),host=new E('div');
+   let inserts=0;
+   const ctl=box.M.voice.attach(ta,host,{ctx:{rpc,t:s=>s},targetKind:'session',targetId:'99',onInsert:()=>{inserts++;}});
+   return {
+    box,f,ta,ctl,
+    get inserts(){return inserts;},
+    get stoppedTracks(){return stoppedTracks;},
+    get suspended(){return suspended;},
+    push:(val=0.25)=>audioProc.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(1024).fill(val)}}),
+   };
+  }
+
+  // 5a) Duplicate stop(false) while stream_start is pending -> single finish, single insert, 0 transcribe
+  {
+   const calls=[];
+   let resolveStart=null;
+   const t=makeTrackedBox(async req=>{
+    calls.push(req.action);
+    if(req.action==='voice.stream_start')return new Promise(res=>{resolveStart=res;});
+    if(req.action==='voice.stream_finish')return {silence:false,text:'once'};
+    return {ok:true};
+   });
+   await t.ctl.el.children[0].action();
+   t.push(0.25);
+   const s1=t.ctl.stop(false);
+   const s2=t.ctl.stop(false);
+   resolveStart({stream_id:'st-dup'});
+   await Promise.all([s1,s2]);
+   assert.equal(calls.filter(c=>c==='voice.stream_finish').length,1,'duplicate stop(false) must send stream_finish once');
+   assert.equal(calls.filter(c=>c==='voice.transcribe').length,0,'duplicate stop(false) must not fall back to voice.transcribe');
+   assert.equal(t.inserts,1,'duplicate stop(false) must insert text once');
+   assert.equal(t.ta.value,'once');
+   assert.equal(t.stoppedTracks,1,'mic tracks stopped exactly once');
+   assert.equal(t.box.M.voice.active,false,'voice active cleared after stop');
+   t.f.abort.abort();
+  }
+
+  // 5b) stop(false) immediately followed by stop(true) -> no stream_finish, no transcribe, no ghost insert
+  {
+   const calls=[];
+   let resolveStart=null;
+   const t=makeTrackedBox(async req=>{
+    calls.push(req.action);
+    if(req.action==='voice.stream_start')return new Promise(res=>{resolveStart=res;});
+    if(req.action==='voice.stream_finish')return {silence:false,text:'ghost'};
+    return {ok:true};
+   });
+   await t.ctl.el.children[0].action();
+   t.push(0.25);
+   const s1=t.ctl.stop(false);
+   await t.ctl.stop(true);
+   resolveStart({stream_id:'st-cancel-race'});
+   await s1;
+   for(let i=0;i<4;i++)await Promise.resolve();
+   assert.equal(calls.filter(c=>c==='voice.stream_finish').length,0,'stop(true) during stop(false) must suppress stream_finish');
+   assert.equal(calls.filter(c=>c==='voice.transcribe').length,0,'stop(true) during stop(false) must suppress voice.transcribe');
+   assert.equal(calls.filter(c=>c==='voice.stream_cancel').length,1,'late stream_start must be cancelled');
+   assert.equal(t.inserts,0,'cancelled stop must not insert ghost text');
+   assert.equal(t.ta.value,'');
+   assert.equal(t.stoppedTracks,1,'mic tracks released immediately on cancel');
+   assert.equal(t.box.M.voice.active,false,'voice active cleared on cancel');
+   t.f.abort.abort();
+  }
+
+  // 5b-2) stop(true) while stream_finish response is in flight -> no ghost insert
+  {
+   let resolveFinish=null;
+   const t=makeTrackedBox(async req=>{
+    if(req.action==='voice.stream_start')return {stream_id:'st-finish-race'};
+    if(req.action==='voice.stream_finish')return new Promise(res=>{resolveFinish=res;});
+    return {ok:true};
+   });
+   await t.ctl.el.children[0].action();
+   await Promise.resolve();
+   t.push(0.25);
+   const s1=t.ctl.stop(false);
+   for(let i=0;i<4;i++)await Promise.resolve();
+   await t.ctl.stop(true);
+   resolveFinish({silence:false,text:'late ghost'});
+   await s1;
+   assert.equal(t.inserts,0,'stop(true) during in-flight stream_finish must suppress ghost insert');
+   assert.equal(t.ta.value,'');
+   t.f.abort.abort();
+  }
+
+  // 5c) cleanup()/abort while stop(false) awaits stream_start -> 0 finish, 0 transcribe, tracks stopped immediately
+  {
+   const calls=[];
+   let resolveStart=null;
+   const t=makeTrackedBox(async req=>{
+    calls.push(req.action);
+    if(req.action==='voice.stream_start')return new Promise(res=>{resolveStart=res;});
+    if(req.action==='voice.stream_finish')return {silence:false,text:'aborted'};
+    return {ok:true};
+   });
+   await t.ctl.el.children[0].action();
+   t.push(0.25);
+   const s1=t.ctl.stop(false);
+   t.ctl.cleanup();
+   assert.equal(t.stoppedTracks,1,'cleanup() must stop mic tracks immediately during stop(false)');
+   assert.equal(t.box.M.voice.active,false,'cleanup() clears voice active state');
+   resolveStart({stream_id:'st-abort'});
+   await s1;
+   for(let i=0;i<4;i++)await Promise.resolve();
+   assert.equal(calls.filter(c=>c==='voice.stream_finish').length,0,'cleanup() must suppress stream_finish');
+   assert.equal(calls.filter(c=>c==='voice.transcribe').length,0,'cleanup() must suppress voice.transcribe');
+   assert.equal(t.inserts,0,'cleanup() must suppress text insertion');
+   t.f.abort.abort();
+  }
+
+  // 5c-2) cleanup() while stream_finish fails -> 0 voice.transcribe fallback
+  {
+   const calls=[];
+   let rejectFinish=null;
+   const t=makeTrackedBox(async req=>{
+    calls.push(req.action);
+    if(req.action==='voice.stream_start')return {stream_id:'st-abort-err'};
+    if(req.action==='voice.stream_finish')return new Promise((_,rej)=>{rejectFinish=rej;});
+    return {ok:true};
+   });
+   await t.ctl.el.children[0].action();
+   await Promise.resolve();
+   t.push(0.25);
+   const s1=t.ctl.stop(false);
+   for(let i=0;i<4;i++)await Promise.resolve();
+   t.ctl.cleanup();
+   rejectFinish(new Error('network abort'));
+   await s1;
+   assert.equal(calls.filter(c=>c==='voice.transcribe').length,0,'cleanup() must suppress fallback voice.transcribe after stream_finish failure');
+   assert.equal(t.inserts,0);
+   t.f.abort.abort();
+  }
+
+  // 5d) onaudioprocess fired after stop(false) while stream_start is pending must NOT pollute tail PCM / WAV
+  {
+   let resolveStart=null,finishTailLen=-1;
+   const t=makeTrackedBox(async req=>{
+    if(req.action==='voice.stream_start')return new Promise(res=>{resolveStart=res;});
+    if(req.action==='voice.stream_finish'){
+     finishTailLen=req.pcm_s16le_b64?Buffer.from(req.pcm_s16le_b64,'base64').length:0;
+     return {silence:false,text:'clean tail'};
+    }
+    return {ok:true};
+   });
+   await t.ctl.el.children[0].action();
+   t.push(0.25); // 1024 samples = 2048 bytes
+   const stopP=t.ctl.stop(false);
+   t.push(0.8); // must be ignored after stop()
+   t.push(0.8); // must be ignored after stop()
+   resolveStart({stream_id:'st-freeze'});
+   await stopP;
+   assert.equal(finishTailLen,2048,'post-stop onaudioprocess samples must not be mixed into tail PCM');
+   assert.equal(t.ta.value,'clean tail');
+   t.f.abort.abort();
+  }
+
+  // 5e) voiceTranscribe stops dispatching remaining chunks immediately on synchronous throw
+  {
+   const sent=[];
+   const t=makeTrackedBox(()=>{});
+   await assert.rejects(()=>t.box.M.voice.transcribeBytes(req=>{
+    sent.push(req.chunk_index);
+    if(req.chunk_index===1)throw new Error('sync boom');
+    return Promise.resolve({chunk_accepted:true});
+   },new Uint8Array(600000),{targetKind:'session',targetId:'99'}),/sync boom/);
+   assert.deepEqual(sent,[0,1],'synchronous throw on chunk 1 must stop dispatching chunk 2');
+   t.f.abort.abort();
+  }
  }
  console.log('PASS mobile voice streaming stop-race regressions');
 }

@@ -9,11 +9,11 @@ pub mod bridge;
 pub mod context;
 pub mod vocab;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,181 @@ const MAX_PENDING_UPLOADS: usize = 8;
 const AUTO_VOCAB_FLUSH_INTERVAL_MS: u64 = 5_000;
 /// 모바일 스냅샷 등 핫 패스용 Pipito 준비 여부 캐시 TTL.
 const READY_CACHE_TTL: Duration = Duration::from_secs(4);
+/// 비동기 스트리밍 피드 파이프당 최대 대기 PCM 바이트(2 MiB ≒ 16kHz s16le 모노 ~65초).
+const MAX_STREAM_PENDING_BYTES: usize = 2 * 1024 * 1024;
+/// 동시 활성 스트리밍 피드 파이프 상한.
+const MAX_ACTIVE_STREAMS: usize = 8;
+/// 유휴 스트리밍 피드 파이프 자동 만료 시간.
+const STREAM_PIPE_IDLE_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Debug)]
+struct StreamPipeState {
+    queue: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    in_flight: bool,
+    closing: bool,
+    cancelled: bool,
+    last_error: Option<(io::ErrorKind, String)>,
+    last_activity: Instant,
+}
+
+#[derive(Debug)]
+struct StreamPipe {
+    state: Mutex<StreamPipeState>,
+    cv: Condvar,
+}
+
+impl StreamPipe {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(StreamPipeState {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                in_flight: false,
+                closing: false,
+                cancelled: false,
+                last_error: None,
+                last_activity: Instant::now(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.cancelled = true;
+        st.queue.clear();
+        st.queued_bytes = 0;
+        st.last_activity = Instant::now();
+        self.cv.notify_all();
+    }
+
+    fn enqueue(&self, pcm: &[u8]) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((kind, msg)) = &st.last_error {
+            return Err(io::Error::new(*kind, msg.clone()));
+        }
+        if st.cancelled || st.closing {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Pipito stream expired",
+            ));
+        }
+        let next_bytes = st.queued_bytes.saturating_add(pcm.len());
+        if next_bytes > MAX_STREAM_PENDING_BYTES {
+            let msg = "voice stream feed buffer full";
+            st.last_error = Some((io::ErrorKind::WouldBlock, msg.to_owned()));
+            st.queue.clear();
+            st.queued_bytes = 0;
+            st.last_activity = Instant::now();
+            self.cv.notify_all();
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, msg));
+        }
+        st.queued_bytes = next_bytes;
+        st.queue.push_back(pcm.to_vec());
+        st.last_activity = Instant::now();
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    /// 종료 모드로 전환하고 진행 중 `in_flight` 1건만 대기한 뒤 대기 큐 + tail을 병합한다.
+    fn finish_merge(&self, tail_pcm: &[u8]) -> io::Result<Vec<u8>> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.closing = true;
+        st.last_activity = Instant::now();
+        self.cv.notify_all();
+        while st.in_flight {
+            st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        if let Some((kind, msg)) = st.last_error.take() {
+            return Err(io::Error::new(kind, msg));
+        }
+        if st.queue.is_empty() {
+            return Ok(tail_pcm.to_vec());
+        }
+        let total = st.queued_bytes.saturating_add(tail_pcm.len());
+        let mut merged = Vec::with_capacity(total);
+        while let Some(chunk) = st.queue.pop_front() {
+            merged.extend_from_slice(&chunk);
+        }
+        st.queued_bytes = 0;
+        merged.extend_from_slice(tail_pcm);
+        Ok(merged)
+    }
+}
+
+fn remove_pipe_if_same(
+    streams: &Mutex<HashMap<String, Arc<StreamPipe>>>,
+    stream_id: &str,
+    pipe: &Arc<StreamPipe>,
+) {
+    let mut map = streams.lock().unwrap_or_else(PoisonError::into_inner);
+    if map.get(stream_id).is_some_and(|cur| Arc::ptr_eq(cur, pipe)) {
+        map.remove(stream_id);
+    }
+}
+
+fn run_stream_feed_worker(
+    stream_id: &str,
+    pipe: &Arc<StreamPipe>,
+    streams: &Mutex<HashMap<String, Arc<StreamPipe>>>,
+    bridge: &BridgeClient,
+) {
+    struct InFlightGuard(Arc<StreamPipe>);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            let mut st = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.in_flight {
+                st.in_flight = false;
+                self.0.cv.notify_all();
+            }
+        }
+    }
+
+    loop {
+        let chunk = {
+            let mut st = pipe.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if st.cancelled || st.closing || st.last_error.is_some() {
+                    return;
+                }
+                if let Some(chunk) = st.queue.pop_front() {
+                    st.queued_bytes = st.queued_bytes.saturating_sub(chunk.len());
+                    st.in_flight = true;
+                    st.last_activity = Instant::now();
+                    break chunk;
+                }
+                let wait = STREAM_PIPE_IDLE_TTL.saturating_sub(st.last_activity.elapsed());
+                if wait.is_zero() {
+                    st.cancelled = true;
+                    drop(st);
+                    remove_pipe_if_same(streams, stream_id, pipe);
+                    return;
+                }
+                let (next_st, _) = pipe
+                    .cv
+                    .wait_timeout(st, wait)
+                    .unwrap_or_else(PoisonError::into_inner);
+                st = next_st;
+            }
+        };
+
+        let guard = InFlightGuard(Arc::clone(pipe));
+        let res = bridge.stream_feed(stream_id, &chunk);
+        {
+            let mut st = pipe.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.in_flight = false;
+            st.last_activity = Instant::now();
+            if let Err(err) = res {
+                st.last_error = Some((err.kind(), err.to_string()));
+                st.queue.clear();
+                st.queued_bytes = 0;
+            }
+            pipe.cv.notify_all();
+        }
+        drop(guard);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BridgeFingerprint {
@@ -253,6 +428,7 @@ pub struct VoiceService {
     context: Arc<ContextCache>,
     uploads: Mutex<ChunkUploadStore>,
     readiness: Arc<Mutex<ReadinessCache>>,
+    streams: Arc<Mutex<HashMap<String, Arc<StreamPipe>>>>,
     bootstrapped: AtomicBool,
 }
 
@@ -270,7 +446,71 @@ impl VoiceService {
             context: Arc::new(ContextCache::new()),
             uploads: Mutex::new(ChunkUploadStore::default()),
             readiness: Arc::new(Mutex::new(ReadinessCache::default())),
+            streams: Arc::new(Mutex::new(HashMap::new())),
             bootstrapped: AtomicBool::new(false),
+        }
+    }
+
+    fn register_stream_pipe(&self, stream_id: &str) {
+        let Ok(valid_id) = validate_stream_id(stream_id) else {
+            return;
+        };
+        let pipe = Arc::new(StreamPipe::new());
+        let evicted = {
+            let mut map = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut to_cancel = Vec::new();
+            map.retain(|_, existing| {
+                let st = existing
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let alive = !st.cancelled
+                    && !st.closing
+                    && st.last_activity.elapsed() < STREAM_PIPE_IDLE_TTL;
+                if !alive {
+                    to_cancel.push(Arc::clone(existing));
+                }
+                alive
+            });
+            while map.len() >= MAX_ACTIVE_STREAMS {
+                let oldest = map
+                    .iter()
+                    .min_by_key(|(_, existing)| {
+                        existing
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .last_activity
+                    })
+                    .map(|(k, _)| k.clone());
+                let Some(key) = oldest else {
+                    break;
+                };
+                if let Some(old_pipe) = map.remove(&key) {
+                    to_cancel.push(old_pipe);
+                }
+            }
+            if let Some(prev) = map.insert(valid_id.to_owned(), Arc::clone(&pipe)) {
+                to_cancel.push(prev);
+            }
+            to_cancel
+        };
+        for old in evicted {
+            old.cancel();
+        }
+
+        let sid = valid_id.to_owned();
+        let worker_pipe = Arc::clone(&pipe);
+        let streams = Arc::clone(&self.streams);
+        let bridge = self.bridge.clone();
+        if thread::Builder::new()
+            .name("krill-voice-feed".to_owned())
+            .stack_size(128 * 1024)
+            .spawn(move || run_stream_feed_worker(&sid, &worker_pipe, &streams, &bridge))
+            .is_err()
+        {
+            remove_pipe_if_same(&self.streams, valid_id, &pipe);
+            pipe.cancel();
         }
     }
 
@@ -642,23 +882,74 @@ impl VoiceService {
                 return Err(err);
             }
         };
+        self.register_stream_pipe(&resp.stream_id);
         Ok((resp.stream_id, resp.live))
     }
 
     /// 진행 중인 스트리밍 세션에 원시 s16le 모노 PCM 조각을 공급한다.
+    /// 활성 `StreamPipe`가 있으면 순서 보장 큐에 넣고 즉시 반환(<0.1ms)한다.
     pub fn stream_feed(&self, stream_id: &str, pcm_s16le: &[u8]) -> io::Result<()> {
         let id = validate_stream_id(stream_id)?;
-        self.bridge.stream_feed(id, pcm_s16le)
+        if pcm_s16le.is_empty() {
+            return Ok(());
+        }
+        let pipe = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        if let Some(pipe) = pipe {
+            return pipe.enqueue(pcm_s16le);
+        }
+        let res = self.bridge.stream_feed(id, pcm_s16le);
+        if let Err(err) = &res
+            && is_unavailable_io_error(err)
+        {
+            self.invalidate_readiness();
+        }
+        res
     }
 
     /// 진행 중인 스트리밍 세션을 마무리하고 마지막 꼬리 PCM을 붙여 전사 결과를 받는다.
+    /// 활성 `StreamPipe`가 있으면 진행 중 feed 1건만 대기한 뒤 대기 큐 + tail을 병합해 1회 전송한다.
     pub fn stream_finish(
         &self,
         stream_id: &str,
         tail_pcm_s16le: &[u8],
     ) -> io::Result<VoiceTranscribeResult> {
         let id = validate_stream_id(stream_id)?;
-        let resp = self.bridge.stream_finish(id, tail_pcm_s16le)?;
+        let pipe = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        let merged_owned;
+        let payload = if let Some(pipe) = pipe {
+            match pipe.finish_merge(tail_pcm_s16le) {
+                Ok(merged) => {
+                    merged_owned = merged;
+                    merged_owned.as_slice()
+                }
+                Err(err) => {
+                    if is_unavailable_io_error(&err) {
+                        self.invalidate_readiness();
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            tail_pcm_s16le
+        };
+        let resp = match self.bridge.stream_finish(id, payload) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_unavailable_io_error(&err) {
+                    self.invalidate_readiness();
+                }
+                return Err(err);
+            }
+        };
         Ok(VoiceTranscribeResult {
             silence: resp.silence,
             raw: resp.raw,
@@ -673,6 +964,14 @@ impl VoiceService {
     /// 진행 중인 스트리밍 세션을 비차단으로 취소한다.
     pub fn stream_cancel(&self, stream_id: &str) -> io::Result<()> {
         let id = validate_stream_id(stream_id)?.to_owned();
+        let pipe = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        if let Some(pipe) = pipe {
+            pipe.cancel();
+        }
         let Some(guard) = CancelThreadGuard::try_acquire() else {
             return Ok(());
         };
@@ -906,6 +1205,21 @@ impl VoiceService {
         id: Option<&str>,
     ) -> context::ContextSnapshot {
         self.context.snapshot(kind, id)
+    }
+}
+
+impl Drop for VoiceService {
+    fn drop(&mut self) {
+        let pipes: Vec<Arc<StreamPipe>> = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .map(|(_, pipe)| pipe)
+            .collect();
+        for pipe in pipes {
+            pipe.cancel();
+        }
     }
 }
 

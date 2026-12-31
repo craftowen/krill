@@ -2767,6 +2767,70 @@ test("MPWA-17 & MPWA-18: voice.warm is a read RPC and bots.models/set_effort get
   }
 });
 
+test("voice.stream_* pipeline FIFO without blocking on feed RTT or reads while never resending on drop", async () => {
+  const h = harness(),
+    { pending, socket } = await h.start(4);
+  h.response(socket, { sessions: [] });
+  await pending;
+  const before = socket.sent.length;
+  // Start a snapshot first (holds serial/mutationBarrier); voice.stream_* must still dispatch without waiting.
+  const snap = h.transport.rpc({ action: "snapshot" });
+  const start = h.transport.rpc({ action: "voice.stream_start", sample_rate: 16000 });
+  const feed = h.transport.rpc({ action: "voice.stream_feed", stream_id: "vs-1", pcm_s16le_b64: "AAAA" });
+  const finish = h.transport.rpc({ action: "voice.stream_finish", stream_id: "vs-1", pcm_s16le_b64: "BBBB" });
+  assert.equal(typeof feed.dispatched?.then, "function", "voice.stream_feed exposes dispatched promise");
+  assert.equal(await feed.dispatched, true, "feed.dispatched resolves on send before feed response arrives");
+  await flush();
+  assert.equal(
+    socket.sent.length,
+    before + 4,
+    "snapshot, stream_start, stream_feed and stream_finish are all pipelined onto the socket in FIFO order",
+  );
+  const actions = socket.sent.slice(before).map((b) => {
+    const s = Buffer.from(b).toString("utf8");
+    return JSON.parse(s.slice(s.indexOf("{"))).action;
+  });
+  assert.deepEqual(actions, ["snapshot", "voice.stream_start", "voice.stream_feed", "voice.stream_finish"]);
+  // Verify voice.stream_finish keeps the 45s LONG_RPC_ACTIONS deadline.
+  let finishSettled = false;
+  finish.then(() => { finishSettled = true; }, () => { finishSettled = true; });
+  h.response(socket, { sessions: [] }); // snapshot
+  await snap;
+  h.response(socket, { ok: true, stream_id: "vs-1" }); // stream_start
+  await start;
+  h.response(socket, { ok: true }); // stream_feed
+  await feed;
+  await h.tick(16000);
+  assert.equal(finishSettled, false, "voice.stream_finish keeps 45s deadline past 15s");
+  h.response(socket, { silence: false, text: "fast" }); // stream_finish
+  assert.equal((await finish).text, "fast");
+  await flush();
+  // Drain any background poll snapshot triggered while ticking 16s so pendingRpc returns to 0.
+  const sentAfterFinish = socket.sent.length;
+  for (let i = before + 4; i < sentAfterFinish; i++) h.response(socket, { sessions: [] });
+  await flush();
+  assert.equal(h.transport.updateBusy, false);
+
+  // Socket drop mid-voice.stream_feed must NOT resend mutation on reconnect.
+  const dropped = h.transport.rpc({ action: "voice.stream_feed", stream_id: "vs-2", pcm_s16le_b64: "CCCC" });
+  dropped.catch(() => {});
+  await flush();
+  socket.emit("close", { code: 1006 });
+  await flush();
+  await assert.rejects(dropped, /Disconnected/);
+  await h.tick(1000);
+  const retry = h.sockets.at(-1);
+  assert.notEqual(retry, socket);
+  await h.advance(retry, 4);
+  h.response(retry, { sessions: [] });
+  await flush();
+  assert(
+    !retry.sent.some((b) => Buffer.from(b).includes(Buffer.from('"vs-2"'))),
+    "voice.stream_feed mutation is never resent on reconnect",
+  );
+  h.transport.close();
+});
+
 test("SWARM: iOS install bookmark suppresses spurious initialRouteLink, error-before-close 1008 sets authenticationRejected, and switchRoute/reconnect clear rejected routes", async () => {
   const rid = "a".repeat(32);
   // 1) iOS standalone cold launch with &install=1 + saved credential must NOT emit initialRouteLink.
