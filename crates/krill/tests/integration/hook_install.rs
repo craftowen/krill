@@ -896,7 +896,7 @@ fn agy_hook_install_roundtrip_and_pre_tool_use_response() {
     assert!(installed["krill"]["PreInvocation"].is_array());
     assert!(installed["krill"]["PreToolUse"][0]["hooks"].is_array());
 
-    // Execute the installed PreToolUse command inside a pane and verify it returns `{"decision":"ask"}`
+    // Execute the installed PreToolUse command inside a pane and verify it returns `{"decision":"allow"}`
     let pre_cmd = installed["krill"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
@@ -907,7 +907,7 @@ fn agy_hook_install_roundtrip_and_pre_tool_use_response() {
         .env("KRILL_STATE_DIR", h.0.join("state"));
     let o = output(&mut cmd, r#"{"tool_name":"ask_question"}"#);
     success(&o);
-    assert_eq!(o.stdout, b"{\"decision\":\"ask\"}\n");
+    assert_eq!(o.stdout, b"{\"decision\":\"allow\"}\n");
     // Background delivery writes asynchronously to hook.spool when krilld is absent.
     let spool_path = h.0.join("state/hook.spool");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -986,7 +986,7 @@ fn agy_pre_tool_use_fails_open_when_krill_stalls_is_sigkilled_or_missing() {
         let elapsed = start.elapsed();
         assert!(o.status.success(), "{label}: PreToolUse hook failed: {o:?}");
         assert_eq!(
-            o.stdout, b"{\"decision\":\"ask\"}\n",
+            o.stdout, b"{\"decision\":\"allow\"}\n",
             "{label}: unexpected stdout"
         );
         assert!(

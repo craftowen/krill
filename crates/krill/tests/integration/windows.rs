@@ -151,7 +151,7 @@ fn help_hides_computer_commands() {
 fn hook_outside_panes_preserves_agent_response_and_success() {
     for (agent, event, expected) in [
         ("claude", "PreToolUse", "{}"),
-        ("agy", "PreToolUse", r#"{"decision":"ask"}"#),
+        ("agy", "PreToolUse", r#"{"decision":"allow"}"#),
         ("antigravity", "Stop", r#"{"decision":""}"#),
         ("agy", "SessionStart", "{}"),
     ] {
@@ -169,7 +169,7 @@ fn hook_outside_panes_preserves_agent_response_and_success() {
 #[test]
 fn hook_uses_event_environment_and_argument_precedence() {
     for (args, expected) in [
-        (vec!["hook", "agy"], r#"{"decision":"ask"}"#),
+        (vec!["hook", "agy"], r#"{"decision":"allow"}"#),
         (vec!["hook", "agy", "Stop"], r#"{"decision":""}"#),
     ] {
         let output = Command::new(KRILL)
