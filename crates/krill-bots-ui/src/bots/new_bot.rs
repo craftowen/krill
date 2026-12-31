@@ -24,7 +24,7 @@ use krill_proto::bots::{
     BOT_DESCRIPTION_MAX_BYTES, BOT_PROPOSAL_PURPOSE_MAX, BotConfig, BotImportNudgeInfo,
     BotProposal, BotRpcRequest, BotRpcResponse, BotSlug, BotTemplate, CreateBotParams,
     CreateBotV2Params, ExternalBotSourceApp, bot_import_nudge, bot_slug_from_name, find_bot_skill,
-    proposal_soul, template_proposal,
+    proposal_soul, soul_onboarding_kickoff, template_proposal,
 };
 
 use super::avatar::{self, PictureError};
@@ -52,6 +52,7 @@ pub enum Event {
         bot: Box<BotConfig>,
         warning: Option<String>,
         host: HostId,
+        kickoff: Option<String>,
     },
     Close,
     UpdateHost,
@@ -802,6 +803,26 @@ impl NewBot {
         }
     }
 
+    /// Builds the first-turn `SOUL.md` onboarding kickoff when the owner typed a purpose
+    /// directly (blank dialog) or edited a template/proposal's default description.
+    fn onboarding_kickoff(&self, bot_name: &str, cx: &App) -> Option<String> {
+        let raw_purpose = self.purpose.read(cx).value().trim().to_owned();
+        let purpose = if self.prefilled_identity.is_some() {
+            raw_purpose.as_str()
+        } else {
+            clip_chars(&raw_purpose, PURPOSE_MAX)
+        };
+        if purpose.is_empty() {
+            return None;
+        }
+        let user_customized = match (&self.prefilled_identity, &self.proposal) {
+            (Some(pre), _) => purpose != pre.trim(),
+            (None, Some(prop)) => purpose != prop.purpose.trim(),
+            (None, None) => true,
+        };
+        user_customized.then(|| soul_onboarding_kickoff(bot_name, purpose))
+    }
+
     #[cfg(test)]
     pub(super) fn is_submitted(&self) -> bool {
         self.submitted
@@ -846,6 +867,7 @@ impl NewBot {
             return;
         }
         let params = self.params(cx);
+        let kickoff = self.onboarding_kickoff(&params.base.name, cx);
         let (_, _, picture) = self.picture.avatar_and_upload();
         let clear_skills =
             self.template.is_some_and(|t| !t.skills.is_empty()) && self.skills.is_empty();
@@ -903,7 +925,12 @@ impl NewBot {
             this.update(cx, |this, cx| {
                 this.submitting = false;
                 match created {
-                    Ok((bot, warning)) => cx.emit(Event::Created { bot, warning, host }),
+                    Ok((bot, warning)) => cx.emit(Event::Created {
+                        bot,
+                        warning,
+                        host,
+                        kickoff,
+                    }),
                     Err(err) => this.error = Some(SharedString::from(err)),
                 }
                 cx.notify();
@@ -1678,17 +1705,37 @@ impl Render for NewBot {
                         ])),
                 )
             })
-            .when(!identity_invalid && show_counter, |d| {
+            .when(!identity_invalid, |d| {
                 d.child(
                     div()
-                        .text_right()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(if too_long {
-                            p.destructive
-                        } else {
-                            p.muted_foreground
-                        })
-                        .child(format!("{purpose_len}/{purpose_max}")),
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("new-bot-purpose-hint")
+                                .debug_selector(|| "new-bot-purpose-hint".into())
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(p.muted_foreground)
+                                .child(text::NB_IDENTITY_HELP.get()),
+                        )
+                        .when(show_counter, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_right()
+                                    .text_size(ui::TEXT_XS)
+                                    .text_color(if too_long {
+                                        p.destructive
+                                    } else {
+                                        p.muted_foreground
+                                    })
+                                    .child(format!("{purpose_len}/{purpose_max}")),
+                            )
+                        }),
                 )
             });
 
@@ -2012,5 +2059,131 @@ mod tests {
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         assert_eq!(*closes.lock().unwrap(), 1);
+    }
+
+    #[gpui::test]
+    fn onboarding_kickoff_and_hint_follow_purpose_edits(cx: &mut gpui::TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        });
+        let rpc: super::super::rpc::BotRpcCall = Arc::new(|req| match req {
+            BotRpcRequest::CreateBotV2(p) => {
+                let mut cfg = BotConfig::new(
+                    krill_proto::bots::BotId::new("bot-onboard").unwrap(),
+                    &p.base.name,
+                    &p.base.agent_id,
+                    1,
+                )
+                .unwrap();
+                cfg.description.clone_from(&p.base.description);
+                Ok(BotRpcResponse::Bot(Box::new(cfg)))
+            }
+            _ => Ok(BotRpcResponse::Ok),
+        });
+
+        let collect_kickoff = |cx: &mut gpui::TestAppContext,
+                               template: Option<&'static BotTemplate>,
+                               proposal: Option<BotProposal>,
+                               name: &str,
+                               purpose: Option<&str>|
+         -> Option<String> {
+            let captured: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+            let seen = Arc::clone(&captured);
+            let rpc_clone = Arc::clone(&rpc);
+            let (dialog, vcx) = cx.add_window_view(|window, cx| {
+                NewBot::new_with_proposal(
+                    vec![HostChoice {
+                        id: HostId::Local,
+                        label: "My Mac".into(),
+                        rpc: rpc_clone,
+                    }],
+                    Vec::new(),
+                    template,
+                    proposal,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            vcx.update(|_, cx| {
+                cx.subscribe(&dialog, move |_, e: &Event, _| {
+                    if let Event::Created { kickoff, .. } = e {
+                        *seen.lock().unwrap() = Some(kickoff.clone());
+                    }
+                })
+                .detach();
+            });
+            vcx.run_until_parked();
+            assert!(
+                vcx.debug_bounds("new-bot-purpose-hint").is_some(),
+                "purpose hint must render below identity box"
+            );
+            vcx.update(|window, cx| {
+                dialog.update(cx, |d, cx| {
+                    d.set_name_for_test(name, window, cx);
+                    if let Some(p) = purpose {
+                        d.set_purpose(p.to_owned(), window, cx);
+                    }
+                    d.submit(cx);
+                });
+            });
+            vcx.run_until_parked();
+            captured
+                .lock()
+                .unwrap()
+                .take()
+                .expect("Event::Created emitted")
+        };
+
+        // 1. Blank dialog with user-entered purpose emits onboarding kickoff.
+        let desc = "릴리스 노트 정리와 Slack 공유를 맡는 봇";
+        let got = collect_kickoff(cx, None, None, "릴리스봇", Some(desc));
+        let got = got.expect("purpose must emit onboarding kickoff");
+        assert_eq!(
+            krill_proto::bots::parse_soul_onboarding_purpose(&got),
+            Some(desc)
+        );
+
+        // 2. Blank dialog with empty purpose keeps kickoff=None.
+        assert_eq!(collect_kickoff(cx, None, None, "빈봇", Some("   ")), None);
+
+        // 3. Unmodified template keeps kickoff=None.
+        let tpl = krill_proto::bots::find_bot_template("pr-review").unwrap();
+        assert_eq!(collect_kickoff(cx, Some(tpl), None, "PR봇", None), None);
+
+        // 4. Edited template description emits onboarding kickoff.
+        let edited = "우리 팀 Rust 크레이트 PR만 리뷰한다";
+        let tpl_edited = collect_kickoff(cx, Some(tpl), None, "PR봇", Some(edited))
+            .expect("edited template purpose must emit kickoff");
+        assert_eq!(
+            krill_proto::bots::parse_soul_onboarding_purpose(&tpl_edited),
+            Some(edited)
+        );
+
+        // 5. Unmodified proposal keeps kickoff=None; edited proposal emits kickoff.
+        let prop = BotProposal {
+            name: "Triage".to_owned(),
+            purpose: "Sorts incoming bugs".to_owned(),
+            ..BotProposal::default()
+        };
+        assert_eq!(
+            collect_kickoff(cx, None, Some(prop.clone()), "Triage", None),
+            None
+        );
+        let prop_edited = collect_kickoff(
+            cx,
+            None,
+            Some(prop),
+            "Triage",
+            Some("고객 CS 버그만 분류하고 우선순위를 제안한다"),
+        )
+        .expect("edited proposal purpose must emit kickoff");
+        assert_eq!(
+            krill_proto::bots::parse_soul_onboarding_purpose(&prop_edited),
+            Some("고객 CS 버그만 분류하고 우선순위를 제안한다")
+        );
     }
 }

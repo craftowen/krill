@@ -5661,4 +5661,95 @@ mod tests {
 
         fs::remove_dir_all(&root).ok();
     }
+
+    #[test]
+    fn create_bot_seeds_soul_from_description_and_preserves_empty_and_template() {
+        let root = temp_dir("soul-seed-desc");
+        let store = BotStore::new(root.clone());
+
+        let with_desc = store
+            .create_bot(
+                CreateBotParams {
+                    name: "릴리스봇".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: "릴리스 노트 작성과 배포 전 체크리스트 확인을 맡는다.".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let desc_soul = store.get_soul(&with_desc.id).unwrap();
+        assert_eq!(
+            desc_soul,
+            "# 릴리스봇\n\n릴리스 노트 작성과 배포 전 체크리스트 확인을 맡는다.\n"
+        );
+        assert_eq!(
+            soul_description(&desc_soul).as_deref(),
+            Some("릴리스 노트 작성과 배포 전 체크리스트 확인을 맡는다.")
+        );
+
+        let empty_desc = store
+            .create_bot_v2(
+                CreateBotV2Params {
+                    base: CreateBotParams {
+                        name: "Blank".to_owned(),
+                        agent_id: "claude".to_owned(),
+                        description: String::new(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: None,
+                        initial_soul: None,
+                    },
+                    slug: None,
+                    avatar_color: None,
+                    skills: Vec::new(),
+                    events: Vec::new(),
+                },
+                2_000,
+            )
+            .unwrap();
+        let empty_soul = store.get_soul(&empty_desc.id).unwrap();
+        assert_eq!(empty_soul, krill_proto::bots::starter_soul("Blank"));
+        assert_eq!(soul_description(&empty_soul), None);
+
+        let tpl = find_bot_template("pr-review").unwrap();
+        let templated = store
+            .create_bot_v2(
+                CreateBotV2Params {
+                    base: CreateBotParams {
+                        name: "Reviewer".to_owned(),
+                        agent_id: "claude".to_owned(),
+                        description: "custom summary".to_owned(),
+                        emoji: None,
+                        avatar: None,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        workspace: None,
+                        template_id: Some(tpl.id.to_owned()),
+                        initial_soul: None,
+                    },
+                    slug: None,
+                    avatar_color: None,
+                    skills: Vec::new(),
+                    events: Vec::new(),
+                },
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(store.get_soul(&templated.id).unwrap(), tpl.default_soul);
+
+        fs::remove_dir_all(&root).ok();
+    }
 }

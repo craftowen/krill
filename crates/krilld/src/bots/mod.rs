@@ -1738,6 +1738,9 @@ impl BotsManager {
                 None
             };
 
+        let user_display_text =
+            krill_proto::bots::parse_soul_onboarding_purpose(trimmed).unwrap_or(trimmed);
+
         // Crash-safe persistence ordering: when rolling over, commit the submission AND the
         // owner's user message FIRST so a crash during rollover never loses the message.
         // Cross-provider handoff paths leave `rollover_decision == None` and continue building
@@ -1752,7 +1755,7 @@ impl BotsManager {
                 turn_id: sub_id.clone(),
                 fence: session.runtime_fence,
                 kind: journal::JournalItemKind::User,
-                text: trimmed.to_owned(),
+                text: user_display_text.to_owned(),
                 title: String::new(),
                 tool_name: String::new(),
                 tool_id: String::new(),
@@ -1886,13 +1889,13 @@ impl BotsManager {
                 )
                 .map_err(|err| runtime::BotStartError::Other(err.to_string()))?;
 
-            // 2. Append clean user bubble (NEVER showing raw handoff preamble in UI!).
+            // 2. Append clean user bubble (NEVER showing raw handoff preamble or onboarding prompt in UI!).
             let user_item = journal::JournalItemInput {
                 item_key: format!("user:{sub_id}"),
                 turn_id: sub_id.clone(),
                 fence: fresh_session.runtime_fence,
                 kind: journal::JournalItemKind::User,
-                text: trimmed.to_owned(),
+                text: user_display_text.to_owned(),
                 title: String::new(),
                 tool_name: String::new(),
                 tool_id: String::new(),

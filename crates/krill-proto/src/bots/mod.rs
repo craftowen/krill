@@ -32,10 +32,11 @@ pub use home::{
     BOT_QUIET_MARKER, MemoryDeletionViolation, MemoryFact, MemorySnapshot,
     RECENT_CHATS_HEADER_PREFIX, append_memory_fact, assert_bot_owns_home, build_launch_preamble,
     build_launch_preamble_in, build_session_preamble, cap_memory_index, count_memory_lines,
-    fence_quoted_text, forget_memory_fact, init_bot_home, is_quiet_reply,
-    is_stock_memory_seed_line, materialize_bot_skills, parse_memory_facts, render_bot_agents_md,
-    render_bot_claude_md, restore_deleted_memory_facts, soul_description, starter_soul,
-    strip_launch_preamble, strip_quiet_marker, strip_recent_chats_block, validate_memory_edit,
+    fence_quoted_text, forget_memory_fact, init_bot_home, initial_soul_from_description,
+    is_quiet_reply, is_stock_memory_seed_line, materialize_bot_skills, parse_memory_facts,
+    render_bot_agents_md, render_bot_claude_md, restore_deleted_memory_facts, soul_description,
+    starter_soul, strip_launch_preamble, strip_quiet_marker, strip_recent_chats_block,
+    validate_memory_edit,
 };
 pub use package::{
     BOT_PACKAGE_SCHEMA_VERSION, BotPackageData, BotPackageExportOptions, MAX_AVATAR_PNG_BYTES,
@@ -46,8 +47,8 @@ pub use package::{
 };
 pub use proposal::{
     BOT_PROPOSAL_PURPOSE_MAX, BotProposal, HANDED_WORKSPACES_MAX, HandedWorkspace,
-    bot_made_for_workspaces_kickoff, parse_template_proposal_fields, proposal_identity,
-    proposal_soul, template_proposal,
+    bot_made_for_workspaces_kickoff, parse_soul_onboarding_purpose, parse_template_proposal_fields,
+    proposal_identity, proposal_soul, soul_onboarding_kickoff, template_proposal,
 };
 pub use refusal::{BotRefusalCode, BotSessionRefusal, bot_agent_display_name};
 pub use rpc::{

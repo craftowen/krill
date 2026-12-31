@@ -17,7 +17,8 @@ use krill_proto::agent_history::ChatItemKind;
 use krill_proto::bots::{
     BotConfig, BotEngineMode, BotId, BotRecentChat, BotRpcResponse, BotSessionKind,
     BotSessionLifecycle, BotSessionRefusal, BotSessionSummary, FieldPatch, MemorySnapshot,
-    build_session_preamble, find_bot_template, init_bot_home, session_belongs_to_bot,
+    build_session_preamble, find_bot_template, init_bot_home, parse_soul_onboarding_purpose,
+    session_belongs_to_bot, soul_onboarding_kickoff,
 };
 use krill_proto::hook::HookEvent;
 use krill_proto::orchestration::{
@@ -3660,12 +3661,14 @@ impl BotRuntime {
             );
         }
         if let Some(ref user_prompt) = trimmed_prompt {
+            let display_prompt =
+                parse_soul_onboarding_purpose(user_prompt).unwrap_or(user_prompt.as_str());
             chat_log::record_turn_if_non_vault(
                 self.inner.bots_root.as_deref(),
                 &bot.agent_id,
                 session_id,
                 "user",
-                user_prompt,
+                display_prompt,
                 now_ms(),
             );
         }
@@ -5559,18 +5562,7 @@ impl BotRuntime {
             Ok(stopped) => stopped,
             Err(err) => return (Vec::new(), Err(BotStartError::Other(err.to_string()))),
         };
-        let kickoff_prompt = bot
-            .template_id
-            .as_deref()
-            .and_then(find_bot_template)
-            .map(|t| t.first_chat.to_owned())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "Owner requested your kickoff turn for {}. Introduce yourself concisely, summarize what you can watch or help with from SOUL.md, and note any setup still needed.",
-                    bot.name
-                )
-            });
+        let kickoff_prompt = retry_kickoff_prompt(&bot);
         let started = self.start_bot_session(
             registry,
             store,
@@ -8888,6 +8880,24 @@ pub fn extract_final_reply(
         .filter(|tail| !tail.is_empty());
     let next_offset = advance_cursor(prev_offset, cursor, saw_reset);
     (pty_tail, next_offset)
+}
+
+fn retry_kickoff_prompt(bot: &BotConfig) -> String {
+    bot.template_id
+        .as_deref()
+        .and_then(find_bot_template)
+        .map(|t| t.first_chat.to_owned())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let desc = bot.description.trim();
+            (!desc.is_empty()).then(|| soul_onboarding_kickoff(&bot.name, desc))
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "Owner requested your kickoff turn for {}. Introduce yourself concisely, summarize what you can watch or help with from SOUL.md, and note any setup still needed.",
+                bot.name
+            )
+        })
 }
 
 fn is_owner_private_chat_session(kind: BotSessionKind, link_id: Option<&str>) -> bool {
@@ -16439,5 +16449,26 @@ mod tests {
             last_visible_chat_message(&items).as_deref(),
             Some("이전 실제 질문")
         );
+    }
+
+    #[test]
+    fn retry_kickoff_prompt_prefers_template_then_description_onboarding() {
+        let mut plain =
+            BotConfig::new(BotId::new("bot-plain").unwrap(), "Plain", "claude", 1).unwrap();
+        assert!(retry_kickoff_prompt(&plain).contains("Introduce yourself concisely"));
+
+        plain.description = "KR PR 리뷰와 테스트 요약 담당".to_owned();
+        let onboard = retry_kickoff_prompt(&plain);
+        assert_eq!(
+            krill_proto::bots::parse_soul_onboarding_purpose(&onboard),
+            Some("KR PR 리뷰와 테스트 요약 담당")
+        );
+
+        let tpl = krill_proto::bots::find_bot_template("pr-review").unwrap();
+        let mut templated =
+            BotConfig::new(BotId::new("bot-tpl").unwrap(), "Reviewer", "claude", 2).unwrap();
+        templated.template_id = Some(tpl.id.to_owned());
+        templated.description = "custom desc".to_owned();
+        assert_eq!(retry_kickoff_prompt(&templated), tpl.first_chat);
     }
 }

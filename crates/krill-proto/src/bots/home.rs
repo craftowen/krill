@@ -61,6 +61,19 @@ pub fn starter_soul(name: &str) -> String {
     )
 }
 
+/// Returns the initial `SOUL.md` draft for a new bot without an explicit template or proposal:
+/// uses the owner-supplied `description` when non-empty, otherwise falls back to [`starter_soul`].
+#[must_use]
+pub fn initial_soul_from_description(name: &str, description: &str) -> String {
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
+        starter_soul(name)
+    } else {
+        let body = trimmed.replace("\r\n", "\n");
+        format!("# {name}\n\n{body}\n")
+    }
+}
+
 /// Extracts the first non-heading paragraph from `SOUL.md`, or `None` if empty or still the starter line.
 #[must_use]
 pub fn soul_description(soul: &str) -> Option<String> {
@@ -141,9 +154,10 @@ pub fn init_bot_home(
     let skills_dir = home.join("skills");
     ensure_no_symlink_path(&skills_dir)?;
 
-    let soul_text = initial_soul
-        .filter(|s| !s.trim().is_empty())
-        .map_or_else(|| starter_soul(&config.name), ToOwned::to_owned);
+    let soul_text = initial_soul.filter(|s| !s.trim().is_empty()).map_or_else(
+        || initial_soul_from_description(&config.name, &config.description),
+        ToOwned::to_owned,
+    );
     write_seed_once(&home.join("SOUL.md"), soul_text.as_bytes())?;
     write_seed_once(&home.join("MEMORY.md"), BOT_MEMORY_SEED.as_bytes())?;
 
