@@ -1432,3 +1432,143 @@ fn stream_pipe_async_ordered_feed_tail_merge_error_cancel_and_cap() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn voice_service_drop_cancels_active_stream_worker_immediately() {
+    let dir = temp_dir("drop-cancels-worker");
+    let bridge_path = dir.join("bridge.json");
+    let mock = MockPipito::start("drop-tok", |req| match req.path.as_str() {
+        "/local/stream/start" => (
+            200,
+            r#"{"ok":true,"stream_id":"s-drop-1","live":true}"#.to_owned(),
+        ),
+        _ => (404, r#"{"ok":false}"#.to_owned()),
+    });
+    mock.write_bridge_file(&bridge_path);
+
+    let svc = VoiceService::with_bridge_override(Some(&dir), Some(bridge_path));
+    let (sid, _) = svc
+        .stream_start(StreamStartInput {
+            target_kind: Some(VoiceTargetKind::Session),
+            target_id: Some("1"),
+            target_cwd: None,
+            refine_override: Some(false),
+            target_lang: None,
+            sample_rate: 16_000,
+        })
+        .unwrap();
+
+    let pipe = Arc::clone(svc.streams.lock().unwrap().get(&sid).unwrap());
+    // Worker holds one Arc, svc.streams holds one Arc, and this test holds one Arc.
+    assert!(Arc::strong_count(&pipe) >= 3);
+
+    let started = Instant::now();
+    drop(svc);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Arc::strong_count(&pipe) > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "krill-voice-feed worker did not exit promptly on VoiceService drop (elapsed {:?}, strong_count={})",
+            started.elapsed(),
+            Arc::strong_count(&pipe)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        pipe.state.lock().unwrap().cancelled,
+        "dropped VoiceService must mark active StreamPipe cancelled"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn dead_pid_invalidates_discovery_cache_in_health_transcribe_and_stream_start() {
+    let dir = temp_dir("dead-pid-cache-invalidate");
+    let bridge_path = dir.join("bridge.json");
+    let bridge = BridgeClient::new(Some(bridge_path.clone()));
+
+    let write_dead = || {
+        fs::write(
+            &bridge_path,
+            serde_json::json!({
+                "version": 1,
+                "pid": 999_999_u32,
+                "port": 1,
+                "token": "dead-tok",
+                "started_at_ms": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let seed_live = || {
+        fs::write(
+            &bridge_path,
+            serde_json::json!({
+                "version": 1,
+                "pid": std::process::id(),
+                "port": 1,
+                "token": "live-tok",
+                "started_at_ms": 2,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(bridge.live_discovery().is_some());
+        assert!(bridge.has_cached_discovery());
+    };
+
+    // 1. health()
+    seed_live();
+    write_dead();
+    let probe = bridge.health();
+    assert_eq!(probe.status, VoiceConnectionStatus::NotRunning);
+    assert!(
+        !bridge.has_cached_discovery(),
+        "health() must invalidate discovery cache on dead PID"
+    );
+
+    // 2. transcribe()
+    seed_live();
+    write_dead();
+    let err = bridge
+        .transcribe(&TranscribePayload {
+            audio_wav_b64: "UklGRg==",
+            refine: false,
+            mode: "refine",
+            target_lang: None,
+            vocab: &[],
+            surrounding: "",
+            app: "Krill",
+            app_category: "code",
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    assert!(
+        !bridge.has_cached_discovery(),
+        "transcribe() must invalidate discovery cache on dead PID"
+    );
+
+    // 3. stream_start()
+    seed_live();
+    write_dead();
+    let err = bridge
+        .stream_start(&StreamStartPayload {
+            sample_rate: 16_000,
+            refine: false,
+            mode: "refine",
+            target_lang: None,
+            vocab: &[],
+            surrounding: "",
+            app: "Krill",
+            app_category: "code",
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    assert!(
+        !bridge.has_cached_discovery(),
+        "stream_start() must invalidate discovery cache on dead PID"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}

@@ -220,6 +220,14 @@ impl BridgeClient {
         *guard = None;
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_cached_discovery(&self) -> bool {
+        self.discovery_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     fn effective_override(&self) -> Option<PathBuf> {
         if let Some(path) = &self.override_path {
             return Some(path.clone());
@@ -418,6 +426,7 @@ impl BridgeClient {
             };
         };
         if is_pid_definitely_dead(bridge.pid) {
+            self.invalidate_cache();
             return ProbeOutcome {
                 status: VoiceConnectionStatus::NotRunning,
                 app_version: None,
@@ -468,6 +477,7 @@ impl BridgeClient {
             )
         })?;
         if is_pid_definitely_dead(bridge.pid) {
+            self.invalidate_cache();
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "Pipito is not running",
@@ -501,6 +511,7 @@ impl BridgeClient {
             )
         })?;
         if is_pid_definitely_dead(bridge.pid) {
+            self.invalidate_cache();
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "Pipito is not running",

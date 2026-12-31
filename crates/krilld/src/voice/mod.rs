@@ -1208,5 +1208,20 @@ impl VoiceService {
     }
 }
 
+impl Drop for VoiceService {
+    fn drop(&mut self) {
+        let pipes: Vec<Arc<StreamPipe>> = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .map(|(_, pipe)| pipe)
+            .collect();
+        for pipe in pipes {
+            pipe.cancel();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
