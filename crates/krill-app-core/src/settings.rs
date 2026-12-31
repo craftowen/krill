@@ -22,6 +22,7 @@ use crate::ui::{DarkUiTheme, LightUiTheme};
 
 pub use crate::i18n::Language;
 
+mod accounts_dashboard;
 mod antigravity;
 mod locale;
 mod location;
@@ -3917,6 +3918,13 @@ pub struct SettingsView {
     orphan_profiles: Vec<krill_proto::usage::OrphanProfile>,
     /// 이름을 바꾸는 중인 계정 id와 입력(OWE-705).
     rename: Option<(String, gpui::Entity<gpui_component::input::InputState>)>,
+    /// AI 공급자 계정 탭에서 펼친 공급자 집합(Orca 스타일 아코디언, 기본 접힘).
+    accounts_expanded: std::collections::BTreeSet<krill_proto::usage::ProviderKind>,
+    /// AI 공급자 계정 통합 검색 입력(실시간 필터링 + 매칭 공급자 자동 펼침).
+    accounts_search: Option<(
+        gpui::Entity<gpui_component::input::InputState>,
+        Subscription,
+    )>,
     /// 계정 탭의 "설치 안 됨" 프로바이더 묶음을 펼쳤는지(OWE-706, 기본 접힘).
     not_installed_open: bool,
     /// 워크스페이스 신뢰 프리셋을 처음 켤 때 확인·diff 미리보기 표시 여부(OWE-737).
@@ -4417,6 +4425,8 @@ impl SettingsView {
             removing: None,
             orphan_profiles: Vec::new(),
             rename: None,
+            accounts_expanded: std::collections::BTreeSet::new(),
+            accounts_search: None,
             not_installed_open: false,
             workspace_trust_confirm_pending: false,
             identities: Default::default(),
@@ -5082,6 +5092,11 @@ impl SettingsView {
                 return true;
             }
         }
+        if let Some((search, _)) = &self.accounts_search
+            && crate::jump::entity_input_is_composing(search, window, app)
+        {
+            return true;
+        }
         if let Some((search, _)) = &self.agent_preset_search
             && crate::jump::entity_input_is_composing(search, window, app)
         {
@@ -5609,6 +5624,12 @@ impl SettingsView {
         let daemon = self.account_host.is_remote() || is_daemon_state_dir(state_dir(cx).as_deref());
         self.apply_account_request(krill_proto::usage::UsageRequest::ListAccounts, cx);
         if daemon {
+            if !self.antigravity.busy
+                && !self.antigravity.sign_in_busy
+                && !self.antigravity.has_own_running_sign_in()
+            {
+                self.run_antigravity_action(antigravity::AntigravityAction::Usage, cx);
+            }
             cx.spawn(async move |this, cx| {
                 for delay_ms in [700_u64, 1_100] {
                     cx.background_executor()
@@ -5904,6 +5925,7 @@ impl SettingsView {
             // 예전처럼 호출 즉시 큐에 넣고 설정 화면을 닫지 않는다.
             self.terminal_login_provider = Some(provider);
             self.terminal_login_account = account;
+            self.accounts_expanded.insert(provider);
             self.account_error = None;
             cx.notify();
             return;
@@ -5978,6 +6000,7 @@ impl SettingsView {
                         if let Some(url) = initial_url.as_ref().filter(|_| !open_browser) {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
                         }
+                        this.accounts_expanded.insert(account.provider);
                         this.login_pending = Some(PendingLogin {
                             account_id: account.id.clone(),
                             cancel,
@@ -6423,6 +6446,9 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let listing = matches!(req, krill_proto::usage::UsageRequest::ListAccounts);
+        if let krill_proto::usage::UsageRequest::AddAccount { provider, .. } = &req {
+            self.accounts_expanded.insert(*provider);
+        }
         if !listing && self.daemon_required(cx) {
             return;
         }
@@ -9754,15 +9780,38 @@ impl SettingsView {
     }
 
     fn render_accounts_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        use gpui_component::{IconName, Sizable as _};
-        use krill_proto::usage::ProviderKind;
+        use gpui_component::{Icon, IconName, Sizable as _};
+        use krill_proto::usage::{AccountStatus, AntigravitySignInIntent, ProviderKind};
         self.load_opencode_api_key_state(cx);
         let p = crate::ui::palette(cx);
+
+        let search_input = self
+            .accounts_search
+            .get_or_insert_with(|| {
+                let inp = cx.new(|cx| {
+                    gpui_component::input::InputState::new(window, cx)
+                        .placeholder(text::ACCOUNTS_SEARCH_PLACEHOLDER.get())
+                });
+                let sub = cx.subscribe(
+                    &inp,
+                    |_, _, event: &gpui_component::input::InputEvent, cx| {
+                        if matches!(event, gpui_component::input::InputEvent::Change) {
+                            cx.notify();
+                        }
+                    },
+                );
+                (inp, sub)
+            })
+            .0
+            .clone();
+        let raw_query = search_input.read(cx).value();
+        let query = raw_query.trim().to_lowercase();
+        let has_query = !query.is_empty();
 
         let mut root = div()
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_3()
             .when(self.accounts_offline, |d| {
                 d.child(
                     div()
@@ -9841,6 +9890,8 @@ impl SettingsView {
                     ),
             );
         }
+
+        // 보조 안내 + 로컬 accounts.toml 링크 (기존 검색 앵커 및 무장 해제 클릭 영역 유지).
         root = root.child(
             div()
                 .w_full()
@@ -9863,46 +9914,86 @@ impl SettingsView {
                             .child(text::ACCOUNTS_ACTIVE_HINT.get()),
                     ),
                 )
+                .when(self.account_host.is_local(), |d| {
+                    d.child(
+                        layout::ghost("admin-open-accounts-toml", text::ACCOUNTS_OPEN_TOML.get())
+                            .xsmall()
+                            .icon(IconName::ExternalLink)
+                            .debug_selector(|| "admin-open-accounts-toml".into())
+                            .on_click(|_, _, cx| {
+                                open_file("accounts.toml", "", cx);
+                            }),
+                    )
+                }),
+        );
+
+        // 통합 검색 바 + 우측 새로고침 아이콘 버튼 (Orca 대시보드 상단 바).
+        let clear_input = search_input.clone();
+        let refresh_loading = self.accounts_refresh_pending || self.antigravity.busy;
+        root = root.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
                 .child(
-                    layout::controls()
+                    div()
+                        .id("admin-accounts-search")
+                        .debug_selector(|| "admin-accounts-search".into())
+                        .flex_1()
+                        .min_w_0()
                         .child(
-                            layout::secondary(
-                                "admin-accounts-refresh",
-                                text::ACCOUNTS_REFRESH.get(),
-                            )
-                            .icon(IconName::RefreshCw)
-                            .loading(self.accounts_refresh_pending)
-                            .debug_selector(|| "admin-accounts-refresh".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_accounts_manually(cx);
-                            })),
-                        )
-                        .when(self.account_host.is_local(), |c| {
-                            c.child(
-                                layout::secondary(
-                                    "admin-open-accounts-toml",
-                                    text::ACCOUNTS_OPEN_TOML.get(),
-                                )
-                                .icon(IconName::ExternalLink)
-                                .debug_selector(|| "admin-open-accounts-toml".into())
-                                .on_click(|_, _, cx| {
-                                    open_file("accounts.toml", "", cx);
+                            gpui_component::input::Input::new(&search_input)
+                                .small()
+                                .prefix(Icon::new(IconName::Search).xsmall())
+                                .suffix(if has_query {
+                                    crate::ui::button_with_tooltip(
+                                        Button::new("admin-accounts-search-clear")
+                                            .icon(IconName::Close)
+                                            .ghost()
+                                            .xsmall()
+                                            .debug_selector(|| "admin-accounts-search-clear".into())
+                                            .on_click(cx.listener(move |_, _, window, cx| {
+                                                clear_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                        "admin-accounts-search-clear",
+                                        text::SEARCH_CLEAR.get(),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div().into_any_element()
                                 }),
-                            )
-                        }),
+                        ),
+                )
+                .child(
+                    Button::new("admin-accounts-refresh")
+                        .small()
+                        .ghost()
+                        .icon(IconName::RefreshCw)
+                        .loading(refresh_loading)
+                        .tooltip(text::ACCOUNTS_REFRESH.get())
+                        .accessibility_label(text::ACCOUNTS_REFRESH.get())
+                        .debug_selector(|| "admin-accounts-refresh".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_accounts_manually(cx);
+                        })),
                 ),
         );
 
         let providers = [
             (
-                ProviderKind::Claude,
-                "Claude",
-                text::PROVIDER_CLAUDE_DESC.get(),
-            ),
-            (
                 ProviderKind::Codex,
                 "Codex",
                 text::PROVIDER_CODEX_DESC.get(),
+            ),
+            (
+                ProviderKind::Claude,
+                "Claude",
+                text::PROVIDER_CLAUDE_DESC.get(),
             ),
             (
                 ProviderKind::Antigravity,
@@ -9916,6 +10007,7 @@ impl SettingsView {
             ),
         ];
 
+        let now = crate::accounts::display::now();
         let duplicates =
             duplicate_account_labels(&self.accounts_snapshot.accounts, &self.identities.0);
         let mut status_index = std::collections::BTreeMap::new();
@@ -9925,8 +10017,12 @@ impl SettingsView {
                 .or_insert_with(|| status.clone());
         }
         let host_label = self.account_host_label();
-        let mut not_installed_count = 0;
-        let mut not_installed = Vec::new();
+
+        let mut installed_rows: Vec<gpui::AnyElement> = Vec::new();
+        let mut not_installed_count = 0usize;
+        let mut not_installed_matched_any = false;
+        let mut not_installed_rows: Vec<gpui::AnyElement> = Vec::new();
+
         for (provider, title, subtitle) in providers {
             let mut accounts: Vec<_> = self
                 .accounts_snapshot
@@ -9937,374 +10033,717 @@ impl SettingsView {
                 .cloned()
                 .collect();
             let provider_installed = if self.account_host.is_remote() {
-                !accounts.is_empty()
+                if provider == ProviderKind::Antigravity {
+                    self.antigravity
+                        .state
+                        .as_ref()
+                        .is_some_and(|s| !s.accounts.is_empty() || s.current_account.is_some())
+                        || !accounts.is_empty()
+                } else {
+                    !accounts.is_empty()
+                }
             } else {
                 crate::accounts::installed::is_installed(cx, provider)
             };
-            // OWE-706: 설치되지 않은 프로바이더는 접힌 묶음 아래로 보낸다. 접혀 있으면 만들지 않는다.
-            if !provider_installed {
-                not_installed_count += 1;
-                if !self.not_installed_open {
-                    continue;
-                }
-            }
-            // Antigravity (`agy`) uses Orca's native single-login + in-app sign-in account section 1:1.
-            if provider == ProviderKind::Antigravity {
-                let section = self.render_antigravity_section(provider_installed, window, cx);
-                if provider_installed {
-                    root = root.child(section);
-                } else {
-                    not_installed.push(section);
-                }
-                continue;
-            }
-            // 시스템 기본값(호스트) 계정을 맨 위에 둔다(Orca accounts-pane 패리티).
-            accounts.sort_by_key(|a| !a.host_default);
-            let add_id = format!("admin-add-account-{}", provider.as_str());
-            let active_conn = accounts.iter().find(|a| a.active).and_then(|acc| {
-                let usage = crate::accounts::display::account(
-                    acc,
-                    self.accounts_snapshot
-                        .statuses
-                        .iter()
-                        .find(|s| s.account_id == acc.id),
-                    crate::accounts::display::now(),
-                );
-                crate::accounts::display::connection(&self.accounts_snapshot, acc, &usage)
-            });
-            let (status_tone, status_label) = if provider_installed {
-                provider_connection_badge(active_conn)
-            } else {
-                (
-                    crate::ui::BadgeTone::Muted,
-                    text::CONNECTION_NOT_INSTALLED.get(),
-                )
-            };
-            let provider_status_id = format!("admin-provider-status-{}", provider.as_str());
-            let show_in_bar = status_provider_visible(provider, cx);
-            let status_bar_toggle_id = format!("admin-provider-status-bar-{}", provider.as_str());
-            let title_id = format!("admin-provider-title-{}", provider.as_str());
-            let title_tip_id = title_id.clone();
-            let sub_id = format!("admin-accounts-subheader-{}", provider.as_str());
-            let active_id = format!("admin-accounts-active-{}", provider.as_str());
 
-            // 제공자 머리글 한 줄. 설명은 이름의 말풍선, 활성 계정은 없을 때만 적는다.
-            let mut provider_line = div()
-                .id(SharedString::from(sub_id.clone()))
-                .debug_selector(move || sub_id.clone())
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id(SharedString::from(title_id))
-                        .tooltip(move |window, cx| {
-                            crate::ui::tooltip_view(title_tip_id.clone(), subtitle, window, cx)
-                        })
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(crate::ui::icons::provider_icon(
-                            provider,
-                            crate::ui::ICON_MD,
-                            p.foreground,
-                        ))
-                        .child(
-                            div()
-                                .text_size(crate::ui::TEXT_SM)
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                        .child(
-                            crate::ui::badge(p, status_tone, status_label)
-                                .id(SharedString::from(provider_status_id.clone()))
-                                .debug_selector(move || provider_status_id.clone()),
-                        ),
-                )
-                .when(!accounts.iter().any(|a| a.active), |d| {
-                    d.child(
-                        div()
-                            .id(SharedString::from(active_id.clone()))
-                            .debug_selector(move || active_id.clone())
-                            .min_w_0()
-                            .truncate()
-                            .text_size(crate::ui::TEXT_XS)
-                            .text_color(p.muted_foreground)
-                            .child(format!(
-                                "{}: {}",
-                                text::ACCOUNTS_ACTIVE.get(),
-                                text::SYSTEM_DEFAULT.get()
-                            )),
-                    )
-                })
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::ui::TEXT_XS)
-                        .text_color(p.muted_foreground)
-                        .child(text::PROVIDER_SHOW_IN_STATUS_BAR.get()),
-                )
-                .child(
-                    layout::switch(
-                        p,
-                        status_bar_toggle_id,
-                        show_in_bar,
-                        false,
-                        move |on, _, cx| {
-                            set_status_provider_visible(provider, on, cx);
-                        },
-                    )
-                    .aria_label(format!(
-                        "{} · {}",
-                        title,
-                        text::PROVIDER_SHOW_IN_STATUS_BAR.get()
-                    )),
-                );
-            if !provider_installed
-                && let Some(install_cmd) = agent_install_command(provider.as_str())
-            {
-                let install_id = format!("admin-install-provider-{}", provider.as_str());
-                let install_host = self.account_host.clone();
-                provider_line = provider_line.child(
+            let provider_matched =
+                accounts_dashboard::provider_matches_query(provider, title, &query);
+            let show_in_bar = status_provider_visible(provider, cx);
+            let install_action = (!provider_installed)
+                .then(|| agent_install_command(provider.as_str()))
+                .flatten()
+                .map(|install_cmd| {
+                    let install_id = format!("admin-install-provider-{}", provider.as_str());
+                    let install_debug = install_id.clone();
+                    let install_host = self.account_host.clone();
                     layout::secondary(
-                        gpui::ElementId::Name(install_id.clone().into()),
+                        gpui::ElementId::Name(install_id.into()),
                         text::INSTALL_IN_TERMINAL.get(),
                     )
                     .xsmall()
                     .icon(IconName::SquareTerminal)
-                    .debug_selector(move || install_id.clone())
+                    .debug_selector(move || install_debug.clone())
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(install_cmd.clone()));
                         queue_terminal_command_on(install_host.clone(), install_cmd.clone(), cx);
-                    }),
-                );
-            }
-            provider_line = provider_line.child(
-                layout::secondary(
-                    gpui::ElementId::Name(add_id.clone().into()),
-                    text::ACCOUNTS_ADD.get(),
-                )
-                .xsmall()
-                .icon(IconName::Plus)
-                // OWE-881: 브라우저 로그인 진행 중에는 중복 시작을 막는다.
-                .disabled(self.login_pending.is_some())
-                .debug_selector(move || add_id.clone())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.login_account(provider, None, cx);
-                })),
-            );
-            if !self.account_host.is_remote()
-                && matches!(provider, ProviderKind::Claude | ProviderKind::Codex)
-            {
-                let add_copy_id = format!("admin-add-account-copy-link-{}", provider.as_str());
-                provider_line = provider_line.child(
-                    Button::new(gpui::ElementId::Name(add_copy_id.clone().into()))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Copy)
-                        .tooltip(text::ACCOUNTS_ADD_COPY_LINK.get())
-                        .accessibility_label(text::ACCOUNTS_ADD_COPY_LINK.get())
-                        .disabled(self.login_pending.is_some())
-                        .debug_selector(move || add_copy_id.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.login_account_with_mode(provider, None, false, cx);
-                        })),
-                );
-            }
+                    })
+                    .into_any_element()
+                });
 
-            let mut section = div().flex().flex_col().gap_1().child(provider_line);
-            // agy·OpenCode 로그인은 터미널에서 진행한다. [+ 계정 추가]를 눌러도
-            // 명령을 바로 큐에 넣지 않고, 이 안내 카드의 [터미널에서 실행]을 눌러야 간다.
-            if self.terminal_login_provider == Some(provider) {
-                let run_id = format!("admin-{}-login-run", provider.as_str());
-                let dismiss_id = format!("admin-{}-login-dismiss", provider.as_str());
-                let guide_id = format!("admin-{}-login-guide", provider.as_str());
-                section = section.child(
-                    layout::card(p)
-                        .id(SharedString::from(guide_id.clone()))
-                        .debug_selector(move || guide_id.clone())
+            if provider == ProviderKind::Antigravity {
+                let agy_state = self.antigravity.state.as_ref();
+                let agy_account_matched = has_query
+                    && (agy_state.is_some_and(|s| {
+                        s.accounts.iter().any(|a| {
+                            accounts_dashboard::antigravity_account_matches_query(
+                                a.email.as_deref(),
+                                text::AGY_SAVED_ACCOUNT.get(),
+                                &query,
+                            )
+                        }) || s.current_account.as_ref().is_some_and(|c| {
+                            accounts_dashboard::antigravity_account_matches_query(
+                                c.email.as_deref(),
+                                text::AGY_CURRENT_LOGIN.get(),
+                                &query,
+                            )
+                        })
+                    }) || accounts.iter().any(|a| {
+                        let (_, heading) = account_heading(a);
+                        accounts_dashboard::account_matches_query(a, &heading, &query)
+                    }));
+                let matches_search = !has_query || provider_matched || agy_account_matched;
+
+                if !provider_installed {
+                    not_installed_count += 1;
+                    if matches_search && has_query {
+                        not_installed_matched_any = true;
+                    }
+                    if !(self.not_installed_open || (has_query && matches_search)) {
+                        continue;
+                    }
+                } else if !matches_search {
+                    continue;
+                }
+
+                let forced_open = (has_query && matches_search)
+                    || self.terminal_login_provider == Some(provider)
+                    || self.antigravity.sign_in_flow_id.is_some()
+                    || self.antigravity.has_own_running_sign_in();
+                let expanded = forced_open || self.accounts_expanded.contains(&provider);
+
+                let account_count = match agy_state {
+                    Some(s) if !s.accounts.is_empty() => s.accounts.len(),
+                    Some(s) if s.current_account.is_some() => 1,
+                    _ => accounts.len(),
+                };
+                let active_conn = if !provider_installed {
+                    None
+                } else if agy_state.and_then(|s| s.current_account.as_ref()).is_some() {
+                    Some(krill_proto::usage::ConnectionStatus::Connected)
+                } else if agy_state.is_some() {
+                    Some(krill_proto::usage::ConnectionStatus::NeedsLogin)
+                } else {
+                    Some(krill_proto::usage::ConnectionStatus::Checking)
+                };
+                let (status_tone, status_label) = accounts_dashboard::summary_status_badge(
+                    provider_installed,
+                    active_conn,
+                    false,
+                );
+
+                let fallback_active = accounts.iter().find(|a| a.active);
+                let (active_label, active_muted) = if let Some(s) = agy_state {
+                    if let Some(active_acc) = s
+                        .active_account_id
+                        .as_deref()
+                        .and_then(|id| s.accounts.iter().find(|a| a.id == id))
+                    {
+                        (
+                            active_acc
+                                .email
+                                .clone()
+                                .unwrap_or_else(|| text::AGY_SAVED_ACCOUNT.get().to_owned()),
+                            false,
+                        )
+                    } else if let Some(curr) = s.current_account.as_ref() {
+                        (
+                            curr.email
+                                .clone()
+                                .unwrap_or_else(|| text::AGY_CURRENT_LOGIN.get().to_owned()),
+                            false,
+                        )
+                    } else {
+                        (text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
+                    }
+                } else if let Some(acc) = fallback_active {
+                    let label = acc
+                        .email
+                        .as_deref()
+                        .filter(|e| !e.trim().is_empty())
+                        .unwrap_or(acc.label.as_str())
+                        .to_owned();
+                    (label, false)
+                } else {
+                    (text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
+                };
+
+                let stored_usage = self.antigravity.usage.as_ref().or_else(|| {
+                    agy_state.and_then(|s| {
+                        s.active_account_id
+                            .as_deref()
+                            .and_then(|id| s.accounts.iter().find(|a| a.id == id))
+                            .and_then(|a| a.usage.as_ref())
+                    })
+                });
+                let gauges = accounts_dashboard::summary_gauges_for_antigravity(
+                    stored_usage,
+                    Some(&self.accounts_snapshot),
+                    fallback_active,
+                    now,
+                );
+                let can_start_agy_sign_in = provider_installed
+                    && agy_state.is_some_and(|s| s.sign_in_supported && !s.vault_locked);
+                let agy_busy = self.antigravity.busy;
+                let agy_sign_in_busy = self.antigravity.sign_in_busy;
+                let agy_other_window = self.antigravity.other_window_running();
+                let agy_own_running = self.antigravity.has_own_running_sign_in();
+                let agy_add_intent = if agy_state.is_some_and(|s| s.current_account.is_some()) {
+                    AntigravitySignInIntent::AddAccount
+                } else {
+                    AntigravitySignInIntent::SignIn
+                };
+                let add_disabled = !can_start_agy_sign_in
+                    || agy_busy
+                    || agy_sign_in_busy
+                    || agy_own_running
+                    || agy_other_window;
+
+                let summary_row = accounts_dashboard::render_provider_summary_row(
+                    accounts_dashboard::ProviderSummaryRow {
+                        provider,
+                        title,
+                        subtitle,
+                        account_count,
+                        status_tone,
+                        status_label,
+                        active_label,
+                        active_muted,
+                        gauges: &gauges,
+                        expanded,
+                        show_in_bar,
+                        add_disabled,
+                        add_loading: agy_sign_in_busy,
+                        extra_action: install_action,
+                    },
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.accounts_expanded.contains(&provider) {
+                            this.accounts_expanded.remove(&provider);
+                        } else {
+                            this.accounts_expanded.insert(provider);
+                        }
+                        cx.notify();
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        this.accounts_expanded.insert(provider);
+                        if can_start_agy_sign_in {
+                            this.start_antigravity_sign_in(agy_add_intent, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }),
+                    move |on, _, cx| {
+                        set_status_provider_visible(provider, on, cx);
+                    },
+                );
+
+                let mut entry = div()
+                    .id("admin-accounts-section-agy")
+                    .debug_selector(|| "admin-accounts-section-agy".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(summary_row);
+
+                if expanded {
+                    let agy_refresh_disabled = agy_busy || agy_sign_in_busy || agy_own_running;
+                    let body_rows = self.render_antigravity_rows(provider_installed, window, cx);
+                    let mut body = div()
+                        .id("admin-accounts-body-agy")
+                        .debug_selector(|| "admin-accounts-body-agy".into())
+                        .w_full()
+                        .min_w_0()
+                        .bg(p.background.opacity(0.35))
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .child(layout::label(
-                            p,
-                            text::ACCOUNT_LOGIN_UNSUPPORTED.get(),
-                            if provider == ProviderKind::Antigravity {
-                                text::AGY_LOGIN_GUIDE.get().to_owned()
-                            } else if provider == ProviderKind::OpenCode {
-                                text::OPENCODE_LOGIN_GUIDE.get().to_owned()
-                            } else {
-                                text::REMOTE_CLI_LOGIN_GUIDE.get().to_owned()
-                            },
-                        ))
                         .child(
-                            layout::controls()
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
                                 .child(
-                                    layout::secondary(
-                                        gpui::ElementId::Name(run_id.clone().into()),
-                                        text::OPENCODE_LOGIN_RUN.get(),
-                                    )
-                                    .icon(IconName::SquareTerminal)
-                                    .debug_selector(move || run_id.clone())
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.run_terminal_login(cx);
-                                        },
-                                    )),
+                                    div()
+                                        .id("admin-agy-description")
+                                        .debug_selector(|| "admin-agy-description".into())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(crate::ui::TEXT_XS)
+                                        .text_color(p.muted_foreground)
+                                        .child(subtitle),
                                 )
                                 .child(
-                                    layout::ghost(
-                                        gpui::ElementId::Name(dismiss_id.clone().into()),
-                                        text::OPENCODE_LOGIN_DISMISS.get(),
-                                    )
-                                    .debug_selector(move || dismiss_id.clone())
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.terminal_login_provider = None;
-                                            this.terminal_login_account = None;
-                                            cx.notify();
-                                        },
-                                    )),
+                                    Button::new("admin-agy-refresh-accounts")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(if agy_busy {
+                                            IconName::LoaderCircle
+                                        } else {
+                                            IconName::RefreshCw
+                                        })
+                                        .tooltip(text::AGY_REFRESH_ACCOUNTS.get())
+                                        .accessibility_label(text::AGY_REFRESH_ACCOUNTS.get())
+                                        .disabled(agy_refresh_disabled)
+                                        .debug_selector(|| "admin-agy-refresh-accounts".into())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_antigravity_action(
+                                                antigravity::AntigravityAction::List,
+                                                cx,
+                                            );
+                                        })),
                                 ),
-                        ),
-                );
-            }
-            if provider == ProviderKind::OpenCode && self.account_host.is_local() {
-                let open = self.opencode_key_open;
-                let configured = self.opencode_api_key_configured;
-                section = section.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            layout::ghost(
-                                "admin-opencode-api-key-toggle",
-                                text::OPENCODE_APIKEY_TITLE.get(),
-                            )
-                            .icon(if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .debug_selector(|| "admin-opencode-api-key-toggle".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.opencode_key_open = !this.opencode_key_open;
-                                cx.notify();
-                            })),
-                        )
-                        // 파일을 읽기 전에는 저장 여부를 단정하지 않는다.
-                        .children(configured.map(|configured| {
-                            crate::ui::badge(
-                                p,
-                                if configured {
-                                    crate::ui::BadgeTone::Success
-                                } else {
-                                    crate::ui::BadgeTone::Muted
-                                },
-                                if configured {
-                                    text::OPENCODE_APIKEY_SAVED.get()
-                                } else {
-                                    text::OPENCODE_APIKEY_NOT_SAVED.get()
-                                },
-                            )
-                            .id("admin-opencode-api-key-badge")
-                            .debug_selector(|| "admin-opencode-api-key-badge".into())
-                        })),
-                );
-                if open {
-                    section = section.child(self.render_opencode_api_key_card(window, cx));
+                        );
+                    for row in body_rows {
+                        body = body.child(div().flex_none().h_px().bg(p.border)).child(row);
+                    }
+                    entry = entry
+                        .child(div().flex_none().h_px().bg(p.border))
+                        .child(body);
                 }
+
+                if provider_installed {
+                    installed_rows.push(entry.into_any_element());
+                } else {
+                    not_installed_rows.push(entry.into_any_element());
+                }
+                continue;
             }
-            if !accounts.is_empty() {
-                let rows: Vec<_> = accounts
+
+            // 시스템 기본값(호스트) 계정을 맨 위에 둔다(Orca accounts-pane 패리티).
+            accounts.sort_by_key(|a| !a.host_default);
+            let matching_accounts: Vec<_> = if !has_query || provider_matched {
+                accounts.iter().collect()
+            } else {
+                accounts
                     .iter()
-                    .map(|acc| {
+                    .filter(|a| {
+                        let (_, heading) = account_heading(a);
+                        accounts_dashboard::account_matches_query(a, &heading, &query)
+                    })
+                    .collect()
+            };
+            let matches_search = !has_query || provider_matched || !matching_accounts.is_empty();
+
+            // OWE-706: 설치되지 않은 프로바이더는 접힌 묶음 아래로 보낸다. 접혀 있으면 만들지 않는다.
+            if !provider_installed {
+                not_installed_count += 1;
+                if matches_search && has_query {
+                    not_installed_matched_any = true;
+                }
+                if !(self.not_installed_open || (has_query && matches_search)) {
+                    continue;
+                }
+            } else if !matches_search {
+                continue;
+            }
+
+            let active_acc = accounts.iter().find(|a| a.active);
+            let active_usage = active_acc.map(|acc| {
+                crate::accounts::display::account(acc, status_index.get(acc.id.as_str()), now)
+            });
+            let active_conn = active_acc.zip(active_usage.as_ref()).and_then(|(acc, u)| {
+                crate::accounts::display::connection(&self.accounts_snapshot, acc, u)
+            });
+            let active_rate_limited = active_usage
+                .as_ref()
+                .is_some_and(|u| u.status == AccountStatus::RateLimited);
+            let (status_tone, status_label) = accounts_dashboard::summary_status_badge(
+                provider_installed,
+                active_conn,
+                active_rate_limited,
+            );
+            let (active_label, active_muted) = if let Some(acc) = active_acc {
+                let text_val = acc
+                    .email
+                    .as_deref()
+                    .filter(|e| !e.trim().is_empty())
+                    .map_or_else(
+                        || {
+                            if acc.host_default {
+                                text::SYSTEM_DEFAULT.get().to_owned()
+                            } else {
+                                acc.label.clone()
+                            }
+                        },
+                        str::to_owned,
+                    );
+                (text_val, false)
+            } else if !provider_installed {
+                (text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
+            } else {
+                (text::SYSTEM_DEFAULT.get().to_owned(), true)
+            };
+            let gauges = active_acc
+                .or_else(|| accounts.first())
+                .map(|acc| {
+                    accounts_dashboard::summary_gauges_for_account(
+                        &self.accounts_snapshot,
+                        acc,
+                        now,
+                    )
+                })
+                .unwrap_or_default();
+
+            let forced_open = (has_query && matches_search)
+                || self.terminal_login_provider == Some(provider)
+                || self
+                    .login_pending
+                    .as_ref()
+                    .is_some_and(|lp| accounts.iter().any(|a| a.id == lp.account_id))
+                || self
+                    .rename
+                    .as_ref()
+                    .is_some_and(|(id, _)| accounts.iter().any(|a| a.id == *id))
+                || self
+                    .removing
+                    .as_deref()
+                    .is_some_and(|id| accounts.iter().any(|a| a.id == id))
+                || self.armed.as_deref().is_some_and(|armed| {
+                    armed
+                        .strip_prefix("admin-reset-usage-")
+                        .is_some_and(|id| accounts.iter().any(|a| a.id == id))
+                });
+            let expanded = forced_open || self.accounts_expanded.contains(&provider);
+
+            let summary_row = accounts_dashboard::render_provider_summary_row(
+                accounts_dashboard::ProviderSummaryRow {
+                    provider,
+                    title,
+                    subtitle,
+                    account_count: accounts.len(),
+                    status_tone,
+                    status_label,
+                    active_label,
+                    active_muted,
+                    gauges: &gauges,
+                    expanded,
+                    show_in_bar,
+                    // OWE-881: 브라우저 로그인 진행 중에는 중복 시작을 막는다.
+                    add_disabled: self.login_pending.is_some(),
+                    add_loading: false,
+                    extra_action: install_action,
+                },
+                p,
+                cx.listener(move |this, _, _, cx| {
+                    if this.accounts_expanded.contains(&provider) {
+                        this.accounts_expanded.remove(&provider);
+                    } else {
+                        this.accounts_expanded.insert(provider);
+                    }
+                    cx.notify();
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    this.accounts_expanded.insert(provider);
+                    this.login_account(provider, None, cx);
+                }),
+                move |on, _, cx| {
+                    set_status_provider_visible(provider, on, cx);
+                },
+            );
+
+            let section_id = format!("admin-accounts-section-{}", provider.as_str());
+            let section_debug = section_id.clone();
+            let mut entry = div()
+                .id(SharedString::from(section_id))
+                .debug_selector(move || section_debug.clone())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(summary_row);
+
+            if expanded {
+                let body_id = format!("admin-accounts-body-{}", provider.as_str());
+                let body_debug = body_id.clone();
+                let mut body = div()
+                    .id(SharedString::from(body_id))
+                    .debug_selector(move || body_debug.clone())
+                    .w_full()
+                    .min_w_0()
+                    .bg(p.background.opacity(0.35))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(crate::ui::TEXT_XS)
+                                    .text_color(p.muted_foreground)
+                                    .child(subtitle),
+                            )
+                            .when(
+                                !self.account_host.is_remote()
+                                    && matches!(
+                                        provider,
+                                        ProviderKind::Claude | ProviderKind::Codex
+                                    ),
+                                |d| {
+                                    let add_copy_id = format!(
+                                        "admin-add-account-copy-link-{}",
+                                        provider.as_str()
+                                    );
+                                    let add_copy_debug = add_copy_id.clone();
+                                    d.child(
+                                        layout::ghost(
+                                            gpui::ElementId::Name(add_copy_id.into()),
+                                            text::ACCOUNTS_ADD_COPY_LINK.get(),
+                                        )
+                                        .xsmall()
+                                        .icon(IconName::Copy)
+                                        .disabled(self.login_pending.is_some())
+                                        .debug_selector(move || add_copy_debug.clone())
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.accounts_expanded.insert(provider);
+                                                this.login_account_with_mode(
+                                                    provider, None, false, cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                },
+                            ),
+                    );
+
+                // OpenCode·원격 로그인은 안내 카드의 [터미널에서 실행]을 눌러야 명령이 간다.
+                if self.terminal_login_provider == Some(provider) {
+                    let run_id = format!("admin-{}-login-run", provider.as_str());
+                    let dismiss_id = format!("admin-{}-login-dismiss", provider.as_str());
+                    let guide_id = format!("admin-{}-login-guide", provider.as_str());
+                    body =
+                        body.child(
+                            div().w_full().min_w_0().px_3().pb_2().child(
+                                layout::card(p)
+                                    .id(SharedString::from(guide_id.clone()))
+                                    .debug_selector(move || guide_id.clone())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(layout::label(
+                                        p,
+                                        text::ACCOUNT_LOGIN_UNSUPPORTED.get(),
+                                        if provider == ProviderKind::Antigravity {
+                                            text::AGY_LOGIN_GUIDE.get().to_owned()
+                                        } else if provider == ProviderKind::OpenCode {
+                                            text::OPENCODE_LOGIN_GUIDE.get().to_owned()
+                                        } else {
+                                            text::REMOTE_CLI_LOGIN_GUIDE.get().to_owned()
+                                        },
+                                    ))
+                                    .child(
+                                        layout::controls()
+                                            .child(
+                                                layout::secondary(
+                                                    gpui::ElementId::Name(run_id.clone().into()),
+                                                    text::OPENCODE_LOGIN_RUN.get(),
+                                                )
+                                                .icon(IconName::SquareTerminal)
+                                                .debug_selector(move || run_id.clone())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.run_terminal_login(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                layout::ghost(
+                                                    gpui::ElementId::Name(
+                                                        dismiss_id.clone().into(),
+                                                    ),
+                                                    text::OPENCODE_LOGIN_DISMISS.get(),
+                                                )
+                                                .debug_selector(move || dismiss_id.clone())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.terminal_login_provider = None;
+                                                    this.terminal_login_account = None;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            ),
+                        );
+                }
+
+                if provider == ProviderKind::OpenCode && self.account_host.is_local() {
+                    let open = self.opencode_key_open;
+                    let configured = self.opencode_api_key_configured;
+                    body = body.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .pb_2()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        layout::ghost(
+                                            "admin-opencode-api-key-toggle",
+                                            text::OPENCODE_APIKEY_TITLE.get(),
+                                        )
+                                        .icon(if open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .debug_selector(|| "admin-opencode-api-key-toggle".into())
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.opencode_key_open = !this.opencode_key_open;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    // 파일을 읽기 전에는 저장 여부를 단정하지 않는다.
+                                    .children(configured.map(|configured| {
+                                        crate::ui::badge(
+                                            p,
+                                            if configured {
+                                                crate::ui::BadgeTone::Success
+                                            } else {
+                                                crate::ui::BadgeTone::Muted
+                                            },
+                                            if configured {
+                                                text::OPENCODE_APIKEY_SAVED.get()
+                                            } else {
+                                                text::OPENCODE_APIKEY_NOT_SAVED.get()
+                                            },
+                                        )
+                                        .id("admin-opencode-api-key-badge")
+                                        .debug_selector(|| "admin-opencode-api-key-badge".into())
+                                    })),
+                            )
+                            .when(open, |d| {
+                                d.child(self.render_opencode_api_key_card(window, cx))
+                            }),
+                    );
+                }
+
+                for acc in &matching_accounts {
+                    body = body.child(div().flex_none().h_px().bg(p.border)).child(
                         self.render_account_row(
                             acc,
                             status_index.get(acc.id.as_str()),
                             duplicates.get(&acc.id).cloned(),
                             cx,
-                        )
-                    })
-                    .collect();
-                section = section.child(crate::ui::group(p, rows));
-            }
-            // 이 호스트에 추가한 계정이 없으면 한 줄로 안내한다.
-            if !accounts
-                .iter()
-                .any(|a| !a.host_default && !crate::accounts::orca_managed(a))
-            {
-                let empty_id = format!("admin-accounts-empty-{}", provider.as_str());
-                section = section.child(
-                    div()
-                        .id(SharedString::from(empty_id.clone()))
-                        .debug_selector(move || empty_id.clone())
-                        .text_size(crate::ui::TEXT_XS)
-                        .text_color(p.muted_foreground)
-                        .child(text::ACCOUNTS_EMPTY_HINT.format(&[("host", &host_label)])),
-                );
+                        ),
+                    );
+                }
+
+                // 이 호스트에 추가한 계정이 없으면 한 줄로 안내한다.
+                if (!has_query || provider_matched)
+                    && !accounts
+                        .iter()
+                        .any(|a| !a.host_default && !crate::accounts::orca_managed(a))
+                {
+                    let empty_id = format!("admin-accounts-empty-{}", provider.as_str());
+                    body = body.child(
+                        div()
+                            .id(SharedString::from(empty_id.clone()))
+                            .debug_selector(move || empty_id.clone())
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(p.border)
+                            .text_size(crate::ui::TEXT_XS)
+                            .text_color(p.muted_foreground)
+                            .child(text::ACCOUNTS_EMPTY_HINT.format(&[("host", &host_label)])),
+                    );
+                }
+
+                entry = entry
+                    .child(div().flex_none().h_px().bg(p.border))
+                    .child(body);
             }
 
             if provider_installed {
-                root = root.child(section);
+                installed_rows.push(entry.into_any_element());
             } else {
-                not_installed.push(section);
+                not_installed_rows.push(entry.into_any_element());
             }
         }
 
+        let mut card_rows: Vec<gpui::AnyElement> = installed_rows;
+        if card_rows.is_empty() && has_query && !not_installed_matched_any {
+            card_rows.push(
+                div()
+                    .id("admin-accounts-search-empty")
+                    .debug_selector(|| "admin-accounts-search-empty".into())
+                    .w_full()
+                    .px_3()
+                    .py_4()
+                    .text_size(crate::ui::TEXT_XS)
+                    .text_color(p.muted_foreground)
+                    .child(text::ACCOUNTS_SEARCH_EMPTY.get())
+                    .into_any_element(),
+            );
+        }
+
+        if not_installed_count > 0 {
+            let fold_open = self.not_installed_open || (has_query && not_installed_matched_any);
+            card_rows.push(
+                accounts_dashboard::render_not_installed_fold_row(
+                    not_installed_count,
+                    fold_open,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.not_installed_open = !this.not_installed_open;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+            if fold_open {
+                card_rows.extend(not_installed_rows);
+            }
+        }
+
+        root = root.child(crate::ui::group(p, card_rows));
+
         let orphans_open = self.orphans_open;
-        let fold_button = |id: &'static str, label: String, open: bool| {
-            layout::ghost(id, label)
-                .icon(if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .debug_selector(move || id.into())
-        };
-        root = root.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .when(not_installed_count > 0, |d| {
-                    d.child(
-                        fold_button(
-                            "admin-accounts-not-installed",
-                            text::PROVIDERS_NOT_INSTALLED
-                                .format(&[("n", &not_installed_count.to_string())]),
-                            self.not_installed_open,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.not_installed_open = !this.not_installed_open;
-                            cx.notify();
-                        })),
+        if !self.orphan_profiles.is_empty() {
+            root = root.child(
+                div().flex().flex_wrap().items_center().gap_2().child(
+                    layout::ghost(
+                        "admin-orphan-toggle",
+                        text::ORPHANS_TITLE
+                            .format(&[("count", &self.orphan_profiles.len().to_string())]),
                     )
-                })
-                .when(!self.orphan_profiles.is_empty(), |d| {
-                    d.child(
-                        fold_button(
-                            "admin-orphan-toggle",
-                            text::ORPHANS_TITLE
-                                .format(&[("count", &self.orphan_profiles.len().to_string())]),
-                            orphans_open,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.orphans_open = !this.orphans_open;
-                            cx.notify();
-                        })),
-                    )
-                }),
-        );
-        root = root.children(not_installed);
+                    .icon(if orphans_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .debug_selector(|| "admin-orphan-toggle".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.orphans_open = !this.orphans_open;
+                        cx.notify();
+                    })),
+                ),
+            );
+        }
 
         // OWE-704: 이전 "제거"가 남긴 프로필 폴더 정리(휴지통 이동, 두 번 눌러 확인).
         if orphans_open && !self.orphan_profiles.is_empty() {
