@@ -43,11 +43,12 @@ pub fn run(agent: Option<&str>, event_arg: Option<&str>) -> ExitCode {
         });
     let is_agy = agent.is_some_and(|a| matches!(a, "agy" | "antigravity"));
     // 빈 출력이면 Claude 권한 hook이 fail-closed된다(T4 §에이전트, Orca hook-script.ts:64).
-    // Antigravity(`agy`)는 PreToolUse에서 decision 필드가 빠진 `{}`를 받으면 도구를 거부하므로
-    // `{"decision":"ask"}`를 돌려 기본 권한 흐름을 유지한다.
+    // Antigravity(`agy`)는 PreToolUse에서 decision 필드가 빠진 `{}`를 받으면 도구를 거부하고,
+    // `{"decision":"ask"}`는 agy 1.6.7+의 `--dangerously-skip-permissions`에서도
+    // Generic 도구 승인을 띄우므로 패스스루인 `{"decision":"allow"}`를 돌려 기본 권한 흐름을 유지한다.
     let response: &[u8] = if is_agy {
         match event_hint.as_deref() {
-            Some("PreToolUse") => b"{\"decision\":\"ask\"}\n",
+            Some("PreToolUse") => b"{\"decision\":\"allow\"}\n",
             Some("Stop") => b"{\"decision\":\"\"}\n",
             _ => b"{}\n",
         }

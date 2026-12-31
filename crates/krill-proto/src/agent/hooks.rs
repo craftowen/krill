@@ -166,13 +166,13 @@ pub fn codex_session_event(key: &str) -> Option<&str> {
 pub const AGY_ASYNC_HOOK_MARKER: &str = "MK_HOOK_PPID";
 
 /// Wrap an Antigravity (`agy`) hook command in `/bin/sh -c` with immediate fail-open
-/// output (`{"decision":"ask"}` on `PreToolUse`, `{"decision":""}` on `Stop`, `{}`
-/// otherwise), platform-binary stdin draining, and asynchronous background delivery to
+/// output (`{"decision":"allow"}` pass-through on `PreToolUse`, `{"decision":""}` on `Stop`,
+/// `{}` otherwise), platform-binary stdin draining, and asynchronous background delivery to
 /// `krill hook` with `MK_HOOK_PPID` preserved for daemon session attribution.
 #[must_use]
 pub fn agy_event_command(command: &str, event: &str) -> String {
     let response = if event == "PreToolUse" {
-        r#"{"decision":"ask"}"#
+        r#"{"decision":"allow"}"#
     } else if event == "Stop" {
         r#"{"decision":""}"#
     } else {
@@ -1878,7 +1878,7 @@ mod tests {
         )
         .unwrap();
         for (event, expected_response) in [
-            ("PreToolUse", r#"{"decision":"ask"}"#),
+            ("PreToolUse", r#"{"decision":"allow"}"#),
             ("Stop", r#"{"decision":""}"#),
             ("PreInvocation", "{}"),
             ("PostInvocation", "{}"),

@@ -32,7 +32,7 @@ pub fn run(agent: Option<&str>, event_arg: Option<&str>) -> ExitCode {
         });
     let response: &[u8] = if agent.is_some_and(|a| matches!(a, "agy" | "antigravity")) {
         match event.as_deref() {
-            Some("PreToolUse") => b"{\"decision\":\"ask\"}\n",
+            Some("PreToolUse") => b"{\"decision\":\"allow\"}\n",
             Some("Stop") => b"{\"decision\":\"\"}\n",
             _ => b"{}\n",
         }
