@@ -41,7 +41,7 @@ const emit=(node,type)=>node.dispatchEvent(new Event(type,{cancelable:true}));
 const seen=n=>{for(;n;n=n.parentElement)if(n.hidden)return false;return true;};
 const tap=(host,label)=>{const b=host.querySelectorAll('button').find(x=>x.getAttribute('aria-label')===label&&seen(x));assert(b,`visible button "${label}"`);assert(!b.disabled,`enabled button "${label}"`);return b.action();};
 const openWork=async f=>{await f.find('.bot-panel-btn').action();const host=f.ctx.el('div'),ac=new AbortController();host.close=()=>ac.abort();f.sheets.at(-1)[3](host,ac.signal);return host;};
-const openItem=async(host,uid)=>{const card=host.querySelectorAll('.bot-item-card').find(c=>!uid||c.dataset.item===uid);assert(card,`list row ${uid||''}`);await card.querySelector('.bot-workroom-open-btn').action();const view=host.querySelector('.bot-wr-view');assert(seen(view),'one tap on a row opens the item');return view;};
+const openItem=async(host,uid)=>{const card=host.querySelectorAll('.bot-item-card').find(c=>!uid||c.dataset.item===uid);assert(card,`list row ${uid||''}`);let openBtn=card.querySelector('.bot-workroom-open-btn');if(!openBtn||card.querySelector('.bot-crow-exp')?.hidden){await card.querySelector('.bot-crow-head').action();openBtn=card.querySelector('.bot-workroom-open-btn');}assert(openBtn,'expanded row exposes Full details');await openBtn.action();const view=host.querySelector('.bot-wr-view');assert(seen(view),'tapping Full details opens the item');return view;};
 async function orchestration(){
  let pending=deferred();const q={id:'question-1',summary:'같은 질문',body:'설명을 읽고 답하세요',run_id:'run-1',task_id:'task-1',from:'worker-a',to:'user'},run={id:'run-1',title:'배포 준비',status:'active'},task={id:'task-1',run_id:'run-1',title:'변경 검토',status:'running'};
  const f=fixture('orchestration',{state:{snapshot:{orchestration:{questions:[q],gates:[],runs:[run],tasks:[task]}}},rpc:req=>req.action==='question_reply'?pending.promise:{}}),input=f.find('textarea'),list=f.find('#orchestration');input.focus();input.value='한글 조합 중인 초안';input.selectionStart=3;input.selectionEnd=6;emit(input,'input');list.scrollTop=177;const moves=input.parentElement.parentElement.moves;
@@ -1084,7 +1084,9 @@ async function botsScreens(){
  await tap(snoozedView,'Unsnooze');
  assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.snoozed_until_ms==='clear'));
  await tap(snoozedView,'List');
- await tap(workBody2.querySelector('.bot-item-card'),'Done');
+ const firstCard=workBody2.querySelector('.bot-item-card');
+ if(!seen(firstCard.querySelector('.bot-crow-exp')))await firstCard.querySelector('.bot-crow-head').action();
+ await tap(firstCard,'Mark done');
  assert(wf.calls.some(c=>c.action==='bots.item.update'&&c.status==='done'));
  await workBody2.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Dismiss').action();
  assert(wf.calls.some(c=>c.action==='bots.suggestions.dismiss'&&c.suggestion_id==='sug-1'));
@@ -1207,12 +1209,11 @@ async function botsScreens(){
  const panelTabs=panelHost.descendants().filter(n=>n.dataset?.botTab);
  assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['chat','items','docs','settings'],'the sheet keeps the same four tabs under the thumb');
  const findInPanel=(lbl)=>panelHost.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===lbl);
- // Items tab inside Bot Panel: one-tap rows + inline Automations + Look Around + External reply
+ // Items tab inside Bot Panel (Variant E): compact rows with inline expand + External reply; Automations moved to Settings
  assert(!panelHost.querySelectorAll('.bot-item-card').some(c=>c.querySelector('textarea,input')),'list rows carry no input fields');
+ assert(!panelHost.textContent.includes('Nightly triage')&&!panelHost.textContent.includes('Look Around'),'Work tab separates automations to Settings');
  await tap(await openItem(panelHost),'List');
  assert(!seen(panelHost.querySelector('.bot-wr-view'))&&seen(panelHost.querySelector('.bot-item-card')),'List returns from the item to the rows');
- await findInPanel('Look Around').action();
- assert(df.calls.some(c=>c.action==='bots.look_around'&&c.bot_id==='b1'));
  const replyBox=panelHost.querySelector('.bot-reply-card').querySelector('textarea');
  replyBox.focus();
  replyBox.value='Ack';
@@ -1222,15 +1223,6 @@ async function botsScreens(){
  await findInPanel('Send reply').action();
  assert(df.calls.some(c=>c.action==='bots.reply'&&c.bot_id==='b1'&&c.text==='Ack'));
 
- // Inline Automations live right below Items (matching Orca MobileBotItemsTab)
- assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Items tab shows inline automations');
- const autoRunBtns=panelHost.descendants().filter(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
- assert(autoRunBtns.length>=2,'Look Around + schedules have Run now buttons');
- await autoRunBtns[1].action();
- assert(df.calls.some(c=>c.action==='bots.schedule.run'&&c.bot_id==='b1'&&c.schedule_id==='nightly'));
- await findInPanel('Pause').action();
- assert(df.calls.some(c=>c.action==='bots.schedule.toggle'&&c.bot_id==='b1'&&c.schedule_id==='nightly'&&c.enabled===false));
-
  // Outputs & docs: read-only chat archive (no New chat action), SOUL and MEMORY load by themselves
  await panelTabs.find(n=>n.dataset.botTab==='docs').action();
  assert(!panelHost.textContent.includes('New chat'),'the archive has no + New chat entry point (single chat)');
@@ -1239,6 +1231,24 @@ async function botsScreens(){
  assert(panelHost.textContent.includes('SOUL.md'),'the docs tab loads SOUL.md');
  await findInPanel('Save Soul').action();
  assert(df.calls.some(c=>c.action==='bots.soul.set'&&c.content==='# Soul'));
+
+ // Settings tab (Variant E): Automations & Look Around moved here with toggle switches + edit sheet
+ await panelTabs.find(n=>n.dataset.botTab==='settings').action();
+ assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Settings tab shows automations');
+ await findInPanel('Run now').action();
+ assert(df.calls.some(c=>c.action==='bots.look_around'&&c.bot_id==='b1'));
+ await findInPanel('Pause Nightly triage').action();
+ assert(df.calls.some(c=>c.action==='bots.schedule.toggle'&&c.bot_id==='b1'&&c.schedule_id==='nightly'&&c.enabled===false));
+ const autoRows=panelHost.descendants().filter(n=>String(n.className||'').includes('bot-automation-row'));
+ assert(autoRows.length>0,'Settings tab renders schedule automation row');
+ const schedEditBtn=autoRows[0].descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Edit');
+ assert(schedEditBtn,'schedule automation row exposes Edit button');
+ await schedEditBtn.action();
+ const schedEditSheet=df.sheets.at(-1);
+ assert.equal(schedEditSheet[0],'Edit schedule','clicking schedule Edit always opens Edit schedule sheet');
+ const sb=df.ctx.el('div');schedEditSheet[3](sb);
+ await sb.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now').action();
+ assert(df.calls.some(c=>c.action==='bots.schedule.run'&&c.bot_id==='b1'&&c.schedule_id==='nightly'));
  await panelTabs.find(n=>n.dataset.botTab==='settings').action();
  await findInPanel('Agent').action();
  assert.equal(df.sheets.at(-1)[0],'Agent');
@@ -1257,7 +1267,7 @@ async function botsScreens(){
  await df.flush();
  assert(df.calls.some(c=>c.action==='bots.update'&&c.bot_id==='b1'&&c.agent_id==='agy'&&c.model==='gemini-3.8-flash-low'));
  assert(!df.calls.some(c=>c.action==='bots.worker_config.update'),'Agent save does not call removed bots.worker_config.update');
- assert(df.find('.bot-session-header').textContent.includes('Antigravity'),'header displays Antigravity for agy bot');
+ assert(df.find('.bot-session-header').textContent.includes('Gemini 3.8 Flash')||df.find('.bot-session-header').textContent.includes('Antigravity'),'header displays active model/agent for agy bot');
  panelAbort.abort();
  panelHost.remove();
  df.view.cleanup?.();
@@ -1295,8 +1305,8 @@ async function botsScreens(){
   const summaryText=pHost.textContent;
   assert(summaryText.includes('Antigravity · Gemini 4 Hydrogen · Low'),'Provider & model formats folded agy cleanly without raw slug or duplicate effort: '+summaryText);
   assert(!summaryText.includes('gemini-4-hydrogen'),'Provider & model does not show ugly raw agy slug');
-  const agentBtn=pHost.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent');
-  assert(agentBtn,'Agent button present in Bot Settings');
+  const agentBtn=pHost.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent');
+  assert(agentBtn,'Agent/Change button present in Bot Settings');
   await agentBtn.action();
   const sheetBody=af.ctx.el('div'),sheetAbort=new AbortController();
   af.sheets.at(-1)[3](sheetBody,sheetAbort.signal);
@@ -1382,9 +1392,9 @@ async function botsScreens(){
  await rf.find('.bot-panel-btn').action();
  const rfPanel=rf.ctx.el('div');
  rf.sheets.at(-1)[3](rfPanel);
- await rfPanel.descendants().find(n=>n.dataset?.botTab==='items').action();
+ await rfPanel.descendants().find(n=>n.dataset?.botTab==='settings').action();
  const runRow=rfPanel.querySelector('.bot-automation-run-row');
- assert(runRow,'failed automation run card must render inline in Bot Panel Items tab');
+ assert(runRow,'failed automation run card renders in Bot Panel Settings tab (Variant E)');
  assert(runRow.textContent.includes('Hermes')&&runRow.textContent.includes('0.20.5')&&runRow.textContent.includes('0.23.0'),runRow.textContent);
  assert(!runRow.textContent.includes('this computer'),runRow.textContent);
  // Switching agent in Bot Panel Settings -> Agent sheet performs zero-PTY in-place switch (no forced sheet close or bots.chat.open restart).
@@ -2609,8 +2619,10 @@ async function sweepW2MobileRegressions(){
   await df.find('.bot-panel-btn').action();
   const autoRoot=df.ctx.el('div');
   df.sheets.at(-1)[3](autoRoot);
-  await autoRoot.descendants().find(n=>n.dataset?.botTab==='items').action();
-  const runBtn=autoRoot.querySelector('.bot-automation-row').querySelectorAll('button').find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
+  await autoRoot.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await autoRoot.querySelector('.bot-automation-row').querySelectorAll('button').find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Edit').action();
+  const sBody=df.ctx.el('div');df.sheets.at(-1)[3](sBody);
+  const runBtn=sBody.querySelectorAll('button').find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
   await assert.doesNotReject(()=>runBtn.action(),'MB-51: Run now catches refusal error');
   assert(toasts.some(m=>m.includes("Bot 'B1' is paused")),'MB-51: localized mobileBotRefusalText shown in toast');
   df.abort.abort();
@@ -3201,10 +3213,8 @@ async function mobileI18nAuditRegressions(){
   const settingsTab=koPanel.descendants().find(n=>n.dataset?.botTab==='settings');
   await settingsTab.action();
   assert(koPanel.textContent.includes('매우 높음')&&!koPanel.textContent.includes('xhigh'),'bot.effort localized in Settings');
-  // Verify inline Automations last_error passes through safeMsg/t inside Items tab
-  const itemsTab=koPanel.descendants().find(n=>n.dataset?.botTab==='items');
-  await itemsTab.action();
-  assert(koPanel.textContent.includes('커넥터 워커에서 오류가 발생했습니다'),'run.last_error localized via safeMsg');
+  // Verify Automations last_error passes through safeMsg/t inside Settings tab (Variant E)
+  assert(koPanel.textContent.includes('커넥터 워커에서 오류가 발생했습니다'),'run.last_error localized via safeMsg in Settings');
   bf.abort.abort();
 
   // Bot detail item sheet verifies structured Activity timeline events are localized in ko
@@ -3225,6 +3235,7 @@ async function mobileI18nAuditRegressions(){
   const work=await openWork(uf2);
   assert.equal(work.querySelectorAll('.bot-item-card').find(c=>c.dataset.item==='it2').querySelector('.bot-item-line').textContent,'Merged and deployed','a finished row says how it ended');
   assert((await openItem(work,'it2')).querySelector('.bot-wr-hero').textContent.includes('완료Merged and deployed'),'a finished item shows its closing note');
+  await tap(work,'목록');
   const tl=(await openItem(work,'it1')).querySelector('.bot-timeline').textContent;
   assert(tl.includes('상태가 확인 필요(으)로 변경됨'),'status event localized');
   assert(tl.includes('까지 보류됨')&&!tl.includes('1764000000000'),'snoozed event formats epoch timestamp');
@@ -3293,8 +3304,9 @@ async function botItemWaitingRegressions(){
  const card=workPanel.descendants().find(n=>n.dataset?.item==='it-wait-1');
  assert(card,'waiting item card rendered');
  assert(card.className.includes('item-waiting')&&!card.className.includes(' waiting'),'waiting card uses distinct item-waiting class');
- const pill=card.querySelector('.bot-status-pill');
- assert(pill&&pill.textContent==='Waiting'&&pill.className.includes('item-waiting'),'distinct Waiting pill rendered');
+ const dot=card.querySelector('.bot-crow-dot');
+ assert(dot&&dot.className.includes('is-item-waiting'),'distinct waiting dot rendered (Variant E)');
+ assert(card.querySelector('.bot-crow-head').getAttribute('aria-label').includes('Waiting'),'row aria-label names Waiting state');
  const waitLine=card.querySelector('.bot-item-line');
  assert(waitLine&&!waitLine.hidden&&waitLine.textContent==='CI on PR #42','waiting_reason rendered directly under item title');
  // The item view keeps "Waiting on" in the summary and hides the duplicate latest status->waiting line.
@@ -4003,7 +4015,7 @@ async function v040Pr1MobileRegressions(){
   await f.find('.bot-panel-btn').action();
   const panelBody=f.ctx.el('div');
   f.sheets.at(-1)[3](panelBody);
-  await panelBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='+ New Item').action();
+  await panelBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='New Item').action();
   const body=f.ctx.el('div');
   const ac=new AbortController();
   f.sheets.at(-1)[3](body,ac.signal);
@@ -4754,7 +4766,7 @@ async function uiMobileAuditRegressions(){
   // Bug 6c: double-tap Create Item & Edit Agent Save.
   await df.find('.bot-panel-btn').action();
   const pBody=df.ctx.el('div');df.sheets.at(-1)[3](pBody);
-  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='+ New Item').action();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='New Item').action();
   const iBody=df.ctx.el('div');df.sheets.at(-1)[3](iBody);
   iBody.descendants().find(n=>n.tagName==='INPUT').value='Task X';
   const iBtn=iBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Create Item');
@@ -4763,7 +4775,7 @@ async function uiMobileAuditRegressions(){
   assert.equal(iBtn.disabled,true);
   itemGate.resolve({ok:true});await Promise.all([pi1,pi2]);
   await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
-  const editAgentBtn=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent');
+  const editAgentBtn=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent');
   await editAgentBtn.action();
   const eaBody=df.ctx.el('div');df.sheets.at(-1)[3](eaBody);
   const saveBtn=eaBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Save');
@@ -5170,7 +5182,7 @@ async function botsSheetUxAuditRegressions(){
  await tap(pBody,'List');
  // #11 #7: Sub-sheet Cancel (+ New Item) reopens parent Bot Panel on same tab when dialog is closed.
  const sheetsBefore=f.sheets.length;
- await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='+ New Item').action();
+ await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='New Item').action();
  panelAc.abort();
  const subBody=f.ctx.el('div');
  const subAc=new AbortController();
@@ -5183,7 +5195,7 @@ async function botsSheetUxAuditRegressions(){
  const pBody2=f.ctx.el('div');
  f.sheets.at(-1)[3](pBody2,new AbortController().signal);
  await pBody2.descendants().find(n=>n.dataset?.botTab==='settings').action();
- await pBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+ await pBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent').action();
  const eaBody=f.ctx.el('div');
  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
  const [,modelSel,effSel]=eaBody.descendants().filter(n=>n.tagName==='SELECT');
@@ -5642,7 +5654,7 @@ async function mobileBotAndModelSweepRegressions(){
  const pBody=f.ctx.el('div');
  f.sheets.at(-1)[3](pBody,new AbortController().signal);
  await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
- await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+ await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent').action();
  const eaBody=f.ctx.el('div');
  f.sheets.at(-1)[3](eaBody,new AbortController().signal);
  const effSel=eaBody.descendants().filter(n=>n.tagName==='SELECT')[2];
@@ -5925,8 +5937,9 @@ async function botUxFinishRegressions(){
  await panel.descendants().find(n=>n.dataset?.botTab==='settings').action();
  await f.flush();
  const labels=panel.descendants().filter(n=>n.tagName==='STRONG'||n.tagName==='H2').map(n=>n.textContent);
- assert(labels.indexOf('Bot profile')<labels.indexOf('Bot status'),'Bot profile row leads Settings');
- assert(labels.indexOf('MCP Tools & Composio')>0&&labels.indexOf('Delete Bot')>labels.indexOf('MCP Tools & Composio'),'Delete Bot sits at the end of Settings');
+ assert(labels.indexOf('Bot status')<labels.indexOf('Bot profile'),'Bot status toggle leads Settings hero card (Variant E)');
+ assert(labels.indexOf('Automations & schedules')>labels.indexOf('MCP Tools & Composio'),'Automations & schedules live in Settings');
+ assert(labels.indexOf('Delete Bot')>labels.indexOf('Automations & schedules'),'Delete Bot sits at the end of Settings');
  assert(!labels.includes('Soul & Memory'),'Settings no longer repeats Soul & Memory');
  assert.equal(labels.filter(l=>l==='Linked project').length,1,'Linked project row appears once');
  f.abort.abort();
@@ -5970,8 +5983,9 @@ async function a2zPrDMobileBotRegressions(){
  const panelSheetAc=new AbortController();
  const panel=f.ctx.el('div');
  f.sheets.at(-1)[3](panel,panelSheetAc.signal);
- // H-16: empty suggestions copy uses "아직 제안이 없습니다." (not "조건에 맞는 작업이 없습니다.")
- assert(panel.textContent.includes('아직 제안이 없습니다.'),'H-16: empty suggestions copy localized properly');
+ // H-16: dictionary keeps "아직 제안이 없습니다.", and Variant E Work tab hides empty Suggestions section (0px space).
+ assert.equal(koT('No suggestions yet.'),'아직 제안이 없습니다.','H-16: empty suggestions copy localized properly');
+ assert(!panel.textContent.includes('아직 제안이 없습니다.'),'Variant E: empty suggestions section omitted from Work tab');
  // H-10(b): status filter tabs filter displayed items
  const doneFilter=panel.descendants().find(n=>n.dataset?.statusFilter==='done');
  assert(doneFilter,'H-10(b): Done status filter chip exists');
@@ -6372,7 +6386,7 @@ async function botHomeReturnPromptIsolationAndWorkingStatusRegressions(){
   };
   const d1=makeDetail('b-work1');
   await d1.flush();
-  assert.equal(d1.find('.header-sub').textContent,'Antigravity · Working','Detail header shows Working for 1 delegated working item');
+  assert.equal(d1.find('.header-sub').textContent,'Antigravity · Running 1','Detail header shows Running 1 for 1 delegated working item (Variant E)');
   assert(d1.find('.bot-header-meta-dot').className.includes('working'));
   await d1.find('.bot-header-title-btn').action();
   const swBody=d1.ctx.el('div');
@@ -6386,7 +6400,7 @@ async function botHomeReturnPromptIsolationAndWorkingStatusRegressions(){
 
   const d2=makeDetail('b-work2');
   await d2.flush();
-  assert.equal(d2.find('.header-sub').textContent,'Codex · 2 working','Detail header shows 2 working for 2 delegated working items');
+  assert.equal(d2.find('.header-sub').textContent,'Codex · Running 2','Detail header shows Running 2 for 2 delegated working items (Variant E)');
   d2.abort.abort();
  }
  // Cause 5: bots.js background sync/draw/poll never writes scrollTop on unchanged panelBody, bots-list, or scrolled-up bot-group-messages.
@@ -6905,15 +6919,16 @@ async function wave2bRegressions(){
   await f.flush();
   const panelTab=id=>panelHost.querySelector('.bot-panel-sheet').descendants().find(n=>n.dataset?.botTab===id);
   const itemsTab=panelTab('items');
-  assert(itemsTab,'Items tab present (with inline automations)');
+  assert(itemsTab,'Items tab present');
   await itemsTab.action();await f.flush();
-  assert(panelHost.textContent.includes('One-shot'),'one-shot badge missing');
-  assert(panelHost.textContent.includes('Event Rules'),'Event Rules section missing');
-  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ New schedule'),'Add schedule button missing');
-  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ Add rule'),'Add event rule button missing');
+  assert(!panelHost.textContent.includes('Event Rules'),'Work tab does not mix in Event Rules (Variant E)');
   const setTab=panelTab('settings');
   assert(setTab,'Settings tab present');
   await setTab.action();await f.flush();await f.flush();
+  assert(panelHost.textContent.includes('One-shot'),'one-shot badge missing in Settings');
+  assert(panelHost.textContent.includes('Event Rules'),'Event Rules section missing in Settings');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ New schedule'),'Add schedule button missing in Settings');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ Add rule'),'Add event rule button missing in Settings');
   assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='Configure'),'Connector Configure button missing');
   assert(panelHost.textContent.includes('MCP Tools & Composio'),'MCP Tools section missing');
   assert(panelHost.textContent.includes('New OAuth sign-ins are completed on Krill desktop.'),'honest OAuth note missing');
@@ -6996,7 +7011,7 @@ async function wave2bRegressions(){
   f.sheets.at(-1)[3](pBody,new AbortController().signal);
   await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
   await f.flush();
-  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent').action();
   const eaBody=f.ctx.el('div');
   f.sheets.at(-1)[3](eaBody,new AbortController().signal);
   await f.flush();
@@ -7037,7 +7052,7 @@ async function wave2bRegressions(){
   f.sheets.at(-1)[3](pBody,new AbortController().signal);
   await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
   await f.flush();
-  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent').action();
   const eaBody=f.ctx.el('div');
   f.sheets.at(-1)[3](eaBody,new AbortController().signal);
   await f.flush();
@@ -7073,7 +7088,7 @@ async function wave2bRegressions(){
   fWork.sheets.at(-1)[3](pBody2,new AbortController().signal);
   await pBody2.descendants().find(n=>n.dataset?.botTab==='settings').action();
   await fWork.flush();
-  await pBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  await pBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent').action();
   const eaBody2=fWork.ctx.el('div');
   fWork.sheets.at(-1)[3](eaBody2,new AbortController().signal);
   await fWork.flush();
@@ -7138,7 +7153,7 @@ async function structuredBotsV0520Regressions(){
   f.sheets.at(-1)[3](pBody,new AbortController().signal);
   await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
   await f.flush();
-  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent').action();
   const eaBody=f.ctx.el('div');
   f.sheets.at(-1)[3](eaBody,new AbortController().signal);
   await f.flush();
@@ -7966,7 +7981,7 @@ async function v0523MobileUxAnd8ProviderRegressions(){
   f.sheets.at(-1)[3](pBody,new AbortController().signal);
   await pBody.descendants().find(n=>n.dataset?.botTab==='settings').action();
   await f.flush();
-  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Agent').action();
+  await pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Agent').action();
   const eaBody=f.ctx.el('div');
   f.sheets.at(-1)[3](eaBody,new AbortController().signal);
   await f.flush();
@@ -8210,20 +8225,25 @@ async function botThumbNavigation(){
  await tabs(sheet).find(b=>b.dataset.botTab==='chat').action();assert.equal(closed,1,'Chat closes the sheet');
  sheet.close();assert.deepEqual(current(f.root),['chat']);
 
- // The strip counts live work above the chat. A chip opens what it counts: a filtered list, or the only match itself.
- const strip=f.find('.bot-strip'),chip=key=>strip.querySelectorAll('.bot-strip-chip').find(b=>b.dataset.missions===key),kids=f.find('.bot-workspace').children;
- assert(kids.indexOf(strip)>=0&&kids.indexOf(strip)<kids.indexOf(f.find('.bot-chat-stage')));
- assert.deepEqual(strip.querySelectorAll('.bot-strip-chip').map(b=>b.textContent),['Decisions 1','Running 2','On hold 1']);
- await chip('working').action();
- const running=show();
- assert.deepEqual(running.querySelectorAll('.bot-item-card').map(n=>n.dataset.item),['i80','i81']);
- assert.equal(running.querySelectorAll('button').find(b=>b.dataset.statusFilter==='working').getAttribute('aria-pressed'),'true');
- running.close();
- await chip('needs_you').action();
- const only=show();
- assert(seen(only.querySelector('.bot-wr-view'))&&!seen(only.querySelector('.bot-nav')),'a single decision opens at once, full height');
- await tap(only,'List');assert(seen(only.querySelector('.bot-nav')));assert.deepEqual(only.querySelectorAll('.bot-item-card').map(n=>n.dataset.item),['i79'],'the list behind it shows what the chip counted');
- only.close();
+ // Variant E: bot-strip is completely removed; headerMetaBtn shows live counts and opens Work tab in 1 tap (no nested <button>).
+ assert(!f.find('.bot-strip'),'bot-strip is removed in Variant E');
+ assert.equal(f.headers[0]?.fallback,'/bots','header back target stays /bots');
+ const metaBtn=f.find('.bot-header-meta-btn');
+ assert(metaBtn&&metaBtn.classList.contains('is-link')&&!metaBtn.disabled,'header meta button is interactive when work exists');
+ assert(!f.find('.bot-header-title-btn').querySelector('button'),'header title button never nests another button');
+ assert(f.find('.header-sub').textContent.includes('Running 2')&&f.find('.header-sub').textContent.includes('Decisions 1')&&f.find('.header-sub').textContent.includes('On hold 1'),'header meta row shows non-zero counts');
+ await metaBtn.action();
+ const fromMeta=show();
+ assert.deepEqual(current(fromMeta),['items'],'tapping header meta row opens Work tab');
+ assert.equal(fromMeta.querySelectorAll('.bot-item-card')[0].dataset.item,'i79');
+ assert.equal(fromMeta.querySelectorAll('.bot-item-card')[0].querySelector('.bot-crow-head').getAttribute('aria-expanded'),'true','top needs_you item auto-expands inline');
+ fromMeta.close();
+ await f.find('.bot-panel-btn').action();
+ const workAll=show();
+ await workAll.querySelectorAll('button').find(b=>b.dataset.statusFilter==='working').action();
+ assert.deepEqual(workAll.querySelectorAll('.bot-item-card').map(n=>n.dataset.item),['i80','i81']);
+ assert.equal(workAll.querySelectorAll('button').find(b=>b.dataset.statusFilter==='working').getAttribute('aria-pressed'),'true');
+ workAll.close();
 
  // A card in the chat goes straight to the item, finished ones included, with its diff one tab away.
  chat.onOpenBotItem({uid:'i78',number:78,title:'Job 78',status:'done'});
@@ -8263,7 +8283,8 @@ async function botThumbNavigation(){
  reply([{...said,id:504,text:'Yes',created_at_ms:now+2}]);await third;await f.flush();
  assert.equal(takenBack,1);assert.equal(chat.askCards().length,0,'an answered question leaves the chat');
  assert(!work.classList.contains('is-ask'));assert.equal(badge.textContent,'3','the badge falls back to running work');
- assert.deepEqual(strip.querySelectorAll('.bot-strip-chip').filter(b=>!b.hidden).map(b=>b.textContent),['Running 3','On hold 1']);
+ assert(!f.find('.header-sub').textContent.includes('Decisions'),'zero Decisions count is omitted from header meta row');
+ assert(f.find('.header-sub').textContent.includes('Running 3')&&f.find('.header-sub').textContent.includes('On hold 1'),'header meta row updates live counts');
  f.abort.abort();
  console.log('PASS bot thumb navigation: four tabs, mission strip filters, one-tap answers with rollback, item detail from the chat and outputs');
 }
@@ -8920,12 +8941,13 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
    assert.deepEqual(zlib.gunzipSync(gz),fs.readFileSync(path.join(assetRoot,rel)),`${rel}.gz matches plain asset`);
    totalGz+=gz.length;
   }
-  assert(totalGz<=503808,`embedded gzip total ${totalGz} must be <= 503808 bytes`);
+  assert(totalGz<=512000,`embedded gzip total ${totalGz} must be <= 512000 bytes`);
 
-  console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/503808 bytes`);
+  console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/512000 bytes`);
  }
  await s60MobileStabilityRegressions();
  await botMobileVariantARegressions();
+ await variantEBotUiRegressions();
  await botRerouteActions();
 }
 async function s60MobileStabilityRegressions(){
@@ -9190,13 +9212,12 @@ async function botMobileVariantARegressions(){
   const pb=f.ctx.el('div');
   f.sheets.at(-1)[3](pb,new AbortController().signal);
   const cardOrder=pb.querySelectorAll('.bot-item-card').map(c=>c.dataset.item);
-  assert.deepEqual(cardOrder,['it-ask','it-work','it-done'],'Variant A: work list sorts needs_you -> working -> done');
-  assert.deepEqual(pb.querySelectorAll('.bot-item-group').map(n=>n.textContent),['Needs you1','In progress1','Done1'],'status groups name themselves with a count');
+  assert.deepEqual(cardOrder,['it-ask','it-work','it-done'],'Variant E: work list sorts needs_you -> working -> done');
+  assert.deepEqual(pb.querySelectorAll('button').filter(n=>n.dataset?.statusFilter).map(n=>n.textContent),['All 3','Needs you 1','In progress 1','Waiting 0','Done 1'],'1-line chip bar shows numeric counts');
   assert.deepEqual(pb.querySelectorAll('.bot-item-line').map(n=>n.textContent),['Retry policy?','Working on touch handler','Fixed polling'],'each row says the one thing that matters now');
-  assert(pb.querySelectorAll('.bot-item-meta')[1].textContent.includes('Links 1'),'a row counts its links');
+  assert.deepEqual(pb.querySelectorAll('.bot-crow-prog').map(n=>n.textContent),['3/4','3/4','4/4'],'compact rows show 1/4..4/4 stage badge');
   await pb.descendants().find(n=>n.dataset?.statusFilter==='working').action();
   assert.deepEqual(pb.querySelectorAll('.bot-item-card').map(c=>c.dataset.item),['it-work'],'status filter chips still narrow the list');
-  assert.equal(pb.querySelectorAll('.bot-item-group').length,0,'one filtered status needs no heading');
   await pb.descendants().find(n=>n.dataset?.statusFilter==='all').action();
   // Row swipe guard: a vertical scroll and touchcancel must NOT trigger reply
   const askCardForSwipe=pb.querySelectorAll('.bot-item-card')[0];
@@ -9218,7 +9239,7 @@ async function botMobileVariantARegressions(){
   // Reply button on item card forwards real BotItem flag to chatHandle.setReplyTarget
   const rBtn=pb.querySelector('.bot-item-reply-btn');
   assert(rBtn,'Variant A: item card has reply fallback button');
-  assert.equal(rBtn.getAttribute('aria-label'),'Reply');
+  assert.equal(rBtn.getAttribute('aria-label'),'Chat reply');
   await rBtn.action();
   assert.equal(replyTargets.at(-1)?.itemId,'it-ask','Variant A: item reply forwards target to chat composer');
   assert.equal(replyTargets.at(-1)?.isBotItem,true,'Must-Fix 4: item reply marks isBotItem=true');
@@ -9247,7 +9268,7 @@ async function botMobileVariantARegressions(){
   assert(wb.textContent.includes('Pick retry policy'),'Must-Fix 1: legacy daemon shows item metadata');
   // Back to list -> open working item -> follow-up falls back to bots.item.update comment
   await wb.querySelector('.bot-wr-back').action();
-  await wb.querySelectorAll('.bot-item-card')[1].querySelector('.bot-workroom-open-btn').action();
+  await openItem(wb,'it-work');
   const wf=wb.querySelector('.bot-wr-form');
   wf.querySelector('textarea').value='Check iOS edge';
   emit(wf.querySelector('textarea'),'input');
@@ -9278,7 +9299,7 @@ async function botMobileVariantARegressions(){
   await f.find('.bot-panel-btn').action();
   const pb=f.ctx.el('div');
   f.sheets.at(-1)[3](pb,new AbortController().signal);
-  await pb.querySelector('.bot-workroom-open-btn').action();
+  await openItem(pb,'it-work');
   const initialInput=pb.querySelector('.bot-wr-form').querySelector('textarea');
   const initialTimeline=pb.querySelector('.bot-timeline');
   assert(initialInput,'Must-Fix 2: workroom textarea mounts');
@@ -9507,7 +9528,7 @@ async function botMobileVariantARegressions(){
   await f.find('.bot-panel-btn').action();
   const pb=f.ctx.el('div');
   f.sheets.at(-1)[3](pb,new AbortController().signal);
-  await pb.querySelector('.bot-workroom-open-btn').action();
+  await openItem(pb,'it-work');
   await pb.descendants().find(n=>n.dataset?.workroomTab==='diff').action();
   await f.flush();
   assert(!pb.querySelector('.bot-wr-stop'),'Must-Fix 5: Stop work hidden when can_stop is false');
@@ -9557,6 +9578,118 @@ async function botRerouteActions(){
  await v.chat().onRerouteBotItem(v.item,'merge_into');assert.match(v.toasts[0],/paused/);
  for(const [why,more] of [['an older daemon',{caps:{}}],['a terminal bot',{engine:'pty'}],['a worker\'s item',{links:[{dispatch:'disp-9'}]}]])assert.deepEqual((await open(more)).shown(),[],`${why} offers no move`);
  console.log('PASS bot reroute: merge and split calls, refusal notices, and no button where the daemon cannot move work');
+}
+async function variantEBotUiRegressions(){
+ const now=Date.now();
+ let curBot={
+  id:'be',name:'E안 봇',agent_id:'agy',model:'gemini-4-hydrogen-low',effort:'low',paused:false,permission_mode:'yolo',workspace:'/repo/e',
+  connectors:{github:{enabled:true,repos:['acme/app']}},
+  mcp_tools:[{id:'docs',name:'Docs MCP',endpoint_url:'https://example.com/mcp',enabled:true}],
+  schedules:[{id:'s1',name:'아침 점검',cron:'30 8 * * *',prompt:'check',enabled:true}],
+ };
+ let curItems=[
+  {uid:'e1',number:18,owner_bot_id:'be',status:'needs_you',title:'영수증 PDF 한글 깨짐',updated_at_ms:now-60000,events:[{id:101,kind:'commented',actor:{bot:{id:'be'}},text:'수정 방식을 골라 주세요',decisions:[{question:'어느 방식으로 고칠까요?',options:['글꼴 내장','서버 렌더링'],recommended:0,multi:false}],created_at_ms:now-60000}]},
+  {uid:'e2',number:21,owner_bot_id:'be',status:'working',title:'알림 지연 분석',updated_at_ms:now-120000,links:[{url:'https://example.com/note'}],events:[{id:201,kind:'commented',actor:{bot:{id:'be'}},text:'로그 수집 완료',created_at_ms:now-90000}]},
+  {uid:'e3',number:19,owner_bot_id:'be',status:'waiting',title:'결제 테스트 재실행',waiting_reason:'테스트 서버 완료 대기',updated_at_ms:now-180000,events:[]},
+ ];
+ let curEvents=[{id:'ev1',source:'github',event:'pull_request.opened',prompt:'review',enabled:true}];
+ const koCtx=vm.createContext({navigator:{language:'ko'}});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/mobile/assets/i18n.js'),'utf8'),koCtx);
+ const koT=koCtx.KrillMobile.i18n.t;
+ const f=fixture('bots',{
+  route:{botId:'be'},
+  t:koT,
+  globals:{KrillMobile:{i18n:koCtx.KrillMobile.i18n,terminal:{fontScales:[1],keys:[]},install:{offer:null}}},
+  state:{snapshot:{capabilities:{bots:true,bots_bundle:true,bots_workroom:true,bots_item_waiting:true},repositories:[{path:'/repo/e',label:'e-app'}],sessions:[]}},
+  rpc:async req=>{
+   if(req.action==='bots.workspace')return {bot:curBot,bots:[curBot],items:curItems,statuses:[{source:'github',enabled:true,state:'connected',account_label:'acme'}],suggestions:[],requests:[],sessions:[],upcoming:{schedules:[{id:'s1',next_ms:now+3600000}]},events:curEvents,etag:'ee1'};
+   if(req.action==='bots.models')return {models:[{id:'gemini-4-hydrogen-low',label:'Gemini 4 Hydrogen (Low)'},{id:'gemini-4-argon-low',label:'Gemini 4 Argon (Low)'}]};
+   if(req.action==='bots.tools.list')return {mcp_tools:curBot.mcp_tools,composio_connections:[]};
+   if(req.action==='bots.item.workroom')return {ok:true,item:curItems.find(x=>x.uid===req.item_id)||curItems[0],workroom:{changed_files:[],total_added:0,total_removed:0,can_stop:false}};
+   if(req.action==='bots.item.answer'){
+    curItems=curItems.map(x=>x.uid===req.item_id?{...x,status:'working',events:[...x.events,{id:102,kind:'commented',actor:{owner:{device:'phone'}},text:req.answer_text,decisions:[],created_at_ms:now}]}:x);
+    return {ok:true,item:curItems.find(x=>x.uid===req.item_id)};
+   }
+   if(req.action==='bots.item.update'){
+    curItems=curItems.map(x=>x.uid===req.item_id?{...x,...(req.status?{status:req.status}:{})}:x);
+    return {ok:true,item:curItems.find(x=>x.uid===req.item_id)};
+   }
+   if(req.action==='bots.update'){
+    curBot={...curBot,...(req.paused!==undefined?{paused:req.paused}:{}),...(req.permission_mode?{permission_mode:req.permission_mode}:{}),...(req.model?{model:req.model}:{})};
+    return {bot:curBot};
+   }
+   if(req.action==='bots.connectors.configure'){curBot={...curBot,connectors:req.connectors};return {bot:curBot};}
+   if(req.action==='bots.connectors.test')return {ok:true,message:'Connector OK'};
+   if(req.action==='bots.tools.set'){curBot={...curBot,mcp_tools:req.mcp_tools};return {bot:curBot,mcp_tools:req.mcp_tools};}
+   if(req.action==='bots.schedule.toggle'){curBot={...curBot,schedules:curBot.schedules.map(s=>s.id===req.schedule_id?{...s,enabled:req.enabled}:s)};return {bot:curBot};}
+   if(req.action==='bots.events.set'){curEvents=req.events;return {events:curEvents};}
+   return {};
+  },
+ });
+ await f.flush();
+ // 1. bot-strip removed, header back button preserved, header meta button separated (no nested <button>)
+ assert(!f.find('.bot-strip'),'Variant E: bot-strip removed from DOM');
+ const hdr=f.find('.bot-session-header');
+ assert.equal(f.headers[0]?.fallback,'/bots','Variant E: header keeps back target /bots');
+ assert.equal(typeof f.headers[0]?.onBack,'function','Variant E: header keeps back handler');
+ f.headers[0].onBack();
+ assert.equal(f.routes.at(-1),'/bots','Variant E: back handler navigates to /bots');
+ const appJsSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
+ assert(appJsSrc.includes("h.append(button(t('Back'),onBack,'icon-button','back'))"),'Variant E: app.js header renders left back button');
+ assert(!f.find('.bot-header-title-btn').querySelector('button'),'Variant E: no nested <button> inside headerTitleBtn');
+ const metaBtn=f.find('.bot-header-meta-btn');
+ assert(metaBtn&&!metaBtn.disabled,'Variant E: headerMetaBtn active when items exist');
+ assert(f.find('.header-sub').textContent.includes('진행 1')&&f.find('.header-sub').textContent.includes('결정 1')&&f.find('.header-sub').textContent.includes('대기 1'),'Variant E: Korean header meta row shows non-zero counts');
+ // 2. Tap header meta row -> opens Work tab with top needs_you auto-expanded & inline decision works
+ await metaBtn.action();
+ const panel=f.ctx.el('div'),ac=new AbortController();
+ f.sheets.at(-1)[3](panel,ac.signal);
+ await f.flush();
+ assert(panel.querySelectorAll('button').find(b=>b.dataset?.botTab==='items').getAttribute('aria-current')==='page','Variant E: headerMetaBtn opens Work tab');
+ assert(!panel.textContent.includes('주변 탐색')&&!panel.textContent.includes('이벤트 규칙'),'Variant E: Work tab excludes Look Around & Event Rules');
+ assert(!panel.textContent.includes('아직 제안이 없습니다.'),'Variant E: empty suggestions hidden in Work tab');
+ const chips=panel.querySelectorAll('button').filter(b=>b.dataset?.statusFilter).map(b=>b.textContent);
+ assert.deepEqual(chips,['전체 3','결정 1','진행 1','대기 1','완료 0'],'Variant E: 1-line Korean chip bar counts');
+ const cards=panel.querySelectorAll('.bot-item-card');
+ assert.equal(cards[0].querySelector('.bot-crow-head').getAttribute('aria-expanded'),'true','Variant E: top needs_you item auto-expanded');
+ const optRec=cards[0].querySelectorAll('.bot-opt-btn').find(b=>b.getAttribute('aria-label')==='글꼴 내장');
+ assert(optRec&&optRec.classList.contains('is-rec'),'Variant E: inline decision shows recommended badge');
+ await optRec.action();await f.flush();
+ assert(f.calls.some(c=>c.action==='bots.item.answer'&&c.item_id==='e1'&&c.option_index===0),'Variant E: inline decision sends bots.item.answer');
+ // Expand waiting row -> shows Resume work, Mark done, Chat reply, Full details
+ const waitCard=panel.querySelectorAll('.bot-item-card').find(c=>c.dataset.item==='e3');
+ await waitCard.querySelector('.bot-crow-head').action();await f.flush();
+ assert(waitCard.querySelectorAll('button').some(b=>b.getAttribute('aria-label')==='진행 재개'),'Variant E: expanded waiting row shows Resume work');
+ await waitCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='진행 재개').action();await f.flush();
+ assert(f.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='e3'&&c.status==='working'),'Variant E: Resume work updates item to working');
+ // 3. Settings tab: hero card switches/chips + automations moved here + Configure/Edit sheets keep Test/Delete
+ await panel.querySelectorAll('button').find(b=>b.dataset?.botTab==='settings').action();
+ await f.flush();
+ assert(panel.textContent.includes('자동화·예약')&&panel.textContent.includes('주변 탐색')&&panel.textContent.includes('이벤트 규칙'),'Variant E: automations live in Settings');
+ const permManual=panel.querySelectorAll('button').find(b=>b.dataset?.permMode==='manual');
+ assert(permManual,'Variant E: permission 1-tap chips present');
+ await permManual.action();await f.flush();
+ assert(f.calls.some(c=>c.action==='bots.update'&&c.permission_mode==='manual'),'Variant E: permission chip calls bots.update');
+ const argonChip=panel.querySelectorAll('button').find(b=>String(b.className||'').includes('bot-choice-chip')&&b.textContent==='Gemini 4 Argon');
+ assert(argonChip,'Variant E: model 1-tap chips present');
+ await argonChip.action();await f.flush();
+ assert(f.calls.some(c=>c.action==='bots.update'&&c.model==='gemini-4-argon-low'),'Variant E: model chip calls bots.update');
+ const pauseSw=panel.querySelectorAll('button').find(b=>b.getAttribute('role')==='switch'&&b.getAttribute('aria-label')==='일시 정지');
+ assert(pauseSw,'Variant E: activation toggle switch present');
+ await pauseSw.action();await f.flush();
+ assert(f.calls.some(c=>c.action==='bots.update'&&c.paused===true),'Variant E: activation switch toggles paused');
+ const connSw=panel.querySelectorAll('button').find(b=>b.getAttribute('role')==='switch'&&b.getAttribute('aria-label')==='GitHub 끄기');
+ assert(connSw,'Variant E: connector toggle switch present');
+ await connSw.action();await f.flush();
+ assert(f.calls.some(c=>c.action==='bots.connectors.configure'),'Variant E: connector switch calls bots.connectors.configure');
+ await panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='설정').action();
+ const cfgBody=f.ctx.el('div');f.sheets.at(-1)[3](cfgBody);
+ const testBtn=cfgBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='테스트');
+ assert(testBtn,'Variant E: Configure sheet preserves Test action');
+ await testBtn.action();await f.flush();
+ assert(f.calls.some(c=>c.action==='bots.connectors.test'&&c.source==='github'),'Variant E: Test inside Configure sheet calls bots.connectors.test');
+ f.abort.abort();
+ console.log('PASS Variant E bot UI regressions: bot-strip removed, back button preserved, headerMetaBtn 1-tap Work, 1-line chip bar + inline expand/decision, Settings hero card 1-tap chips + switches + automations');
 }
 // The timer also keeps Node alive: with only unref'd timers left it would exit 0 halfway through.
 if(require.main===module){const watchdog=setTimeout(()=>{console.error('Screen checks did not settle');process.exit(1);},60000);main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));}

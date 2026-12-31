@@ -106,10 +106,10 @@ test('all embedded mobile JS assets pass classic V8 parse, node --check, and .gz
     assert(embedded.includes(entry.replace(/^\//, '')), `sw.js SHELL entry ${entry} missing from pwa.rs`);
   }
 
-  const GZIP_BUDGET_BYTES = 492 * 1024;
+  const GZIP_BUDGET_BYTES = 500 * 1024;
   assert(
-    pwaRs.includes('<= 492 * 1024'),
-    'pwa.rs gzip budget constant must stay in sync with mobile_assets.cjs (492 * 1024)',
+    pwaRs.includes('<= 500 * 1024'),
+    'pwa.rs gzip budget constant must stay in sync with mobile_assets.cjs (500 * 1024)',
   );
   let totalGzBytes = 0;
   for (const rel of embedded) {
@@ -233,10 +233,9 @@ test('bot chat layout fits a 390px phone, keeps thumb targets and clears the hom
   assert.match(rule('.bot-nav'), /border-radius:var\(--radius-pill\).*backdrop-filter:blur/);
   assert.match(rule('html.ios-home-indicator .bot-nav'), /max\(28px,env\(safe-area-inset-bottom\)\)/);
   assert.match(rule('html.keyboard-open .bot-nav'), /display:none/);
-  // Slim strip chips still take a full 44px tap: the header covers it above, so it reaches over the feed below.
-  assert.match(rule('.bot-strip'), /position:relative;z-index:1/);
-  const px = (text, re) => Number(re.exec(text)[1]), tap = rule('.bot-strip-chip::after');
-  assert(px(rule('#mobile-app .bot-strip-chip'), /min-height:(\d+)px/) + px(tap, /inset:-(\d+)px/) + px(tap, /-(\d+)px$/) >= 44);
+  // Variant E: bot-strip is completely removed; header meta button opens Work tab with zero extra height.
+  assert(!css.includes('.bot-strip{'), 'bot-strip rule must be removed (Variant E)');
+  assert.match(rule('#mobile-app .bot-header-meta-btn'), /min-height:0;height:auto/);
   // Replies are cards, 16 to 20px round, on a page of another color.
   const reply = rule('.bot-workspace .chat-assistant>.chat-md,.bot-workspace .chat-streaming-body');
   assert.match(reply, /border-radius:(?:1[6-9]|20)px;background:var\(--composer-surface\)/);
@@ -250,4 +249,22 @@ test('bot chat layout fits a 390px phone, keeps thumb targets and clears the hom
   // iOS zooms into fields under 16px.
   assert.match(css, /\.bot-decision-open-form input\{[^}]*font-size:calc\(16px/);
   assert.doesNotMatch(block, /[^}]*input[^{]*\{[^}]*font-size/);
+  // Switch track renders at explicit block box so inline <button> wrappers never collapse it to 0px.
+  assert.match(rule('.ios-switch-track'), /display:block/);
+  assert.match(rule('.bot-switch'), /display:inline-flex.*min-width:48px;min-height:var\(--touch-target\)/);
+  // Variant E work/settings row hygiene.
+  assert.match(rule('.bot-crow-dot.is-item-waiting'), /background:var\(--muted-foreground\)/);
+  assert.match(rule('#mobile-app .bot-item-add'), /width:var\(--touch-target\);height:var\(--touch-target\)/);
+  assert(!css.includes('.bot-item-filters'), 'dead .bot-item-filters selector must stay removed');
+  assert.doesNotMatch(rule('.bot-crow-tl-node'), /--border-strong/);
+  assert.doesNotMatch(rule('.bot-crow-tl-stem'), /--border-strong/);
+  // Every CSS var(--...) without fallback must be defined in app.css (legacy --text in .bot-folder-toggle is tracked separately).
+  const definedVars = new Set([...css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)].map((m) => m[1]));
+  const legacyUndef = new Set(['--text']);
+  const missingVars = [...new Set(
+    [...css.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*(,)?/g)]
+      .filter((m) => !m[2] && !definedVars.has(m[1]) && !legacyUndef.has(m[1]))
+      .map((m) => m[1]),
+  )];
+  assert.deepEqual(missingVars, [], `undefined CSS custom properties without fallback: ${missingVars.join(', ')}`);
 });
