@@ -386,6 +386,7 @@ pub fn strip_launch_preamble_from_prompt(raw: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
+    let cleaned = krill_proto::bots::parse_soul_onboarding_purpose(cleaned).unwrap_or(cleaned);
     let (_, without_images) = crate::agent_history::chat::strip_leading_image_paths(cleaned);
     let final_prompt = without_images.trim();
     (!final_prompt.is_empty()).then(|| final_prompt.to_owned())

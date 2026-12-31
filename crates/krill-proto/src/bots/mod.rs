@@ -48,7 +48,8 @@ pub use package::{
 pub use proposal::{
     BOT_PROPOSAL_PURPOSE_MAX, BotProposal, HANDED_WORKSPACES_MAX, HandedWorkspace,
     bot_made_for_workspaces_kickoff, parse_soul_onboarding_purpose, parse_template_proposal_fields,
-    proposal_identity, proposal_soul, soul_onboarding_kickoff, template_proposal,
+    proposal_identity, proposal_soul, soul_onboarding_kickoff, strip_bot_prompt_wrappers,
+    template_proposal,
 };
 pub use refusal::{BotRefusalCode, BotSessionRefusal, bot_agent_display_name};
 pub use rpc::{

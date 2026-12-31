@@ -5305,7 +5305,12 @@ fn clean_user_or_assistant_text(kind: ChatItemKind, raw: &str) -> String {
             if cleaned.is_empty() || is_injected_user_context(cleaned) {
                 return String::new();
             }
-            return cleaned.to_owned();
+            return krill_proto::bots::parse_soul_onboarding_purpose(cleaned)
+                .unwrap_or(cleaned)
+                .to_owned();
+        }
+        if let Some(purpose) = krill_proto::bots::parse_soul_onboarding_purpose(&stripped) {
+            return purpose.to_owned();
         }
         return stripped;
     }
@@ -9177,5 +9182,42 @@ mod performance_tests {
         assert_eq!(delta_origins, vec![origins2[3].clone()]);
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clean_user_or_assistant_text_unwraps_soul_onboarding_kickoff() {
+        let purpose = "매일 아침 홈택스 매입/매출 요약 보고";
+        let kickoff = krill_proto::bots::soul_onboarding_kickoff("세무비서", purpose);
+        let preamble =
+            "You are 세무비서, a bot that runs in Krill.\n\nExplain a feature when it comes up.";
+        let preamble_and_kickoff = format!("{preamble}\n\n---\n\n{kickoff}");
+        let pasted_after_preamble = format!(
+            "{preamble}\n\n---\n\n<pasted_content id=\"1\">{kickoff}</pasted_content id=\"1\">"
+        );
+
+        assert_eq!(
+            clean_user_or_assistant_text(ChatItemKind::User, &kickoff),
+            purpose
+        );
+        assert_eq!(
+            clean_user_or_assistant_text(ChatItemKind::User, &preamble_and_kickoff),
+            purpose
+        );
+        assert_eq!(
+            clean_user_or_assistant_text(ChatItemKind::User, &pasted_after_preamble),
+            purpose
+        );
+        assert_eq!(
+            clean_user_or_assistant_text(ChatItemKind::User, preamble),
+            ""
+        );
+        assert_eq!(
+            clean_user_or_assistant_text(ChatItemKind::User, "일반 질문"),
+            "일반 질문"
+        );
+        assert_eq!(
+            clean_user_or_assistant_text(ChatItemKind::Assistant, &kickoff),
+            kickoff
+        );
     }
 }

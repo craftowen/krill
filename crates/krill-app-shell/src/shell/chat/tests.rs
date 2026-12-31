@@ -3432,6 +3432,46 @@ fn display_feed_work_run_and_quote_fallback_hide_and_strip_quiet_marker() {
 }
 
 #[test]
+fn bot_chat_display_helpers_unwrap_soul_onboarding_kickoff() {
+    let purpose = "KR PR 리뷰와 테스트 요약 담당";
+    let kickoff = krill_proto::bots::soul_onboarding_kickoff("리뷰봇", purpose);
+    let preamble_and_kickoff = format!(
+        "You are 리뷰봇, a bot that runs in Krill.\n\nExplain a feature when it comes up.\n\n---\n\n{kickoff}"
+    );
+
+    for raw in [&kickoff, &preamble_and_kickoff] {
+        let mut log = SessionChatLog::default();
+        log.append_and_trim(
+            vec![
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: raw.clone(),
+                    ..Default::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::Assistant,
+                    text: "초안을 저장했어요.".into(),
+                    ..Default::default()
+                },
+            ],
+            10,
+        );
+        assert_eq!(log.request_before(1), Some(purpose));
+
+        let user_only = vec![Arc::new(ChatItem {
+            kind: ChatItemKind::User,
+            text: raw.clone(),
+            ..Default::default()
+        })];
+        assert_eq!(
+            super::quote_fallback_text(&user_only).as_deref(),
+            Some(purpose)
+        );
+        assert_eq!(super::view::user_action_raw_text(raw), purpose);
+    }
+}
+
+#[test]
 fn chat_payload_quoting_respects_windows_and_posix_drop_policies() {
     use gpui_component::input::{InlineToken, InputContent};
     use krill_term::paste::{DropPolicy, ShellFamily};

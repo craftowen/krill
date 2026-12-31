@@ -2398,7 +2398,7 @@ fn chat_page_value_for_with_origins(
         let mut decision_notice = None;
         if item.kind == krill_proto::agent_history::ChatItemKind::User {
             if is_bot_session
-                && let Some(stripped) = krill_proto::bots::strip_launch_preamble(&item.text)
+                && let Some(stripped) = krill_proto::bots::strip_bot_prompt_wrappers(&item.text)
             {
                 let cleaned = stripped.trim().to_owned();
                 if cleaned.is_empty() && item.file_path.is_empty() {
@@ -16657,6 +16657,40 @@ value = "{}"
         assert_eq!(items[1]["item_num"], "7");
         assert_eq!(items[1]["title"], "배포 승인");
         assert_eq!(items[1]["text"], "카나리 10%");
+
+        let purpose = "PR 리뷰 및 테스트 실패 요약";
+        let kickoff = krill_proto::bots::soul_onboarding_kickoff("리뷰봇", purpose);
+        let preamble_and_kickoff = format!(
+            "You are 리뷰봇, a bot that runs in Krill.\n\nExplain a feature when it comes up.\n\n---\n\n{kickoff}"
+        );
+        let onboard_snap = ChatPollSnapshot {
+            bound: true,
+            agent: "claude".into(),
+            session_id: "s-onboard".into(),
+            transcript_path: "/tmp/onboard.jsonl".into(),
+            reset: true,
+            next_offset: 20,
+            context_usage: None,
+            items: vec![
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: kickoff,
+                    at: "2026-12-09T10:01:00Z".into(),
+                    ..ChatItem::default()
+                },
+                ChatItem {
+                    kind: ChatItemKind::User,
+                    text: preamble_and_kickoff,
+                    at: "2026-12-09T10:01:01Z".into(),
+                    ..ChatItem::default()
+                },
+            ],
+        };
+        let onboard_page = chat_page_value_for(onboard_snap, 0, true).unwrap();
+        let onboard_items = onboard_page["items"].as_array().unwrap();
+        assert_eq!(onboard_items.len(), 2);
+        assert_eq!(onboard_items[0]["text"], purpose);
+        assert_eq!(onboard_items[1]["text"], purpose);
 
         // H-05: 310 KiB doc (>256 KiB, <1 MiB) marks truncated & readonly_too_large and caps content <= 256 KiB.
         let big = "a".repeat(310_000);

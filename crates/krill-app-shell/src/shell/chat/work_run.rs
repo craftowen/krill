@@ -185,7 +185,7 @@ pub(in crate::shell) fn spoken_item(item: &Arc<ChatItem>) -> Option<Arc<ChatItem
     match item.kind {
         ChatItemKind::User => {
             let pasted = unwrap_claude_pasted_content(&item.text);
-            let item = match krill_proto::bots::strip_launch_preamble(&pasted) {
+            let item = match krill_proto::bots::strip_bot_prompt_wrappers(&pasted) {
                 Some("") => return None,
                 Some(words) => with_text(words.to_owned()),
                 None => match pasted {
@@ -3977,5 +3977,26 @@ mod preview_and_spacing_tests {
             ],
             "P0-2: in-turn item & memory notes must appear before final Assistant and coalesce same-item events"
         );
+    }
+
+    #[test]
+    fn spoken_item_unwraps_soul_onboarding_kickoff() {
+        let purpose = "매일 아침 홈택스 매입/매출 점검";
+        let kickoff = krill_proto::bots::soul_onboarding_kickoff("세무비서", purpose);
+        let preamble_and_kickoff = format!(
+            "You are 세무비서, a bot that runs in Krill.\n\nExplain a feature when it comes up.\n\n---\n\n{kickoff}"
+        );
+        let pasted_kickoff =
+            format!("<pasted_content id=\"1\">{kickoff}</pasted_content id=\"1\">");
+
+        for text in [kickoff, preamble_and_kickoff, pasted_kickoff] {
+            let item = Arc::new(ChatItem {
+                kind: ChatItemKind::User,
+                text,
+                ..Default::default()
+            });
+            let spoken = spoken_item(&item).expect("onboarding item must stay visible");
+            assert_eq!(spoken.text, purpose);
+        }
     }
 }

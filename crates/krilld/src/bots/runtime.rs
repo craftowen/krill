@@ -17,8 +17,8 @@ use krill_proto::agent_history::ChatItemKind;
 use krill_proto::bots::{
     BotConfig, BotEngineMode, BotId, BotRecentChat, BotRpcResponse, BotSessionKind,
     BotSessionLifecycle, BotSessionRefusal, BotSessionSummary, FieldPatch, MemorySnapshot,
-    build_session_preamble, find_bot_template, init_bot_home, parse_soul_onboarding_purpose,
-    session_belongs_to_bot, soul_onboarding_kickoff,
+    build_session_preamble, find_bot_template, init_bot_home, initial_soul_from_description,
+    parse_soul_onboarding_purpose, session_belongs_to_bot, soul_onboarding_kickoff,
 };
 use krill_proto::hook::HookEvent;
 use krill_proto::orchestration::{
@@ -5149,12 +5149,13 @@ impl BotRuntime {
         if let (Some(store), Some(bid)) = (store, bot_id_for_log)
             && let Ok(Some(bot)) = store.get_bot(&bid)
         {
+            let display_prompt = parse_soul_onboarding_purpose(prompt).unwrap_or(prompt);
             chat_log::record_turn_if_non_vault(
                 self.inner.bots_root.as_deref(),
                 &bot.agent_id,
                 session_id,
                 "user",
-                prompt,
+                display_prompt,
                 now_ms(),
             );
         }
@@ -5562,7 +5563,8 @@ impl BotRuntime {
             Ok(stopped) => stopped,
             Err(err) => return (Vec::new(), Err(BotStartError::Other(err.to_string()))),
         };
-        let kickoff_prompt = retry_kickoff_prompt(&bot);
+        let soul_text = store.get_soul(&bot.id).ok();
+        let kickoff_prompt = retry_kickoff_prompt(&bot, soul_text.as_deref());
         let started = self.start_bot_session(
             registry,
             store,
@@ -8882,15 +8884,28 @@ pub fn extract_final_reply(
     (pty_tail, next_offset)
 }
 
-fn retry_kickoff_prompt(bot: &BotConfig) -> String {
+fn is_initial_description_soul(bot: &BotConfig, soul_text: Option<&str>) -> bool {
+    let desc = bot.description.trim();
+    if desc.is_empty() {
+        return false;
+    }
+    let Some(soul) = soul_text else {
+        return false;
+    };
+    let actual = soul.replace("\r\n", "\n");
+    let expected = initial_soul_from_description(&bot.name, desc);
+    actual.trim() == expected.trim()
+}
+
+fn retry_kickoff_prompt(bot: &BotConfig, soul_text: Option<&str>) -> String {
     bot.template_id
         .as_deref()
         .and_then(find_bot_template)
         .map(|t| t.first_chat.to_owned())
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
-            let desc = bot.description.trim();
-            (!desc.is_empty()).then(|| soul_onboarding_kickoff(&bot.name, desc))
+            is_initial_description_soul(bot, soul_text)
+                .then(|| soul_onboarding_kickoff(&bot.name, bot.description.trim()))
         })
         .unwrap_or_else(|| {
             format!(
@@ -16452,16 +16467,62 @@ mod tests {
     }
 
     #[test]
-    fn retry_kickoff_prompt_prefers_template_then_description_onboarding() {
+    fn retry_kickoff_prompt_prefers_template_then_initial_draft_only() {
         let mut plain =
             BotConfig::new(BotId::new("bot-plain").unwrap(), "Plain", "claude", 1).unwrap();
-        assert!(retry_kickoff_prompt(&plain).contains("Introduce yourself concisely"));
+        assert!(retry_kickoff_prompt(&plain, None).contains("Introduce yourself concisely"));
 
-        plain.description = "KR PR 리뷰와 테스트 요약 담당".to_owned();
-        let onboard = retry_kickoff_prompt(&plain);
+        let desc = "KR PR 리뷰와 테스트 요약 담당";
+        plain.description = desc.to_owned();
+        let initial_soul = initial_soul_from_description(&plain.name, desc);
+        let onboard = retry_kickoff_prompt(&plain, Some(&initial_soul));
         assert_eq!(
             krill_proto::bots::parse_soul_onboarding_purpose(&onboard),
-            Some("KR PR 리뷰와 테스트 요약 담당")
+            Some(desc)
+        );
+        let crlf_initial = initial_soul.replace('\n', "\r\n");
+        assert_eq!(
+            krill_proto::bots::parse_soul_onboarding_purpose(&retry_kickoff_prompt(
+                &plain,
+                Some(&crlf_initial),
+            )),
+            Some(desc)
+        );
+
+        // Missing SOUL.md must not trigger an onboarding overwrite.
+        assert!(retry_kickoff_prompt(&plain, None).contains("Introduce yourself concisely"));
+
+        // Proposal bots (template_id = None, structured SOUL.md with `## How I work`) must keep
+        // their structured soul instead of being overwritten by initial onboarding kickoff.
+        let proposal = krill_proto::bots::BotProposal {
+            name: plain.name.clone(),
+            purpose: desc.to_owned(),
+            watches: Some("open pull requests".to_owned()),
+            does: Some("summarizes failures".to_owned()),
+            reports: Some("in Krill home chat".to_owned()),
+            template_id: None,
+            ..Default::default()
+        };
+        let structured_soul = krill_proto::bots::proposal_soul(&plain.name, &proposal);
+        assert!(structured_soul.contains("## How I work"));
+        let proposal_retry = retry_kickoff_prompt(&plain, Some(&structured_soul));
+        assert!(
+            proposal_retry.contains("Introduce yourself concisely"),
+            "proposal bot must not get onboarding kickoff: {proposal_retry}"
+        );
+        assert_eq!(
+            krill_proto::bots::parse_soul_onboarding_purpose(&proposal_retry),
+            None
+        );
+
+        // Already-edited SOUL.md must also skip initial onboarding kickoff.
+        let edited_soul = format!(
+            "# {}\n\n{desc}\n\n## How I work\n\n- Custom rule\n",
+            plain.name
+        );
+        assert!(
+            retry_kickoff_prompt(&plain, Some(&edited_soul))
+                .contains("Introduce yourself concisely")
         );
 
         let tpl = krill_proto::bots::find_bot_template("pr-review").unwrap();
@@ -16469,6 +16530,78 @@ mod tests {
             BotConfig::new(BotId::new("bot-tpl").unwrap(), "Reviewer", "claude", 2).unwrap();
         templated.template_id = Some(tpl.id.to_owned());
         templated.description = "custom desc".to_owned();
-        assert_eq!(retry_kickoff_prompt(&templated), tpl.first_chat);
+        assert_eq!(
+            retry_kickoff_prompt(&templated, Some(&initial_soul)),
+            tpl.first_chat
+        );
+    }
+
+    #[test]
+    fn on_owner_prompt_submitted_logs_parsed_soul_onboarding_purpose() {
+        let dir =
+            std::env::temp_dir().join(format!("krill-bot-onboarding-log-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let bots_root = dir.join("bots");
+        let store = BotStore::new(bots_root.clone());
+        let bot = store
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "로그봇".to_owned(),
+                    agent_id: "grok".to_owned(),
+                    description: "테스트 요약 담당".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                100,
+            )
+            .unwrap();
+        let rt = BotRuntime::with_root(bots_root);
+        let sid = SessionId(77);
+        lock(&rt.inner.sessions).insert(
+            sid,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 0,
+                label: bot.name.clone(),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 100,
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+
+        let purpose = "테스트 실패 원인과 재현 명령 요약";
+        let kickoff = soul_onboarding_kickoff(&bot.name, purpose);
+        rt.on_owner_prompt_submitted_with_store(Some(&store), sid, &kickoff);
+
+        let log_file = chat_log::log_path(&dir, sid);
+        let log_text = fs::read_to_string(&log_file).expect("non-vault user turn logged");
+        assert!(log_text.contains(purpose), "{log_text}");
+        assert!(
+            !log_text.contains("Instructions:"),
+            "internal onboarding instructions must not leak into chat_log: {log_text}"
+        );
+        assert!(
+            !log_text.contains("explicit owner request"),
+            "internal onboarding instructions must not leak into chat_log: {log_text}"
+        );
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

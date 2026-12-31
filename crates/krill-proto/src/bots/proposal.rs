@@ -247,6 +247,23 @@ pub fn parse_soul_onboarding_purpose(prompt: &str) -> Option<&str> {
     (!purpose.is_empty()).then_some(purpose)
 }
 
+/// Strips any bot launch preamble / injected recent-chats block and unwraps an internal
+/// [`soul_onboarding_kickoff`] prompt down to the owner's description text.
+///
+/// Returns `Some("")` when the input contained only injected preamble/context, or `None` when
+/// neither wrapper matched. Leaves [`crate::bots::strip_launch_preamble`]'s contract unchanged.
+#[must_use]
+pub fn strip_bot_prompt_wrappers(text: &str) -> Option<&str> {
+    if let Some(after_preamble) = crate::bots::strip_launch_preamble(text) {
+        let trimmed = after_preamble.trim();
+        if trimmed.is_empty() {
+            return Some("");
+        }
+        return Some(parse_soul_onboarding_purpose(trimmed).unwrap_or(after_preamble));
+    }
+    parse_soul_onboarding_purpose(text)
+}
+
 /// First-turn handoff addendum when a proposed bot is created to take over existing workspaces.
 #[must_use]
 pub fn bot_made_for_workspaces_kickoff(workspaces: &[HandedWorkspace]) -> Option<String> {
@@ -377,6 +394,33 @@ mod tests {
             crate::bots::strip_launch_preamble(&kickoff),
             None,
             "onboarding kickoff must not be mistaken for a launch preamble"
+        );
+    }
+
+    #[test]
+    fn strip_bot_prompt_wrappers_handles_preamble_and_kickoff() {
+        let purpose = "매일 아침 PR 요약 보고";
+        let kickoff = soul_onboarding_kickoff("리뷰봇", purpose);
+        let preamble =
+            "You are 리뷰봇, a bot that runs in Krill.\n\nExplain a feature when it comes up.";
+        let preamble_and_kickoff = format!("{preamble}\n\n---\n\n{kickoff}");
+        let preamble_and_normal = format!("{preamble}\n\n---\n\n오늘 배포 상태 알려줘");
+
+        assert_eq!(strip_bot_prompt_wrappers("평범한 질문"), None);
+        assert_eq!(strip_bot_prompt_wrappers(&kickoff), Some(purpose));
+        assert_eq!(
+            strip_bot_prompt_wrappers(&preamble_and_kickoff),
+            Some(purpose)
+        );
+        assert_eq!(
+            strip_bot_prompt_wrappers(&preamble_and_normal),
+            Some("오늘 배포 상태 알려줘")
+        );
+        assert_eq!(strip_bot_prompt_wrappers(preamble), Some(""));
+        assert_eq!(
+            crate::bots::strip_launch_preamble(&kickoff),
+            None,
+            "strip_launch_preamble contract must stay unchanged"
         );
     }
 }
