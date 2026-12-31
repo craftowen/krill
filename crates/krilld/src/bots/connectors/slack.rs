@@ -3451,7 +3451,7 @@ mod tests {
             healthy_uptime: Duration::from_secs(30),
             initial_backoff_ms: 40,
             max_backoff_ms: 200,
-            auth_retry_cooldown: Duration::from_millis(1),
+            auth_retry_cooldown: Duration::ZERO,
         };
         run_slack_loop_with_timings(
             &bot,
@@ -3477,6 +3477,79 @@ mod tests {
         let disp = lock(&bridge.dispatched);
         assert_eq!(disp.len(), 1);
         assert_eq!(disp[0].text, "hello after auth recovery");
+    }
+
+    #[test]
+    fn auth_cache_suppresses_retry_until_cooldown_elapses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let srv = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "expected HTTP auth.test request");
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                let body = if idx == 0 {
+                    r#"{"ok":false,"error":"ratelimited"}"#
+                } else {
+                    r#"{"ok":true,"user_id":"U_BOT","team":"Acme"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let sender = SlackSender::new(
+            &format!("http://{addr}"),
+            Zeroizing::new("xoxb-cooldown".to_owned()),
+        );
+        let cache = Arc::new(Mutex::new(SlackAuthCache {
+            bot_user_id: None,
+            account_label: None,
+            last_attempt: Some(Instant::now()),
+            retry_cooldown: Duration::from_secs(60),
+        }));
+
+        // Inside cooldown window: no HTTP call is issued.
+        assert_eq!(SlackAuthCache::refresh_if_needed(&cache, &sender), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // First real attempt fails and records a fresh timestamp, suppressing immediate retry.
+        lock(&cache).last_attempt = None;
+        assert_eq!(SlackAuthCache::refresh_if_needed(&cache, &sender), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(SlackAuthCache::refresh_if_needed(&cache, &sender), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // After cooldown expires, retry succeeds and caches bot_user_id + account_label.
+        lock(&cache).last_attempt = Instant::now().checked_sub(Duration::from_secs(61));
+        assert_eq!(
+            SlackAuthCache::refresh_if_needed(&cache, &sender).as_deref(),
+            Some("U_BOT")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            SlackAuthCache::account_label(&cache).as_deref(),
+            Some("Acme")
+        );
+
+        // Subsequent call serves cached value without hitting the server again.
+        assert_eq!(
+            SlackAuthCache::refresh_if_needed(&cache, &sender).as_deref(),
+            Some("U_BOT")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        srv.join().unwrap();
     }
 
     #[test]

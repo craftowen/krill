@@ -84,7 +84,8 @@ fn ssh_options_argv_builder_includes_port_key_and_stability_flags() {
 
     let local = Path::new("/tmp/local-fwd.sock");
     let remote = Path::new("/Users/alice/custom/krilld.sock");
-    let tunnel = opts.tunnel_args(local, remote);
+    let default_cfg = Some("user alice\nhostname mac-studio.local\n");
+    let tunnel = opts.tunnel_args_with_config(local, remote, default_cfg);
     assert_eq!(
         tunnel,
         vec![
@@ -122,12 +123,12 @@ fn ssh_options_argv_builder_includes_port_key_and_stability_flags() {
     // `common_args` must stay free of ControlMaster/ControlPath so `bridge.rs` can set its own private ControlMaster.
     assert!(
         !opts
-            .common_args(10)
+            .common_args_with_config(10, default_cfg)
             .iter()
             .any(|arg| arg.starts_with("ControlMaster=") || arg.starts_with("ControlPath="))
     );
 
-    let home_query = opts.remote_home_args();
+    let home_query = opts.remote_home_args_with_config(default_cfg);
     assert_eq!(
         home_query,
         vec![
@@ -152,12 +153,22 @@ fn ssh_options_argv_builder_includes_port_key_and_stability_flags() {
         ]
     );
 
-    let test_argv = opts.test_args();
+    let test_argv = opts.test_args_with_config(default_cfg);
     assert!(test_argv.contains(&"-p".to_owned()));
     assert!(test_argv.contains(&"2222".to_owned()));
     assert!(test_argv.contains(&"-i".to_owned()));
     assert!(test_argv.contains(&"~/.ssh/id_ed25519_work".to_owned()));
     assert!(test_argv.contains(&"BatchMode=yes".to_owned()));
+
+    // Fail-closed: when effective SSH config is unavailable (`ssh -G` failed/timed out),
+    // `StrictHostKeyChecking=accept-new` must be omitted so user config is never overridden.
+    let accept_new = "StrictHostKeyChecking=accept-new".to_owned();
+    let tunnel_no_cfg = opts.tunnel_args_with_config(local, remote, None);
+    assert!(!tunnel_no_cfg.contains(&accept_new));
+    assert!(tunnel_no_cfg.contains(&"BatchMode=yes".to_owned()));
+    let home_no_cfg = opts.remote_home_args_with_config(None);
+    assert!(!home_no_cfg.contains(&accept_new));
+    assert!(home_no_cfg.contains(&"BatchMode=yes".to_owned()));
 
     let connect_argv = opts.connect_args();
     assert_eq!(connect_argv.first().map(String::as_str), Some("-t"));

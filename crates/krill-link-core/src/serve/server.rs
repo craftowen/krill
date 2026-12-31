@@ -107,6 +107,27 @@ pub fn raise_nofile_limit() {
 
 /// 설정과 신원에 맞춰 `iroh::Endpoint`를 생성·바인드한다.
 ///
+/// preferred port 재바인드 시 직전 `ep.close().await`의 소켓 해제 지연을 흡수할 짧은 대기 간격.
+const PREFERRED_PORT_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(120),
+];
+
+fn is_addr_in_use(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::AddrInUse
+        {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
 /// - `is_server = true`일 때는 `link/config.toml`의 `bind_port` 또는 이전에 바인드했던 `link/serve.port`를
 ///   우선 재사용해, `serve`가 재시작돼도 로컬/LAN 직접 주소(`ip:port`)가 바뀌지 않게 한다.
 /// - `known_peer`가 주어지면 `MemoryLookup`에 등록해 같은 LAN 내 직접 주소를 즉시 찾게 한다(요구사항 6).
@@ -137,21 +158,34 @@ pub(crate) async fn build_iroh_endpoint(
         None
     };
 
-    if let Some(port) = preferred_port.filter(|&p| p > 0)
-        && let Ok(ep) = bind_endpoint_once(
-            identity,
-            &cfg.relay,
-            relay_mode.clone(),
-            &transport_cfg,
-            Some(port),
-            known_peer,
-        )
-        .await
-    {
-        if is_server {
-            save_bound_serve_port(state_dir, &ep.addr());
+    if let Some(port) = preferred_port.filter(|&p| p > 0) {
+        let mut delays = PREFERRED_PORT_RETRY_DELAYS.iter().copied();
+        loop {
+            match bind_endpoint_once(
+                identity,
+                &cfg.relay,
+                relay_mode.clone(),
+                &transport_cfg,
+                Some(port),
+                known_peer,
+            )
+            .await
+            {
+                Ok(ep) => {
+                    if is_server {
+                        save_bound_serve_port(state_dir, &ep.addr());
+                    }
+                    return Ok(ep);
+                }
+                Err((_err, true)) => {
+                    let Some(delay) = delays.next() else {
+                        break;
+                    };
+                    tokio::time::sleep(delay).await;
+                }
+                Err(_) => break,
+            }
         }
-        return Ok(ep);
     }
 
     let ep = bind_endpoint_once(
@@ -162,7 +196,8 @@ pub(crate) async fn build_iroh_endpoint(
         None,
         known_peer,
     )
-    .await?;
+    .await
+    .map_err(|(err, _)| err)?;
     if is_server {
         save_bound_serve_port(state_dir, &ep.addr());
     }
@@ -176,7 +211,7 @@ async fn bind_endpoint_once(
     transport_cfg: &QuicTransportConfig,
     fixed_port: Option<u16>,
     known_peer: Option<&EndpointAddr>,
-) -> Result<Endpoint, Error> {
+) -> Result<Endpoint, (Error, bool)> {
     let mut builder = match relay_setting {
         RelaySetting::N0 => Endpoint::builder(presets::N0),
         RelaySetting::Custom(_) | RelaySetting::Off => Endpoint::builder(presets::Minimal),
@@ -199,15 +234,28 @@ async fn bind_endpoint_once(
         builder = builder
             .clear_ip_transports()
             .bind_addr(("0.0.0.0", port))
-            .map_err(|e| Error::Transport(format!("invalid ipv4 bind addr: {e}")))?
+            .map_err(|e| {
+                (
+                    Error::Transport(format!("invalid ipv4 bind addr: {e}")),
+                    false,
+                )
+            })?
             .bind_addr_with_opts(("::", port), BindOpts::default().set_is_required(false))
-            .map_err(|e| Error::Transport(format!("invalid ipv6 bind addr: {e}")))?;
+            .map_err(|e| {
+                (
+                    Error::Transport(format!("invalid ipv6 bind addr: {e}")),
+                    false,
+                )
+            })?;
     }
 
-    builder
-        .bind()
-        .await
-        .map_err(|e| Error::Transport(format!("iroh endpoint bind failed: {e}")))
+    builder.bind().await.map_err(|e| {
+        let retryable = is_addr_in_use(&e);
+        (
+            Error::Transport(format!("iroh endpoint bind failed: {e}")),
+            retryable,
+        )
+    })
 }
 
 fn read_saved_serve_port(state_dir: &Path) -> Option<u16> {
@@ -216,7 +264,13 @@ fn read_saved_serve_port(state_dir: &Path) -> Option<u16> {
 }
 
 fn save_bound_serve_port(state_dir: &Path, addr: &EndpointAddr) {
-    if let Some(sock) = addr.ip_addrs().next() {
+    // Prefer the IPv4 bound port because `bind_endpoint_once` requires `0.0.0.0:<port>`
+    // and only binds `[::]:<port>` optionally when reusing a saved port.
+    let preferred = addr
+        .ip_addrs()
+        .find(|sock| sock.is_ipv4())
+        .or_else(|| addr.ip_addrs().next());
+    if let Some(sock) = preferred {
         let port = sock.port();
         if port > 0 {
             write_atomic_0600(

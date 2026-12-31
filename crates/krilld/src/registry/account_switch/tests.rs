@@ -534,6 +534,30 @@ fn completion_snapshot_waits_for_durable_handoff_and_failed_writes_restore_pendi
 
 #[expect(
     clippy::unwrap_used,
+    reason = "test teardown must fail if background writers still hold files in root"
+)]
+fn teardown_kept(reg: Arc<Registry>, processes: impl IntoIterator<Item = UnixStream>, root: &Path) {
+    let taps: Vec<_> = lock(&reg.state)
+        .sessions
+        .values()
+        .map(|entry| entry.session.tap())
+        .collect();
+    // Close the simulated PTY child ends first so background reader/recorder threads
+    // drain to EOF and release `root` before we delete it.
+    drop(processes);
+    for tap in taps {
+        let pulse = tap.wait_timeout(Duration::from_secs(5), |p| p.closed);
+        assert!(
+            pulse.closed,
+            "kept fixture session reader did not stop before teardown"
+        );
+    }
+    drop(reg);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[expect(
+    clippy::unwrap_used,
     reason = "test fixture setup requires valid local sockets and files"
 )]
 pub(super) fn kept_fixture(root: &Path, id: SessionId) -> (Arc<Registry>, UnixStream) {
@@ -578,7 +602,7 @@ fn recovery_keeps_only_remaining_unconfirmed_replacement_without_publishing_comp
             root.join(PREPARED_FILE)
         };
         fs::remove_dir_all(&root).ok();
-        let (reg, _process) = kept_fixture(&root, SessionId(8));
+        let (reg, process) = kept_fixture(&root, SessionId(8));
         let launch = AgentLaunch {
             profile: "codex".into(),
             permission: Permission::Yolo,
@@ -631,8 +655,7 @@ fn recovery_keeps_only_remaining_unconfirmed_replacement_without_publishing_comp
             };
         }
         assert!(!lock(&reg.state).closing.contains(&SessionId(8)));
-        drop(reg);
-        fs::remove_dir_all(root).unwrap();
+        teardown_kept(reg, [process], &root);
     }
 }
 
@@ -643,7 +666,7 @@ fn explicit_cancel_accepts_pending_or_failed_live_original_and_preserves_untrack
     let root = Path::new("/tmp").join(format!("kas-cancel-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let session = SessionId(7);
-    let (reg, _process) = kept_fixture(&root, session);
+    let (reg, process) = kept_fixture(&root, session);
     // No recorded account is required: the explicit user choice names the original PTY.
     let handoff = SessionHandoff {
         from: session,
@@ -693,8 +716,7 @@ fn explicit_cancel_accepts_pending_or_failed_live_original_and_preserves_untrack
     assert!(load(Some(&root)).is_empty());
     assert!(lock(&reg.account_handoffs).is_empty());
     assert!(!lock(&reg.state).closing.contains(&session));
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, [process], &root);
 }
 
 #[test]
@@ -2411,7 +2433,7 @@ fn later_selection_preserves_the_durable_alias_while_original_binding_retires() 
         .id
         .clone();
     let session = SessionId(7);
-    let (reg, _original) = kept_fixture(&state, session);
+    let (reg, original) = kept_fixture(&state, session);
     reg.agents
         .remember_session(
             session,
@@ -2449,8 +2471,7 @@ fn later_selection_preserves_the_durable_alias_while_original_binding_retires() 
     );
     assert!(!lock(&reg.state).closing.contains(&session));
     drop(retiring);
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, [original], &root);
 }
 
 #[test]
@@ -2541,8 +2562,7 @@ fn stale_provider_handoff_is_cancelled_and_rejected_before_reading_transcripts()
             .unwrap()
             .all(|entry| entry.unwrap().file_name() == "auth.json")
     );
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, [original], &root);
 }
 
 #[expect(clippy::unwrap_used, reason = "deterministic account fixture setup")]
@@ -2649,7 +2669,7 @@ fn session_switch_validates_exact_target_preserves_default_and_recovers_exact_sc
         .unwrap()
         .id
         .clone();
-    let (reg, _processes) = kept_sessions_fixture(&state, &[SessionId(7), SessionId(8)]);
+    let (reg, processes) = kept_sessions_fixture(&state, &[SessionId(7), SessionId(8)]);
     for session in [SessionId(7), SessionId(8)] {
         reg.agents
             .remember_session(
@@ -2810,8 +2830,7 @@ fn session_switch_validates_exact_target_preserves_default_and_recovers_exact_sc
         lock(&reg.account_work.pending)
             .contains_key(&SwitchScope::Session(SessionId(8), ProviderKind::Codex))
     );
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, processes, &root);
 }
 
 #[test]
@@ -2895,7 +2914,7 @@ fn check_retirement_transfer(selection: TransferSelection, during_refresh: bool)
             let running = ids.next().unwrap();
             let stale = ids.next().unwrap();
             let newest = ids.next().unwrap();
-            let (reg, _processes) = kept_sessions_fixture(&state, &[SessionId(7), SessionId(8)]);
+            let (reg, processes) = kept_sessions_fixture(&state, &[SessionId(7), SessionId(8)]);
             reg.agents
                 .remember_session(
                     SessionId(8),
@@ -2997,8 +3016,7 @@ fn check_retirement_transfer(selection: TransferSelection, during_refresh: bool)
                 assert_eq!(fs::read(state.join(FILE)).unwrap(), saved_before);
             }
             drop(retirement);
-            drop(reg);
-            fs::remove_dir_all(root).unwrap();
+            teardown_kept(reg, processes, &root);
         }
     }
 }
@@ -3188,7 +3206,7 @@ fn replacement_cleanup_failure_or_done_without_exit_retains_journal_and_fences_r
 fn failed_kept_engine_start_is_not_evidence_that_a_replacement_process_ended() {
     let root = Path::new("/tmp").join(format!("kas-kept-unknown-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
-    let (reg, _process) = kept_fixture(&root, SessionId(7));
+    let (reg, process) = kept_fixture(&root, SessionId(7));
     lock(&reg.state).unregistered_kept.insert(SessionId(8));
     let path = replacement_journal(&root, SessionId(8));
     let raw = serde_json::to_vec(&Prepared {
@@ -3205,8 +3223,7 @@ fn failed_kept_engine_start_is_not_evidence_that_a_replacement_process_ended() {
         reg.ensure_no_unresolved_account_replacement(SessionId(7))
             .is_err()
     );
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, [process], &root);
 }
 
 // A registry without its own state folder must not overwrite or obey the recovery records of the
@@ -3546,7 +3563,7 @@ fn live_retained_replacement_clears_on_interactive_selection_replacement_close_o
 fn retained_replacement_disposition_unlinks_journal_only_when_persisted_without_stopping_session() {
     let root = std::env::temp_dir().join(format!("kas-retained-disp-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
-    let (reg, _process) = kept_fixture(&root, SessionId(8));
+    let (reg, process) = kept_fixture(&root, SessionId(8));
     let journal = replacement_journal(&root, SessionId(8));
     accounts::write_atomic_0600(&journal, b"fixture").unwrap();
 
@@ -3576,8 +3593,7 @@ fn retained_replacement_disposition_unlinks_journal_only_when_persisted_without_
     assert!(lock(&reg.state).sessions.contains_key(&SessionId(8)));
     assert!(!lock(&reg.state).closing.contains(&SessionId(8)));
 
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, [process], &root);
 }
 
 #[test]
@@ -3785,7 +3801,7 @@ fn rate_limit_hook_marks_session_and_account_without_auto_switching() {
         .id
         .clone();
 
-    let (reg, _processes) = kept_sessions_fixture(&state, &[SessionId(101)]);
+    let (reg, processes) = kept_sessions_fixture(&state, &[SessionId(101)]);
     let event = HookEvent {
         id: EventId {
             pid: 100,
@@ -3824,8 +3840,7 @@ fn rate_limit_hook_marks_session_and_account_without_auto_switching() {
     );
 
     accounts::clear_rate_limited(ProviderKind::Claude, "claude-host");
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, processes, &root);
 }
 
 #[test]
@@ -3854,7 +3869,7 @@ fn deferred_session_not_before_is_not_dispatched_early_by_provider_scope() {
         .id
         .clone();
 
-    let (reg, _processes) = kept_sessions_fixture(&state, &[SessionId(201)]);
+    let (reg, processes) = kept_sessions_fixture(&state, &[SessionId(201)]);
     reg.agents
         .remember_session(
             SessionId(201),
@@ -3908,8 +3923,7 @@ fn deferred_session_not_before_is_not_dispatched_early_by_provider_scope() {
         !lock(&reg.account_work.pending).contains_key(&SwitchScope::Provider(ProviderKind::Codex))
     );
 
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, processes, &root);
 }
 
 #[test]
@@ -3938,7 +3952,7 @@ fn superseded_handoff_failure_does_not_overwrite_newer_pending_selection() {
         .id
         .clone();
 
-    let (reg, _processes) = kept_sessions_fixture(&state, &[SessionId(202)]);
+    let (reg, processes) = kept_sessions_fixture(&state, &[SessionId(202)]);
     reg.agents
         .remember_session(
             SessionId(202),
@@ -3990,8 +4004,7 @@ fn superseded_handoff_failure_does_not_overwrite_newer_pending_selection() {
         Some(newer_id.as_str())
     );
 
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, processes, &root);
 }
 
 #[test]
@@ -4056,7 +4069,7 @@ fn running_account_resolves_isolated_claude_session_id_without_transcript_path()
         .id
         .clone();
 
-    let (reg, _processes) = kept_sessions_fixture(&state, &[SessionId(203), SessionId(204)]);
+    let (reg, processes) = kept_sessions_fixture(&state, &[SessionId(203), SessionId(204)]);
     reg.agents
         .remember_session(
             SessionId(203),
@@ -4093,8 +4106,7 @@ fn running_account_resolves_isolated_claude_session_id_without_transcript_path()
         "claude-host"
     );
 
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, processes, &root);
 }
 
 #[test]
@@ -4135,7 +4147,7 @@ fn switch_control_inspects_switches_only_the_default_and_hands_off_selected_sess
     }
     let [(a, a_dir), (b, b_dir), (c, c_dir)] = ids.try_into().unwrap();
     let sessions: Vec<_> = (1..=9).map(SessionId).collect();
-    let (reg, _processes) = kept_sessions_fixture(&state, &sessions);
+    let (reg, processes) = kept_sessions_fixture(&state, &sessions);
     let launch = |session: u64, conversation: Option<&str>, id: &str, dir: &Path| {
         reg.agents
             .remember_session(
@@ -4340,8 +4352,7 @@ fn switch_control_inspects_switches_only_the_default_and_hands_off_selected_sess
             Err(expected)
         );
     }
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, processes, &root);
 }
 
 #[test]
@@ -4374,7 +4385,7 @@ fn automatic_switch_does_not_treat_rewritten_old_unbound_session_as_recently_lau
         .id
         .clone();
     let session = SessionId(39375);
-    let (reg, _original) = kept_fixture(&state, session);
+    let (reg, original) = kept_fixture(&state, session);
     reg.agents
         .remember_session(
             session,
@@ -4404,8 +4415,7 @@ fn automatic_switch_does_not_treat_rewritten_old_unbound_session_as_recently_lau
         !lock(&reg.account_handoffs).contains_key(&session),
         "old unbound session must not be enqueued as recently_launched after metadata rewrite"
     );
-    drop(reg);
-    fs::remove_dir_all(root).unwrap();
+    teardown_kept(reg, [original], &root);
 }
 
 #[test]
@@ -5199,7 +5209,7 @@ fn preparation_ebusy_retries_are_bounded_with_backoff_and_explicit_cancel_aborts
         .id
         .clone();
 
-    let (reg, _procs) = kept_sessions_fixture(&state, &[SessionId(41), SessionId(42)]);
+    let (reg, procs) = kept_sessions_fixture(&state, &[SessionId(41), SessionId(42)]);
     for id in [SessionId(41), SessionId(42)] {
         reg.agents
             .remember_session(
@@ -5313,8 +5323,7 @@ fn preparation_ebusy_retries_are_bounded_with_backoff_and_explicit_cancel_aborts
     assert!(lock(&reg.account_handoffs).get(&SessionId(42)).is_none());
     assert!(lock(&reg.account_work.pending).is_empty());
 
-    drop(reg);
-    fs::remove_dir_all(root).ok();
+    teardown_kept(reg, procs, &root);
 }
 
 #[test]
@@ -5327,7 +5336,7 @@ fn orphaned_pending_handoffs_are_pruned_or_failed_and_never_spin_forever() {
     fs::create_dir_all(&home).unwrap();
 
     // Sessions 61 (ended before worker runs), 62 (live unrecognized shell), 63 (natural exit).
-    let (reg, _procs) =
+    let (reg, procs) =
         kept_sessions_fixture(&state, &[SessionId(61), SessionId(62), SessionId(63)]);
     for sid in [SessionId(61), SessionId(62), SessionId(63)] {
         lock(&reg.account_handoffs).insert(
@@ -5434,8 +5443,7 @@ fn orphaned_pending_handoffs_are_pruned_or_failed_and_never_spin_forever() {
     );
     lock(&reg.account_active_handoffs).remove(&SessionId(61));
 
-    drop(reg);
-    fs::remove_dir_all(root).ok();
+    teardown_kept(reg, procs, &root);
 }
 
 #[test]
