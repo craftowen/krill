@@ -1239,19 +1239,16 @@ async function botsScreens(){
  assert(df.calls.some(c=>c.action==='bots.look_around'&&c.bot_id==='b1'));
  await findInPanel('Pause Nightly triage').action();
  assert(df.calls.some(c=>c.action==='bots.schedule.toggle'&&c.bot_id==='b1'&&c.schedule_id==='nightly'&&c.enabled===false));
- await findInPanel('Edit').action();
+ const autoRows=panelHost.descendants().filter(n=>String(n.className||'').includes('bot-automation-row'));
+ assert(autoRows.length>0,'Settings tab renders schedule automation row');
+ const schedEditBtn=autoRows[0].descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Edit');
+ assert(schedEditBtn,'schedule automation row exposes Edit button');
+ await schedEditBtn.action();
  const schedEditSheet=df.sheets.at(-1);
- if(schedEditSheet[0]==='Edit schedule'){
-  const sb=df.ctx.el('div');schedEditSheet[3](sb);
-  await sb.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now').action();
-  assert(df.calls.some(c=>c.action==='bots.schedule.run'&&c.bot_id==='b1'&&c.schedule_id==='nightly'));
- } else {
-  const autoRows=panelHost.descendants().filter(n=>String(n.className||'').includes('bot-automation-row'));
-  await autoRows[0].descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Edit').action();
-  const sb=df.ctx.el('div');df.sheets.at(-1)[3](sb);
-  await sb.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now').action();
-  assert(df.calls.some(c=>c.action==='bots.schedule.run'&&c.bot_id==='b1'&&c.schedule_id==='nightly'));
- }
+ assert.equal(schedEditSheet[0],'Edit schedule','clicking schedule Edit always opens Edit schedule sheet');
+ const sb=df.ctx.el('div');schedEditSheet[3](sb);
+ await sb.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now').action();
+ assert(df.calls.some(c=>c.action==='bots.schedule.run'&&c.bot_id==='b1'&&c.schedule_id==='nightly'));
  await panelTabs.find(n=>n.dataset.botTab==='settings').action();
  await findInPanel('Agent').action();
  assert.equal(df.sheets.at(-1)[0],'Agent');

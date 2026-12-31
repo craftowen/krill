@@ -249,4 +249,22 @@ test('bot chat layout fits a 390px phone, keeps thumb targets and clears the hom
   // iOS zooms into fields under 16px.
   assert.match(css, /\.bot-decision-open-form input\{[^}]*font-size:calc\(16px/);
   assert.doesNotMatch(block, /[^}]*input[^{]*\{[^}]*font-size/);
+  // Switch track renders at explicit block box so inline <button> wrappers never collapse it to 0px.
+  assert.match(rule('.ios-switch-track'), /display:block/);
+  assert.match(rule('.bot-switch'), /display:inline-flex.*min-width:48px;min-height:var\(--touch-target\)/);
+  // Variant E work/settings row hygiene.
+  assert.match(rule('.bot-crow-dot.is-item-waiting'), /background:var\(--muted-foreground\)/);
+  assert.match(rule('#mobile-app .bot-item-add'), /width:var\(--touch-target\);height:var\(--touch-target\)/);
+  assert(!css.includes('.bot-item-filters'), 'dead .bot-item-filters selector must stay removed');
+  assert.doesNotMatch(rule('.bot-crow-tl-node'), /--border-strong/);
+  assert.doesNotMatch(rule('.bot-crow-tl-stem'), /--border-strong/);
+  // Every CSS var(--...) without fallback must be defined in app.css (legacy --text in .bot-folder-toggle is tracked separately).
+  const definedVars = new Set([...css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)].map((m) => m[1]));
+  const legacyUndef = new Set(['--text']);
+  const missingVars = [...new Set(
+    [...css.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*(,)?/g)]
+      .filter((m) => !m[2] && !definedVars.has(m[1]) && !legacyUndef.has(m[1]))
+      .map((m) => m[1]),
+  )];
+  assert.deepEqual(missingVars, [], `undefined CSS custom properties without fallback: ${missingVars.join(', ')}`);
 });
