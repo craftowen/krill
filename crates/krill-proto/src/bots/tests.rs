@@ -290,6 +290,53 @@ fn init_bot_home_seeds_once_regenerates_managed_files_and_guards_ownership() {
 }
 
 #[test]
+fn init_bot_home_seeds_soul_from_description_and_preserves_starter_fallback() {
+    let root = fresh_temp_dir("home-desc");
+
+    // Non-empty description seeds SOUL.md directly when initial_soul is None.
+    let mut with_desc = sample_bot_config();
+    with_desc.id = BotId::new("bot-desc").unwrap();
+    with_desc.slug = BotSlug::new("desc-bot").unwrap();
+    with_desc.name = "세무비서".to_owned();
+    with_desc.description = "매일 아침 홈택스 매입/매출을 점검하고 요약한다.".to_owned();
+    let desc_home = init_bot_home(&root, &with_desc, None).unwrap();
+    let desc_soul = fs::read_to_string(desc_home.join("SOUL.md")).unwrap();
+    assert_eq!(
+        desc_soul,
+        "# 세무비서\n\n매일 아침 홈택스 매입/매출을 점검하고 요약한다.\n"
+    );
+    assert_eq!(
+        soul_description(&desc_soul).as_deref(),
+        Some("매일 아침 홈택스 매입/매출을 점검하고 요약한다.")
+    );
+
+    // Empty description keeps starter_soul contract.
+    let mut empty_desc = sample_bot_config();
+    empty_desc.id = BotId::new("bot-empty").unwrap();
+    empty_desc.slug = BotSlug::new("empty-bot").unwrap();
+    empty_desc.name = "Blank".to_owned();
+    empty_desc.description = "   ".to_owned();
+    let empty_home = init_bot_home(&root, &empty_desc, None).unwrap();
+    let empty_soul = fs::read_to_string(empty_home.join("SOUL.md")).unwrap();
+    assert_eq!(empty_soul, starter_soul("Blank"));
+    assert_eq!(soul_description(&empty_soul), None);
+
+    // Explicit initial_soul wins over description.
+    let mut explicit = sample_bot_config();
+    explicit.id = BotId::new("bot-explicit").unwrap();
+    explicit.slug = BotSlug::new("explicit-bot").unwrap();
+    explicit.description = "ignored description".to_owned();
+    let explicit_home =
+        init_bot_home(&root, &explicit, Some("# Explicit\n\nFrom template.\n")).unwrap();
+    assert_eq!(
+        fs::read_to_string(explicit_home.join("SOUL.md")).unwrap(),
+        "# Explicit\n\nFrom template.\n"
+    );
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn memory_guard_blocks_silent_deletion_and_supports_explicit_forget_and_append() {
     let base = "# Memory\n\n- 2026-11-18 Repo is craftowen/krill\n- 2026-11-19 Prefer concise diffs · from: Slack, Owen\n";
     let facts = parse_memory_facts(base);

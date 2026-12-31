@@ -205,6 +205,65 @@ pub fn proposal_soul(name: &str, proposal: &BotProposal) -> String {
     out
 }
 
+const SOUL_ONBOARDING_PREFIX: &str =
+    "This is your owner-requested SOUL.md onboarding first turn for \"";
+const SOUL_ONBOARDING_HEADER_END: &str = "\", instead of the usual first-run greeting.";
+const SOUL_ONBOARDING_DESC_MARKER: &str = "\n\nYour owner described you as:\n";
+const SOUL_ONBOARDING_INSTRUCTIONS_MARKER: &str = "\n\nInstructions:\n";
+
+/// First-turn onboarding prompt sent when a new bot is created with an owner-entered description
+/// so it immediately drafts and saves its initial `SOUL.md`, then asks 1-2 short follow-up
+/// questions to refine it.
+#[must_use]
+pub fn soul_onboarding_kickoff(name: &str, purpose: &str) -> String {
+    let clean_name = name.trim();
+    let clean_purpose = purpose.trim().replace("\r\n", "\n");
+    format!(
+        "{SOUL_ONBOARDING_PREFIX}{clean_name}{SOUL_ONBOARDING_HEADER_END}\
+{SOUL_ONBOARDING_DESC_MARKER}{clean_purpose}\
+{SOUL_ONBOARDING_INSTRUCTIONS_MARKER}\
+- Write a concrete initial `SOUL.md` draft immediately based on this description, covering: role and identity, scope/responsibilities, how you work and report, and a `## Never` section for clear boundaries.\n\
+- Save it directly to your own `SOUL.md` file now (this onboarding turn is an explicit owner request to write and update `SOUL.md`).\n\
+- Respond in the same language as your owner's description above.\n\
+- Briefly show the key points you saved to `SOUL.md`, then ask 1-2 short questions to refine what matters most (for example: tone/reporting style, what to check or watch regularly, or hard boundaries), letting your owner know you will update `SOUL.md` as soon as they answer.\n\
+- Keep it concise: no feature tour and no lengthy greeting."
+    )
+}
+
+/// Extracts the owner's description back out of a [`soul_onboarding_kickoff`] prompt so chat UI
+/// bubbles can display the owner's words instead of internal onboarding instructions.
+#[must_use]
+pub fn parse_soul_onboarding_purpose(prompt: &str) -> Option<&str> {
+    let normalized = prompt.trim();
+    if !normalized.starts_with(SOUL_ONBOARDING_PREFIX) {
+        return None;
+    }
+    let header_end = normalized.find(SOUL_ONBOARDING_HEADER_END)?;
+    let after_header = header_end.checked_add(SOUL_ONBOARDING_HEADER_END.len())?;
+    let body = normalized.get(after_header..)?;
+    let rest = body.strip_prefix(SOUL_ONBOARDING_DESC_MARKER)?;
+    let desc_end = rest.rfind(SOUL_ONBOARDING_INSTRUCTIONS_MARKER)?;
+    let purpose = rest.get(..desc_end)?.trim();
+    (!purpose.is_empty()).then_some(purpose)
+}
+
+/// Strips any bot launch preamble / injected recent-chats block and unwraps an internal
+/// [`soul_onboarding_kickoff`] prompt down to the owner's description text.
+///
+/// Returns `Some("")` when the input contained only injected preamble/context, or `None` when
+/// neither wrapper matched. Leaves [`crate::bots::strip_launch_preamble`]'s contract unchanged.
+#[must_use]
+pub fn strip_bot_prompt_wrappers(text: &str) -> Option<&str> {
+    if let Some(after_preamble) = crate::bots::strip_launch_preamble(text) {
+        let trimmed = after_preamble.trim();
+        if trimmed.is_empty() {
+            return Some("");
+        }
+        return Some(parse_soul_onboarding_purpose(trimmed).unwrap_or(after_preamble));
+    }
+    parse_soul_onboarding_purpose(text)
+}
+
 /// First-turn handoff addendum when a proposed bot is created to take over existing workspaces.
 #[must_use]
 pub fn bot_made_for_workspaces_kickoff(workspaces: &[HandedWorkspace]) -> Option<String> {
@@ -302,5 +361,66 @@ mod tests {
         );
         assert!(soul.contains("- Started from the Pull request review template.\n"));
         assert!(soul.contains("## Never\n"));
+    }
+
+    #[test]
+    fn soul_onboarding_kickoff_includes_guidance_and_roundtrips_purpose() {
+        let purpose = "매일 아침 홈택스 매입/매출을 점검하고 요약 보고하는 세무 비서";
+        let kickoff = soul_onboarding_kickoff("세무비서", purpose);
+        assert!(kickoff.contains("세무비서"));
+        assert!(kickoff.contains(purpose));
+        assert!(kickoff.contains("SOUL.md"));
+        assert!(kickoff.contains("## Never"));
+        assert!(kickoff.contains("same language"));
+        assert!(kickoff.contains("1-2 short questions"));
+        assert!(kickoff.contains("no feature tour"));
+        assert!(kickoff.contains("explicit owner request"));
+        assert!(kickoff.contains("instead of the usual first-run greeting"));
+        assert_eq!(parse_soul_onboarding_purpose(&kickoff), Some(purpose));
+
+        let with_marker = "Line 1\n\nInstructions:\nKeep going";
+        let roundtrip = soul_onboarding_kickoff("Helper", with_marker);
+        assert_eq!(parse_soul_onboarding_purpose(&roundtrip), Some(with_marker));
+
+        let crlf = "First line\r\nSecond line";
+        let crlf_kickoff = soul_onboarding_kickoff("Helper", crlf);
+        assert_eq!(
+            parse_soul_onboarding_purpose(&crlf_kickoff),
+            Some("First line\nSecond line")
+        );
+
+        assert_eq!(parse_soul_onboarding_purpose("plain owner message"), None);
+        assert_eq!(
+            crate::bots::strip_launch_preamble(&kickoff),
+            None,
+            "onboarding kickoff must not be mistaken for a launch preamble"
+        );
+    }
+
+    #[test]
+    fn strip_bot_prompt_wrappers_handles_preamble_and_kickoff() {
+        let purpose = "매일 아침 PR 요약 보고";
+        let kickoff = soul_onboarding_kickoff("리뷰봇", purpose);
+        let preamble =
+            "You are 리뷰봇, a bot that runs in Krill.\n\nExplain a feature when it comes up.";
+        let preamble_and_kickoff = format!("{preamble}\n\n---\n\n{kickoff}");
+        let preamble_and_normal = format!("{preamble}\n\n---\n\n오늘 배포 상태 알려줘");
+
+        assert_eq!(strip_bot_prompt_wrappers("평범한 질문"), None);
+        assert_eq!(strip_bot_prompt_wrappers(&kickoff), Some(purpose));
+        assert_eq!(
+            strip_bot_prompt_wrappers(&preamble_and_kickoff),
+            Some(purpose)
+        );
+        assert_eq!(
+            strip_bot_prompt_wrappers(&preamble_and_normal),
+            Some("오늘 배포 상태 알려줘")
+        );
+        assert_eq!(strip_bot_prompt_wrappers(preamble), Some(""));
+        assert_eq!(
+            crate::bots::strip_launch_preamble(&kickoff),
+            None,
+            "strip_launch_preamble contract must stay unchanged"
+        );
     }
 }

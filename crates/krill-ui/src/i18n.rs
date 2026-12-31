@@ -462,6 +462,7 @@ catalog! {
         NB_NAME_LABEL => ("이름", "Name"),
         NB_PURPOSE_LABEL => ("정체성", "Identity"),
         NB_IDENTITY_PLACEHOLDER => ("이 봇이 누구이고 무엇을 하는지", "Who it is and what it does"),
+        NB_IDENTITY_HELP => ("입력한 설명을 바탕으로 생성 직후 봇이 SOUL.md를 함께 정리합니다.", "Your bot uses this to draft and refine its SOUL.md right after creation."),
         NB_CHANGE_PICTURE => ("사진 바꾸기", "Change picture"),
         NB_IMG_SAVED => ("사진이 업데이트됨", "Picture updated"),
         NB_IMG_UNDO => ("되돌리기", "Undo"),

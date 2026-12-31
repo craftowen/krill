@@ -2933,6 +2933,7 @@ fn bot_attention_facts_and_lifecycle_panel_reset_dedup_and_group_rename_rollback
                     bot: Box::new(created_cfg),
                     warning: None,
                     host: HostId::Local,
+                    kickoff: None,
                 },
                 window,
                 cx,
@@ -7031,4 +7032,65 @@ fn many_local_and_remote_bot_rows_keep_natural_height_without_overlap(cx: &mut T
             curr.top()
         );
     }
+}
+
+#[gpui::test]
+fn new_bot_created_event_forwards_onboarding_kickoff_to_start_bot_session(cx: &mut TestAppContext) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotConfig, BotRpcRequest, BotRpcResponse};
+    use std::sync::Mutex;
+
+    let (view, cx) = open(cx, state_path("bots-new-soul-kickoff"));
+    let captured_prompts: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let prompts_ref = Arc::clone(&captured_prompts);
+    let rpc: krill_bots_ui::bots::BotRpcCall = Arc::new(move |req| {
+        let inner = match req {
+            BotRpcRequest::WithCapabilities { request, .. } => request.as_ref(),
+            other => other,
+        };
+        match inner {
+            BotRpcRequest::StartBotSession { bot_id, prompt, .. } => {
+                prompts_ref.lock().unwrap().push(prompt.clone());
+                Ok(BotRpcResponse::SessionStarted {
+                    bot_id: bot_id.clone(),
+                    session_id: SessionId(701),
+                    pid: 11,
+                })
+            }
+            BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(Vec::new())),
+            _ => Ok(BotRpcResponse::Ok),
+        }
+    });
+    let purpose = "매일 아침 홈택스 매입·매출을 점검하고 요약한다";
+    let kickoff = krill_proto::bots::soul_onboarding_kickoff("세무비서", purpose);
+    let mut bot = BotConfig::new(
+        BotId::new("bot-tax").unwrap(),
+        "세무비서",
+        "claude",
+        1_700_000_000_000,
+    )
+    .unwrap();
+    bot.description = purpose.to_owned();
+    let expected_kickoff = kickoff.clone();
+    cx.update(|window, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_rpc_override = Some(rpc);
+            s.on_new_bot_event(
+                &krill_bots_ui::bots::new_bot::Event::Created {
+                    bot: Box::new(bot),
+                    warning: None,
+                    host: HostId::Local,
+                    kickoff: Some(kickoff),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        *captured_prompts.lock().unwrap(),
+        vec![Some(expected_kickoff)],
+        "Event::Created kickoff must flow through open_bot_home_on into StartBotSession.prompt"
+    );
 }

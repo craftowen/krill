@@ -395,7 +395,7 @@ impl SessionChatLog {
             .iter()
             .rev()
             .find(|item| item.kind == ChatItemKind::User)?;
-        let prompt = krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
+        let prompt = krill_proto::bots::strip_bot_prompt_wrappers(&item.text).unwrap_or(&item.text);
         (!work_run::is_context_cleared_marker(prompt)
             && work_run::parse_inbound_notice(prompt).is_none()
             && !bot_rows::is_orchestration_mail_prompt(prompt))
@@ -4466,8 +4466,8 @@ impl Shell {
                     {
                         return None;
                     }
-                    let unwrapped =
-                        krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
+                    let unwrapped = krill_proto::bots::strip_bot_prompt_wrappers(&item.text)
+                        .unwrap_or(&item.text);
                     let (_, stripped) = bot_rows::parse_prompt_sender_tag(unwrapped);
                     let cleaned = krill_term::select::clean_text(stripped);
                     let file_paths: Vec<std::path::PathBuf> = item
@@ -13978,7 +13978,8 @@ fn is_hidden_quiet_assistant_item(item: &ChatItem) -> bool {
 fn quote_fallback_text(items: &[Arc<ChatItem>]) -> Option<String> {
     items.iter().rev().find_map(|item| match item.kind {
         ChatItemKind::User => {
-            let text = krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
+            let text =
+                krill_proto::bots::strip_bot_prompt_wrappers(&item.text).unwrap_or(&item.text);
             (!text.trim().is_empty()).then(|| text.to_owned())
         }
         ChatItemKind::Assistant => {

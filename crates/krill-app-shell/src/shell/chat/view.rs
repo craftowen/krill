@@ -1955,11 +1955,7 @@ impl Shell {
             (item.text.as_str(), false)
         };
         let action_raw_text = if item.kind == ChatItemKind::User {
-            let unwrapped =
-                krill_proto::bots::strip_launch_preamble(&item.text).unwrap_or(&item.text);
-            super::selection_quote::typed_words(
-                super::bot_rows::parse_prompt_sender_tag(unwrapped).1,
-            )
+            user_action_raw_text(&item.text)
         } else if is_reasoning {
             reasoning_display_text
         } else {
@@ -10366,6 +10362,13 @@ pub(super) fn is_exited_banner_home_session(
             .and_then(|b| b.sessions.iter().find(|s| s.session_id == session_id))
             .is_none_or(krill_bots_ui::bots::rpc::is_home_chat_session)
     }
+}
+
+/// Returns the owner's copyable/quotable words for a user chat item after stripping launch
+/// preamble, onboarding kickoff instructions, sender tags, and quote wrappers.
+pub(super) fn user_action_raw_text(text: &str) -> &str {
+    let unwrapped = krill_proto::bots::strip_bot_prompt_wrappers(text).unwrap_or(text);
+    super::selection_quote::typed_words(super::bot_rows::parse_prompt_sender_tag(unwrapped).1)
 }
 
 #[cfg(test)]

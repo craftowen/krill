@@ -501,7 +501,12 @@ impl Shell {
                 self.bot_ui.back_to_templates = false;
                 self.open_settings(krill_app_core::settings::AdminTab::Machines, None, cx);
             }
-            new_bot::Event::Created { bot, warning, host } => {
+            new_bot::Event::Created {
+                bot,
+                warning,
+                host,
+                kickoff,
+            } => {
                 self.bot_ui.new_bot = None;
                 self.bot_ui.back_to_templates = false;
                 if *host != self.launch_host {
@@ -512,9 +517,9 @@ impl Shell {
                 }
                 self.prepare_sidebar_for_bot(host, &bot.id, cx);
                 self.insert_optimistic_bot(host, bot.as_ref());
-                // No kickoff turn: the chat opens empty and the bot first answers its owner's
-                // first message (its instructions ride in the agent's system prompt).
-                self.open_bot_home_on(host, bot.id.clone(), None, cx);
+                // Start SOUL.md onboarding only when the owner typed or edited the description;
+                // blank or unmodified template creations open empty with kickoff=None.
+                self.open_bot_home_on(host, bot.id.clone(), kickoff.clone(), cx);
                 // S-05: If `start_bot_session_in_on` is already in flight, let its post-start
                 // refresh update the sidebar so a competing pre-start fetch cannot wipe bindings.
                 if !self

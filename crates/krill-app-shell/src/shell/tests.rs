@@ -7757,6 +7757,7 @@ fn a_bot_made_on_another_computer_runs_there(cx: &mut TestAppContext) {
                     bot: Box::new(bot),
                     warning: None,
                     host: studio.clone(),
+                    kickoff: None,
                 },
                 window,
                 cx,
