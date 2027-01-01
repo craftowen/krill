@@ -424,6 +424,7 @@ fn account_login_and_status_badges_are_visible_without_launching_cli(cx: &mut Te
     vcx.run_until_parked();
     view.update(vcx, |v, cx| {
         v.tab = AdminTab::Accounts;
+        v.accounts_expanded.insert(ProviderKind::Claude);
         v.accounts_snapshot.accounts = vec![AccountInfo {
             id: "claude-login-test".into(),
             provider: ProviderKind::Claude,
@@ -1610,7 +1611,11 @@ fn accounts_tab_puts_add_button_above_cards_and_host_default_first(cx: &mut Test
     let tab = bounds(vcx, "admin-tab-accounts");
     vcx.simulate_click(tab.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
-    // OWE-708: 추가한 계정이 없으면 점선 빈 상태 안내가 보인다.
+    // 아코디언 기본 상태에서는 공급자 행을 펼쳐야 빈 상태 안내가 보인다.
+    assert!(vcx.debug_bounds("admin-accounts-empty-claude").is_none());
+    let claude_header = bounds(vcx, "admin-accounts-subheader-claude");
+    vcx.simulate_click(claude_header.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
     assert!(vcx.debug_bounds("admin-accounts-empty-claude").is_some());
     vcx.update(|_, cx| {
         assert_eq!(view.read(cx).tab, AdminTab::Accounts);
@@ -1632,6 +1637,10 @@ fn accounts_tab_puts_add_button_above_cards_and_host_default_first(cx: &mut Test
             .is_none()
     );
     assert!(vcx.debug_bounds("admin-accounts-empty-claude").is_none());
+    assert!(vcx.debug_bounds("admin-accounts-empty-codex").is_none());
+    let codex_header = bounds(vcx, "admin-accounts-subheader-codex");
+    vcx.simulate_click(codex_header.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
     assert!(vcx.debug_bounds("admin-accounts-empty-codex").is_some());
     let add = bounds(vcx, "admin-add-account-claude");
     let host = bounds(vcx, "admin-account-row-claude-host");
@@ -1668,6 +1677,7 @@ fn orca_accounts_are_hidden_and_offline_view_is_read_only(cx: &mut TestAppContex
     };
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| {
+            v.accounts_expanded.insert(ProviderKind::Claude);
             v.accounts_snapshot.accounts.push(orca.clone());
             v.accounts_offline = true;
             cx.notify();
@@ -2887,6 +2897,7 @@ fn exercise_account_rule_transport(cx: &mut TestAppContext, timeout: bool) {
     let reply = std::sync::Arc::new(std::sync::Mutex::new(RuleTransportReply::default()));
     vcx.update(|_, cx| {
         view.update(cx, |v, cx| {
+            v.accounts_expanded.insert(ProviderKind::Claude);
             v.account_error = Some("old error".into());
             v.spawn_account_rule_request(fake_rule_transport(reply.clone()), cx);
             assert!(v.account_rule_pending);
@@ -4633,6 +4644,7 @@ fn login_pending_waiting_cancel_and_outcome(cx: &mut TestAppContext) {
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.tab = AdminTab::Accounts;
+                v.accounts_expanded.insert(ProviderKind::Claude);
                 v.accounts_snapshot.accounts = vec![AccountInfo {
                     id: "claude-work".into(),
                     provider: ProviderKind::Claude,
@@ -5024,6 +5036,10 @@ fn accounts_tab_folds_not_installed_providers(cx: &mut TestAppContext) {
     vcx.simulate_click(fold.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("admin-add-account-codex").is_some());
+    assert!(vcx.debug_bounds("admin-agy-refresh-accounts").is_none());
+    let agy_header = vcx.debug_bounds("admin-accounts-subheader-agy").unwrap();
+    vcx.simulate_click(agy_header.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
     assert!(vcx.debug_bounds("admin-agy-refresh-accounts").is_some());
     fs::remove_dir_all(d).unwrap();
 }
@@ -5242,8 +5258,8 @@ fn owe719_single_in_use_marker_moves_with_switch(cx: &mut TestAppContext) {
             .collect::<Vec<_>>()
     });
     assert_eq!(active, ["claude-host"]);
-    // 활성 계정 줄은 활성 계정이 없을 때만 머리글에 남는다.
-    assert!(vcx.debug_bounds("admin-accounts-active-claude").is_none());
+    // Orca 요약 행에는 활성 계정이 항상 표시되고, 상세 행의 사용 중 배지는 하나에만 있다.
+    assert!(vcx.debug_bounds("admin-accounts-active-claude").is_some());
     assert!(vcx.debug_bounds("admin-accounts-active-hint").is_some());
     assert!(
         vcx.debug_bounds("admin-account-in-use-claude-host")
@@ -5298,6 +5314,7 @@ fn connection_tail_drives_login_action_without_usage_setting(cx: &mut TestAppCon
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.tab = AdminTab::Accounts;
+                v.accounts_expanded.insert(ProviderKind::Claude);
                 v.accounts_snapshot.accounts = vec![AccountInfo {
                     id: "claude-work".into(),
                     provider: ProviderKind::Claude,
@@ -7557,6 +7574,11 @@ fn opencode_go_api_key_card_saves_and_clears_override(cx: &mut TestAppContext) {
         .expect("accounts tab");
     vcx.simulate_click(tab.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
+    let opencode_header = vcx
+        .debug_bounds("admin-accounts-subheader-opencode")
+        .expect("opencode header");
+    vcx.simulate_click(opencode_header.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
     assert!(vcx.debug_bounds("admin-opencode-api-key-badge").is_some());
     assert!(vcx.debug_bounds("admin-opencode-api-key-card").is_none());
     let toggle = vcx
@@ -8961,6 +8983,7 @@ fn owe797_accounts_tab_row_click_switch_badges_and_policy_switches(cx: &mut Test
                     },
                 ],
             };
+            v.accounts_expanded.insert(ProviderKind::Claude);
             v.accounts_snapshot.advanced = AccountPolicyState {
                 supported: true,
                 policy: AdvancedPolicy::default(),
@@ -9686,10 +9709,16 @@ fn agy_terminal_section_mirrors_orca_native_accounts_ui(cx: &mut TestAppContext)
     });
     vcx.run_until_parked();
 
-    // Orca parity: no header `+ Add account` button or legacy terminal guide modal.
-    // On an N-1 daemon (`sign_in_supported == false`, default in non-daemon test dir),
-    // signed-out row hides `Sign in with Google` and keeps the sign-in help link.
-    assert!(vcx.debug_bounds("admin-add-account-agy").is_none());
+    // Orca accordion summary row exposes `+` (`admin-add-account-agy`) linked to in-app sign-in.
+    // On an N-1 daemon (`sign_in_supported == false`), the expanded signed-out row hides
+    // `Sign in with Google` and keeps the sign-in help link.
+    assert!(vcx.debug_bounds("admin-add-account-agy").is_some());
+    assert!(vcx.debug_bounds("admin-agy-refresh-accounts").is_none());
+    let agy_header = vcx
+        .debug_bounds("admin-accounts-subheader-agy")
+        .expect("agy header");
+    vcx.simulate_click(agy_header.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
     assert!(vcx.debug_bounds("admin-agy-login-guide").is_none());
     assert!(vcx.debug_bounds("admin-agy-refresh-accounts").is_some());
     assert!(vcx.debug_bounds("admin-agy-row-signed-out").is_some());
@@ -11827,6 +11856,12 @@ fn remote_host_accounts_can_be_selected_and_switched_over_host_target(cx: &mut T
     vcx.simulate_click(remote_btn.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
 
+    let codex_header = vcx
+        .debug_bounds("admin-accounts-subheader-codex")
+        .expect("remote codex header");
+    vcx.simulate_click(codex_header.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+
     for _ in 0..20 {
         if vcx.debug_bounds("admin-account-row-remote-2").is_some() {
             break;
@@ -12557,6 +12592,7 @@ fn retained_handoff_banner_clears_when_snapshot_resolves_and_hides_switch_on_act
         view.update(cx, |v, cx| {
             v.tab = AdminTab::Accounts;
             v.not_installed_open = true;
+            v.accounts_expanded.insert(ProviderKind::Codex);
             v.update_accounts_snapshot_for_host(
                 &crate::hosts::HostId::Local,
                 snap_with_retained,
@@ -13582,4 +13618,922 @@ fn general_tab_renders_translate_thinking_switch_below_language_and_toggles(
     vcx.run_until_parked();
     vcx.update(|_, cx| assert!(current(cx).translate_thinking));
     fs::remove_dir_all(&d).ok();
+}
+
+/// Orca 스타일 아코디언 대시보드(항목 #89) 1:
+/// 기본 접힌 상태에서 1줄 요약 행에 공급자, 계정 수, 활성 계정, 5h/주간 미니 게이지가 렌더되고
+/// 상세 계정 행은 접혀 있어야 한다.
+#[gpui::test]
+fn accounts_dashboard_collapsed_summary_shows_gauges_and_hides_details(cx: &mut TestAppContext) {
+    use krill_proto::usage::{
+        AccountInfo, AccountMeters, AntigravityAccountState, AntigravityAccountSummary,
+        AntigravityCurrentAccount, AntigravityStoredUsage, ProviderKind, Snapshot, UsageMeter,
+        Window,
+    };
+
+    let d = dir("accounts-dashboard-collapsed");
+    init(cx, &d);
+    let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+    vcx.simulate_resize(size(px(1200.), px(900.)));
+    vcx.update(|window, cx| {
+        cx.set_global(crate::accounts::installed::Installed(Some(vec![
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::Antigravity,
+        ])));
+        view.update(cx, |v, cx| {
+            v.set_tab(AdminTab::Accounts, cx);
+            v.accounts_snapshot.accounts = vec![
+                AccountInfo {
+                    id: "codex-1".into(),
+                    provider: ProviderKind::Codex,
+                    label: "Codex Main".into(),
+                    email: Some("codex@example.com".into()),
+                    profile_dir: d.join("codex-1").display().to_string(),
+                    active: true,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot {
+                        five_hour: Some(Window {
+                            percent: 14,
+                            resets_at: None,
+                        }),
+                        seven_day: None,
+                    },
+                },
+                AccountInfo {
+                    id: "claude-1".into(),
+                    provider: ProviderKind::Claude,
+                    label: "Claude Main".into(),
+                    email: Some("owen@example.com".into()),
+                    profile_dir: d.join("claude-1").display().to_string(),
+                    active: true,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot {
+                        five_hour: Some(Window {
+                            percent: 63,
+                            resets_at: None,
+                        }),
+                        seven_day: Some(Window {
+                            percent: 100,
+                            resets_at: None,
+                        }),
+                    },
+                },
+                AccountInfo {
+                    id: "claude-2".into(),
+                    provider: ProviderKind::Claude,
+                    label: "Claude Backup".into(),
+                    email: Some("backup@example.com".into()),
+                    profile_dir: d.join("claude-2").display().to_string(),
+                    active: false,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot::default(),
+                },
+            ];
+            v.accounts_snapshot.details.accounts = vec![AccountMeters {
+                account_id: "claude-1".into(),
+                meters: vec![
+                    UsageMeter {
+                        key: "seven_day".into(),
+                        label: "7d".into(),
+                        window: Some(Window {
+                            percent: 100,
+                            resets_at: None,
+                        }),
+                        value: None,
+                    },
+                    UsageMeter {
+                        key: "five_hour".into(),
+                        label: "5h".into(),
+                        window: Some(Window {
+                            percent: 63,
+                            resets_at: None,
+                        }),
+                        value: None,
+                    },
+                ],
+                ..AccountMeters::default()
+            }];
+            v.antigravity.state = Some(AntigravityAccountState {
+                accounts: vec![AntigravityAccountSummary {
+                    id: "agy-1".into(),
+                    email: Some("agy@example.com".into()),
+                    subject: Some("sub-agy-1".into()),
+                    auth_method: "consumer".into(),
+                    created_at: 1_700_000_000_000,
+                    updated_at: 1_700_000_000_000,
+                    usage: Some(AntigravityStoredUsage {
+                        updated_at: crate::accounts::display::now(),
+                        usage: Snapshot {
+                            five_hour: Some(Window {
+                                percent: 19,
+                                resets_at: None,
+                            }),
+                            seven_day: Some(Window {
+                                percent: 45,
+                                resets_at: None,
+                            }),
+                        },
+                        meters: vec![
+                            UsageMeter {
+                                key: "gemini_5h".into(),
+                                label: "Gemini · 5h".into(),
+                                window: Some(Window {
+                                    percent: 19,
+                                    resets_at: None,
+                                }),
+                                value: None,
+                            },
+                            UsageMeter {
+                                key: "gemini_7d".into(),
+                                label: "Gemini · 7d".into(),
+                                window: Some(Window {
+                                    percent: 45,
+                                    resets_at: None,
+                                }),
+                                value: None,
+                            },
+                        ],
+                    }),
+                }],
+                selected_account_id: Some("agy-1".into()),
+                active_account_id: Some("agy-1".into()),
+                current_account: Some(AntigravityCurrentAccount {
+                    email: Some("agy@example.com".into()),
+                    subject: Some("sub-agy-1".into()),
+                    auth_method: "consumer".into(),
+                    identity_known: true,
+                }),
+                vault_locked: false,
+                restores_selection_at_launch: true,
+                sign_in_supported: true,
+                sign_in: None,
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+
+    // 요약 행·계정 수·활성 계정·미니 게이지·액션 버튼은 기본 접힌 상태에서 모두 보인다.
+    assert!(vcx.debug_bounds("admin-accounts-search").is_some());
+    assert!(vcx.debug_bounds("admin-accounts-refresh").is_some());
+    for (slug, sub_id, count_id, status_id, active_id, usage_id, add_id, bar_id, body_id) in [
+        (
+            "codex",
+            "admin-accounts-subheader-codex",
+            "admin-provider-count-codex",
+            "admin-provider-status-codex",
+            "admin-accounts-active-codex",
+            "admin-provider-summary-usage-codex",
+            "admin-add-account-codex",
+            "admin-provider-status-bar-codex",
+            "admin-accounts-body-codex",
+        ),
+        (
+            "claude",
+            "admin-accounts-subheader-claude",
+            "admin-provider-count-claude",
+            "admin-provider-status-claude",
+            "admin-accounts-active-claude",
+            "admin-provider-summary-usage-claude",
+            "admin-add-account-claude",
+            "admin-provider-status-bar-claude",
+            "admin-accounts-body-claude",
+        ),
+        (
+            "agy",
+            "admin-accounts-subheader-agy",
+            "admin-provider-count-agy",
+            "admin-provider-status-agy",
+            "admin-accounts-active-agy",
+            "admin-provider-summary-usage-agy",
+            "admin-add-account-agy",
+            "admin-provider-status-bar-agy",
+            "admin-accounts-body-agy",
+        ),
+    ] {
+        let sub = vcx
+            .debug_bounds(sub_id)
+            .unwrap_or_else(|| panic!("missing summary row for {slug}"));
+        assert!(sub.size.height < px(64.), "{slug} row too tall: {sub:?}");
+        assert!(vcx.debug_bounds(count_id).is_some());
+        assert!(vcx.debug_bounds(status_id).is_some());
+        assert!(vcx.debug_bounds(active_id).is_some());
+        assert!(vcx.debug_bounds(usage_id).is_some());
+        assert!(vcx.debug_bounds(add_id).is_some());
+        assert!(vcx.debug_bounds(bar_id).is_some());
+        assert!(
+            vcx.debug_bounds(body_id).is_none(),
+            "{slug} body must start collapsed"
+        );
+    }
+    assert!(vcx.debug_bounds("admin-account-row-claude-1").is_none());
+    assert!(vcx.debug_bounds("admin-account-row-claude-2").is_none());
+    assert!(vcx.debug_bounds("admin-agy-account-agy-1").is_none());
+    assert!(
+        vcx.debug_bounds("admin-provider-summary-gauge-claude-seven_day")
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds("admin-provider-summary-gauge-claude-five_hour")
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds("admin-provider-summary-gauge-codex-5h")
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds("admin-provider-summary-gauge-agy-gemini_5h")
+            .is_some()
+    );
+    assert!(
+        vcx.debug_bounds("admin-provider-summary-gauge-agy-gemini_7d")
+            .is_some()
+    );
+    // OpenCode는 미설치로 하단 접이식 행에 숨겨져 있다.
+    assert!(vcx.debug_bounds("admin-accounts-not-installed").is_some());
+    assert!(
+        vcx.debug_bounds("admin-accounts-subheader-opencode")
+            .is_none()
+    );
+    fs::remove_dir_all(&d).ok();
+}
+
+/// Orca 스타일 아코디언 대시보드(항목 #89) 2:
+/// 공급자 행 클릭 시 펼침/접힘이 토글되고 상세 계정 및 모델별 미터가 노출된다.
+#[gpui::test]
+fn accounts_dashboard_row_click_toggles_accordion_and_model_meters(cx: &mut TestAppContext) {
+    use krill_proto::usage::{
+        AccountInfo, AccountMeters, ProviderKind, Snapshot, UsageMeter, Window,
+    };
+
+    let d = dir("accounts-dashboard-toggle");
+    init(cx, &d);
+    let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+    vcx.simulate_resize(size(px(1200.), px(900.)));
+    vcx.update(|window, cx| {
+        cx.set_global(crate::accounts::installed::Installed(Some(vec![
+            ProviderKind::Claude,
+        ])));
+        view.update(cx, |v, cx| {
+            v.set_tab(AdminTab::Accounts, cx);
+            v.accounts_snapshot.accounts = vec![AccountInfo {
+                id: "claude-main".into(),
+                provider: ProviderKind::Claude,
+                label: "Main".into(),
+                email: Some("main@example.com".into()),
+                profile_dir: d.join("claude-main").display().to_string(),
+                active: true,
+                host_default: false,
+                stale: false,
+                usage: Snapshot::default(),
+            }];
+            v.accounts_snapshot.details.accounts = vec![AccountMeters {
+                account_id: "claude-main".into(),
+                meters: vec![
+                    UsageMeter {
+                        key: "five_hour".into(),
+                        label: "5h".into(),
+                        window: Some(Window {
+                            percent: 25,
+                            resets_at: None,
+                        }),
+                        value: None,
+                    },
+                    UsageMeter {
+                        key: "seven_day".into(),
+                        label: "7d".into(),
+                        window: Some(Window {
+                            percent: 60,
+                            resets_at: None,
+                        }),
+                        value: None,
+                    },
+                    UsageMeter {
+                        key: "sonnet_weekly".into(),
+                        label: "Sonnet · 7d".into(),
+                        window: Some(Window {
+                            percent: 82,
+                            resets_at: None,
+                        }),
+                        value: None,
+                    },
+                ],
+                ..AccountMeters::default()
+            }];
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("admin-accounts-body-claude").is_none());
+    assert!(vcx.debug_bounds("admin-account-row-claude-main").is_none());
+
+    // 공급자 행 본체 클릭 → 펼침
+    let row = vcx
+        .debug_bounds("admin-accounts-subheader-claude")
+        .expect("claude summary row");
+    vcx.simulate_click(row.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("admin-accounts-body-claude").is_some());
+    assert!(vcx.debug_bounds("admin-account-row-claude-main").is_some());
+    assert!(vcx.debug_bounds("admin-usage-label-five_hour").is_some());
+    assert!(vcx.debug_bounds("admin-usage-label-seven_day").is_some());
+    assert!(
+        vcx.debug_bounds("admin-usage-label-sonnet_weekly")
+            .is_none()
+    );
+
+    // 추가 모델 미터 펼치기(+1)
+    let toggle_meters = vcx
+        .debug_bounds("admin-account-meters-toggle-claude-main")
+        .expect("meters toggle");
+    vcx.simulate_click(toggle_meters.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("admin-usage-label-sonnet_weekly")
+            .is_some()
+    );
+
+    // 다시 공급자 행 클릭 → 접힘
+    let row = vcx
+        .debug_bounds("admin-accounts-subheader-claude")
+        .expect("claude summary row");
+    vcx.simulate_click(row.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("admin-accounts-body-claude").is_none());
+    assert!(vcx.debug_bounds("admin-account-row-claude-main").is_none());
+    fs::remove_dir_all(&d).ok();
+}
+
+/// Orca 스타일 아코디언 대시보드(항목 #89) 3:
+/// 검색창 입력 시 공급자/계정이 대소문자 무시로 필터링되고 매칭된 공급자는 자동으로 펼쳐진다.
+#[gpui::test]
+fn accounts_dashboard_search_filters_and_auto_expands(cx: &mut TestAppContext) {
+    use krill_proto::usage::{AccountInfo, ProviderKind, Snapshot};
+
+    let d = dir("accounts-dashboard-search");
+    init(cx, &d);
+    let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+    vcx.simulate_resize(size(px(1200.), px(900.)));
+    vcx.update(|window, cx| {
+        cx.set_global(crate::accounts::installed::Installed(Some(vec![
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::OpenCode,
+        ])));
+        view.update(cx, |v, cx| {
+            v.set_tab(AdminTab::Accounts, cx);
+            v.accounts_snapshot.accounts = vec![
+                AccountInfo {
+                    id: "codex-a".into(),
+                    provider: ProviderKind::Codex,
+                    label: "Codex Alpha".into(),
+                    email: Some("alpha@company.dev".into()),
+                    profile_dir: d.join("codex-a").display().to_string(),
+                    active: true,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot::default(),
+                },
+                AccountInfo {
+                    id: "claude-a".into(),
+                    provider: ProviderKind::Claude,
+                    label: "Claude Work".into(),
+                    email: Some("owen@yunjadong.com".into()),
+                    profile_dir: d.join("claude-a").display().to_string(),
+                    active: true,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot::default(),
+                },
+                AccountInfo {
+                    id: "claude-b".into(),
+                    provider: ProviderKind::Claude,
+                    label: "Claude Personal".into(),
+                    email: Some("personal@example.com".into()),
+                    profile_dir: d.join("claude-b").display().to_string(),
+                    active: false,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot::default(),
+                },
+            ];
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+
+    // 이메일 대소문자 무시 검색 → Claude만 남고 자동 펼침 + 매칭 계정만 표시
+    vcx.update(|window, cx| {
+        let inp = view.read(cx).accounts_search.as_ref().unwrap().0.clone();
+        inp.update(cx, |s, cx| s.set_value("YUNJADONG", window, cx));
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("admin-accounts-subheader-claude")
+            .is_some()
+    );
+    assert!(vcx.debug_bounds("admin-accounts-body-claude").is_some());
+    assert!(vcx.debug_bounds("admin-account-row-claude-a").is_some());
+    assert!(vcx.debug_bounds("admin-account-row-claude-b").is_none());
+    assert!(vcx.debug_bounds("admin-accounts-subheader-codex").is_none());
+    assert!(
+        vcx.debug_bounds("admin-accounts-subheader-opencode")
+            .is_none()
+    );
+
+    // 공급자 이름 검색 → Codex만 남고 자동 펼침
+    vcx.update(|window, cx| {
+        let inp = view.read(cx).accounts_search.as_ref().unwrap().0.clone();
+        inp.update(cx, |s, cx| s.set_value("codex", window, cx));
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("admin-accounts-subheader-codex").is_some());
+    assert!(vcx.debug_bounds("admin-account-row-codex-a").is_some());
+    assert!(
+        vcx.debug_bounds("admin-accounts-subheader-claude")
+            .is_none()
+    );
+
+    // 매칭 없는 검색어 → 빈 안내 표시
+    vcx.update(|window, cx| {
+        let inp = view.read(cx).accounts_search.as_ref().unwrap().0.clone();
+        inp.update(cx, |s, cx| s.set_value("nonexistent-xyz", window, cx));
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("admin-accounts-search-empty").is_some());
+    fs::remove_dir_all(&d).ok();
+}
+
+/// Orca 스타일 아코디언 대시보드(항목 #89) 4:
+/// 미구현 공급자(Grok/Cursor/MiniMax/Copilot/GLM/DeepSeek/OpenCode Go)와 자동 전환 토글은 노출되지 않는다.
+#[gpui::test]
+fn accounts_dashboard_hides_unimplemented_providers_and_auto_switch(cx: &mut TestAppContext) {
+    use krill_proto::usage::ProviderKind;
+
+    let d = dir("accounts-dashboard-no-unimplemented");
+    init(cx, &d);
+    let (view, vcx) = cx.add_window_view(|_, cx| SettingsView::new(cx));
+    vcx.simulate_resize(size(px(1200.), px(900.)));
+    vcx.update(|window, cx| {
+        cx.set_global(crate::accounts::installed::Installed(Some(vec![
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::Antigravity,
+            ProviderKind::OpenCode,
+        ])));
+        view.update(cx, |v, cx| {
+            v.set_tab(AdminTab::Accounts, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+
+    for forbidden in [
+        "admin-auto-switch-strip",
+        "admin-auto-switch-toggle",
+        "admin-accounts-subheader-grok",
+        "admin-accounts-subheader-cursor",
+        "admin-accounts-subheader-minimax",
+        "admin-accounts-subheader-copilot",
+        "admin-accounts-subheader-glm",
+        "admin-accounts-subheader-deepseek",
+        "admin-accounts-subheader-opencode-go",
+    ] {
+        assert!(
+            vcx.debug_bounds(forbidden).is_none(),
+            "unimplemented control must not render: {forbidden}"
+        );
+    }
+    fs::remove_dir_all(&d).ok();
+}
+
+/// 최소 설정 모달 폭(680px 모달 - 168px 내비 - 40px 여백 = 본문 472px)과
+/// compact 폭(360px 뷰포트)에서도 요약 행 우측 액션(+, 상태바 스위치, 셰브론, 설치 버튼)과
+/// 게이지가 잘리거나 겹치지 않아야 한다.
+#[gpui::test]
+fn accounts_dashboard_narrow_modal_preserves_actions_without_clipping(cx: &mut TestAppContext) {
+    use krill_proto::usage::{
+        AccountInfo, AccountMeters, AntigravityAccountState, AntigravityAccountSummary,
+        AntigravityCurrentAccount, AntigravityStoredUsage, ProviderKind, Snapshot, UsageMeter,
+        Window,
+    };
+
+    struct BoundedSettings {
+        view: gpui::Entity<SettingsView>,
+        width: gpui::Pixels,
+        height: gpui::Pixels,
+    }
+    impl gpui::Render for BoundedSettings {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div()
+                .w(self.width)
+                .h(self.height)
+                .flex()
+                .flex_col()
+                .child(self.view.clone())
+        }
+    }
+
+    let d = dir("accounts-dashboard-narrow-modal");
+    init(cx, &d);
+    let view = cx.new(SettingsView::new);
+    let (wrapper, vcx) = cx.add_window_view(|_, _| BoundedSettings {
+        view: view.clone(),
+        width: px(680.),
+        height: px(640.),
+    });
+    vcx.update(|window, cx| {
+        cx.set_global(crate::accounts::installed::Installed(Some(vec![
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::Antigravity,
+        ])));
+        view.update(cx, |v, cx| {
+            v.set_tab(AdminTab::Accounts, cx);
+            v.not_installed_open = true;
+            v.accounts_snapshot.accounts = vec![
+                AccountInfo {
+                    id: "codex-1".into(),
+                    provider: ProviderKind::Codex,
+                    label: "Codex Work".into(),
+                    email: Some("very-long-codex-account@company.example.com".into()),
+                    profile_dir: d.join("codex-1").display().to_string(),
+                    active: true,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot {
+                        five_hour: Some(Window {
+                            percent: 42,
+                            resets_at: None,
+                        }),
+                        seven_day: Some(Window {
+                            percent: 85,
+                            resets_at: None,
+                        }),
+                    },
+                },
+                AccountInfo {
+                    id: "claude-1".into(),
+                    provider: ProviderKind::Claude,
+                    label: "Claude Work".into(),
+                    email: Some("very-long-claude-account@company.example.com".into()),
+                    profile_dir: d.join("claude-1").display().to_string(),
+                    active: true,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot {
+                        five_hour: Some(Window {
+                            percent: 63,
+                            resets_at: None,
+                        }),
+                        seven_day: Some(Window {
+                            percent: 96,
+                            resets_at: None,
+                        }),
+                    },
+                },
+            ];
+            v.accounts_snapshot.details.accounts = vec![AccountMeters {
+                account_id: "claude-1".into(),
+                meters: vec![
+                    UsageMeter {
+                        key: "seven_day".into(),
+                        label: "7d".into(),
+                        window: Some(Window {
+                            percent: 96,
+                            resets_at: None,
+                        }),
+                        value: None,
+                    },
+                    UsageMeter {
+                        key: "five_hour".into(),
+                        label: "5h".into(),
+                        window: Some(Window {
+                            percent: 63,
+                            resets_at: None,
+                        }),
+                        value: None,
+                    },
+                ],
+                ..AccountMeters::default()
+            }];
+            v.antigravity.state = Some(AntigravityAccountState {
+                accounts: vec![AntigravityAccountSummary {
+                    id: "agy-1".into(),
+                    email: Some("very-long-antigravity@company.example.com".into()),
+                    subject: Some("sub-agy-1".into()),
+                    auth_method: "consumer".into(),
+                    created_at: 1_700_000_000_000,
+                    updated_at: 1_700_000_000_000,
+                    usage: Some(AntigravityStoredUsage {
+                        updated_at: crate::accounts::display::now(),
+                        usage: Snapshot {
+                            five_hour: Some(Window {
+                                percent: 19,
+                                resets_at: None,
+                            }),
+                            seven_day: Some(Window {
+                                percent: 45,
+                                resets_at: None,
+                            }),
+                        },
+                        meters: vec![
+                            UsageMeter {
+                                key: "gemini_5h".into(),
+                                label: "Gemini · 5h".into(),
+                                window: Some(Window {
+                                    percent: 19,
+                                    resets_at: None,
+                                }),
+                                value: None,
+                            },
+                            UsageMeter {
+                                key: "gemini_7d".into(),
+                                label: "Gemini · 7d".into(),
+                                window: Some(Window {
+                                    percent: 45,
+                                    resets_at: None,
+                                }),
+                                value: None,
+                            },
+                        ],
+                    }),
+                }],
+                selected_account_id: Some("agy-1".into()),
+                active_account_id: Some("agy-1".into()),
+                current_account: Some(AntigravityCurrentAccount {
+                    email: Some("very-long-antigravity@company.example.com".into()),
+                    subject: Some("sub-agy-1".into()),
+                    auth_method: "consumer".into(),
+                    identity_known: true,
+                }),
+                vault_locked: false,
+                restores_selection_at_launch: true,
+                sign_in_supported: true,
+                sign_in: None,
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    for (label, viewport, modal_size, expect_narrow_body) in [
+        (
+            "min-modal-472px",
+            size(px(720.), px(640.)),
+            size(px(680.), px(640.)),
+            true,
+        ),
+        (
+            "compact-360px",
+            size(px(360.), px(760.)),
+            size(px(360.), px(760.)),
+            false,
+        ),
+    ] {
+        vcx.simulate_resize(viewport);
+        vcx.update(|window, cx| {
+            wrapper.update(cx, |w, cx| {
+                w.width = modal_size.width;
+                w.height = modal_size.height;
+                cx.notify();
+            });
+            window.set_rem_size(px(16.));
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+
+        let content = vcx
+            .debug_bounds("admin-content-column")
+            .unwrap_or_else(|| panic!("{label}: missing content column"));
+        if expect_narrow_body {
+            assert!(
+                (content.size.width - px(472.)).abs() <= px(2.),
+                "{label}: expected ~472px body width, got {content:?}"
+            );
+        }
+
+        let eps = px(1.);
+        for (slug, sub_id, add_id, bar_id, toggle_id, usage_id, install_id) in [
+            (
+                "codex",
+                "admin-accounts-subheader-codex",
+                "admin-add-account-codex",
+                "admin-provider-status-bar-codex",
+                "admin-provider-toggle-codex",
+                Some("admin-provider-summary-usage-codex"),
+                None,
+            ),
+            (
+                "claude",
+                "admin-accounts-subheader-claude",
+                "admin-add-account-claude",
+                "admin-provider-status-bar-claude",
+                "admin-provider-toggle-claude",
+                Some("admin-provider-summary-usage-claude"),
+                None,
+            ),
+            (
+                "agy",
+                "admin-accounts-subheader-agy",
+                "admin-add-account-agy",
+                "admin-provider-status-bar-agy",
+                "admin-provider-toggle-agy",
+                Some("admin-provider-summary-usage-agy"),
+                None,
+            ),
+            (
+                "opencode",
+                "admin-accounts-subheader-opencode",
+                "admin-add-account-opencode",
+                "admin-provider-status-bar-opencode",
+                "admin-provider-toggle-opencode",
+                None,
+                Some("admin-install-provider-opencode"),
+            ),
+        ] {
+            let sub = vcx
+                .debug_bounds(sub_id)
+                .unwrap_or_else(|| panic!("{label}: missing {sub_id}"));
+            assert!(
+                sub.left() >= content.left() - eps && sub.right() <= content.right() + eps,
+                "{label} {slug}: summary row overflows content column: row={sub:?} content={content:?}"
+            );
+
+            let add = vcx
+                .debug_bounds(add_id)
+                .unwrap_or_else(|| panic!("{label} {slug}: missing add button"));
+            let bar = vcx
+                .debug_bounds(bar_id)
+                .unwrap_or_else(|| panic!("{label} {slug}: missing status bar switch"));
+            let toggle = vcx
+                .debug_bounds(toggle_id)
+                .unwrap_or_else(|| panic!("{label} {slug}: missing chevron toggle"));
+
+            for (name, b) in [("add", add), ("status_bar", bar), ("toggle", toggle)] {
+                assert!(
+                    b.left() >= sub.left() - eps
+                        && b.right() <= sub.right() + eps
+                        && b.top() >= sub.top() - eps
+                        && b.bottom() <= sub.bottom() + eps,
+                    "{label} {slug}: {name} clipped outside row: {name}={b:?} row={sub:?}"
+                );
+                assert!(
+                    b.size.width > px(0.) && b.size.height > px(0.),
+                    "{label} {slug}: {name} collapsed: {b:?}"
+                );
+            }
+            assert!(
+                add.right() <= bar.left() + eps || add.bottom() <= bar.top() + eps,
+                "{label} {slug}: add and status_bar overlap: add={add:?} bar={bar:?}"
+            );
+            assert!(
+                bar.right() <= toggle.left() + eps || bar.bottom() <= toggle.top() + eps,
+                "{label} {slug}: status_bar and toggle overlap: bar={bar:?} toggle={toggle:?}"
+            );
+
+            if let Some(usage_id) = usage_id {
+                let usage = vcx
+                    .debug_bounds(usage_id)
+                    .unwrap_or_else(|| panic!("{label} {slug}: missing usage gauges"));
+                assert!(
+                    usage.left() >= sub.left() - eps
+                        && usage.right() <= sub.right() + eps
+                        && usage.top() >= sub.top() - eps
+                        && usage.bottom() <= sub.bottom() + eps,
+                    "{label} {slug}: usage gauges clipped: usage={usage:?} row={sub:?}"
+                );
+            }
+            if let Some(install_id) = install_id {
+                let install = vcx
+                    .debug_bounds(install_id)
+                    .unwrap_or_else(|| panic!("{label} {slug}: missing install button"));
+                assert!(
+                    install.left() >= sub.left() - eps
+                        && install.right() <= sub.right() + eps
+                        && install.top() >= sub.top() - eps
+                        && install.bottom() <= sub.bottom() + eps,
+                    "{label} {slug}: install button clipped: install={install:?} row={sub:?}"
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(&d).ok();
+}
+
+/// Windows 호스트 또는 `sign_in_supported && !restores_selection_at_launch` 상태에서는
+/// `AGY_TERMINAL_DESC_WINDOWS` 문구를 사용한다.
+#[test]
+fn antigravity_subtitle_uses_windows_copy_when_not_restoring_at_launch() {
+    use krill_proto::usage::AntigravityAccountState;
+
+    let non_restoring = AntigravityAccountState {
+        sign_in_supported: true,
+        restores_selection_at_launch: false,
+        ..AntigravityAccountState::default()
+    };
+    let restoring = AntigravityAccountState {
+        sign_in_supported: true,
+        restores_selection_at_launch: true,
+        ..AntigravityAccountState::default()
+    };
+
+    assert_eq!(
+        antigravity::provider_subtitle(false, Some(&non_restoring)),
+        text::AGY_TERMINAL_DESC_WINDOWS.get()
+    );
+    assert_eq!(
+        antigravity::provider_subtitle(true, Some(&non_restoring)),
+        text::AGY_TERMINAL_DESC_WINDOWS.get()
+    );
+    assert_eq!(
+        antigravity::provider_subtitle(true, Some(&restoring)),
+        text::PROVIDER_AGY_DESC.get()
+    );
+    assert_eq!(
+        antigravity::provider_subtitle(true, None),
+        text::PROVIDER_AGY_DESC.get()
+    );
+    let expected_local_unknown = if cfg!(windows) {
+        text::AGY_TERMINAL_DESC_WINDOWS.get()
+    } else {
+        text::PROVIDER_AGY_DESC.get()
+    };
+    assert_eq!(
+        antigravity::provider_subtitle(false, None),
+        expected_local_unknown
+    );
+}
+
+/// Antigravity 요약 행의 로딩·오류·미로그인 상태 배지와 활성 텍스트가 서로 모순되지 않는다.
+#[test]
+fn antigravity_summary_loading_and_error_labels_match_status() {
+    use krill_proto::usage::{
+        AntigravityAccountState, AntigravityCurrentAccount, ConnectionStatus,
+    };
+
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(true, None, false, None),
+        (
+            Some(ConnectionStatus::Checking),
+            text::AGY_LOADING.get().to_owned(),
+            true,
+        )
+    );
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(true, None, true, None),
+        (
+            Some(ConnectionStatus::CheckFailed),
+            text::AGY_LOAD_FAILED.get().to_owned(),
+            true,
+        )
+    );
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(false, None, false, None),
+        (None, text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
+    );
+
+    let signed_out = AntigravityAccountState::default();
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(true, Some(&signed_out), false, None),
+        (
+            Some(ConnectionStatus::NeedsLogin),
+            text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(),
+            true,
+        )
+    );
+
+    let signed_in = AntigravityAccountState {
+        current_account: Some(AntigravityCurrentAccount {
+            email: Some("agy@example.com".into()),
+            subject: Some("sub-1".into()),
+            auth_method: "consumer".into(),
+            identity_known: true,
+        }),
+        ..AntigravityAccountState::default()
+    };
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(true, Some(&signed_in), false, None),
+        (
+            Some(ConnectionStatus::Connected),
+            "agy@example.com".to_owned(),
+            false,
+        )
+    );
 }
