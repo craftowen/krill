@@ -4315,6 +4315,8 @@ impl BotRuntime {
             memory_snapshot: MemorySnapshot,
             turn_seq: u64,
             active_turn_seq: Option<u64>,
+            active_prompt: Option<String>,
+            joined_prompts: Vec<String>,
             failed_turn: Option<FailedTurnState>,
         }
 
@@ -4487,6 +4489,8 @@ impl BotRuntime {
                 memory_snapshot: binding.memory_snapshot.clone(),
                 turn_seq: meta.turn_seq,
                 active_turn_seq: meta.active_turn_seq,
+                active_prompt: meta.active_prompt.clone(),
+                joined_prompts: meta.joined_prompts.clone(),
                 failed_turn: meta.failed_turn.take(),
             };
             meta.last_activity_at_ms = turn_now_ms;
@@ -4546,6 +4550,8 @@ impl BotRuntime {
                 {
                     meta.turn_seq = prev.turn_seq;
                     meta.active_turn_seq = prev.active_turn_seq;
+                    meta.active_prompt = prev.active_prompt;
+                    meta.joined_prompts = prev.joined_prompts;
                     meta.failed_turn = prev.failed_turn;
                 }
             }
@@ -4880,6 +4886,8 @@ impl BotRuntime {
             status_message_id: Option<String>,
             rate_limit_pause: Option<PersistedRateLimitPause>,
             active_turn_seq: Option<u64>,
+            active_prompt: Option<String>,
+            joined_prompts: Vec<String>,
             active_mail_hop: u32,
             failed_turn: Option<FailedTurnState>,
         }
@@ -4947,6 +4955,8 @@ impl BotRuntime {
                     status_message_id: binding.status_message_id.take(),
                     rate_limit_pause: binding.rate_limit_pause.take(),
                     active_turn_seq: meta.active_turn_seq,
+                    active_prompt: meta.active_prompt.clone(),
+                    joined_prompts: meta.joined_prompts.clone(),
                     active_mail_hop: meta.active_mail_hop,
                     failed_turn: meta.failed_turn.take(),
                 });
@@ -5015,6 +5025,8 @@ impl BotRuntime {
                             if meta.active_turn_seq == Some(seq) {
                                 meta.active_turn_seq = prev.active_turn_seq;
                                 meta.active_mail_hop = prev.active_mail_hop;
+                                meta.active_prompt = prev.active_prompt;
+                                meta.joined_prompts = prev.joined_prompts;
                             }
                             meta.failed_turn = prev.failed_turn;
                             !meta.pending_turns.is_empty()
@@ -6859,6 +6871,8 @@ impl BotRuntime {
             if has_prompt {
                 m.turn_seq = m.turn_seq.saturating_add(1);
                 m.active_turn_seq = Some(m.turn_seq);
+                m.active_prompt.clone_from(&trimmed_prompt);
+                m.joined_prompts.clear();
             }
         }
         if let (Some(prompt_text), Some(agent)) = (trimmed_prompt.as_deref(), agent_id.as_deref()) {
@@ -7091,6 +7105,8 @@ impl BotRuntime {
                         let prev_rl = b.rate_limit_pause.take();
                         let prev_prompt = b.last_prompt.clone();
                         let prev_seq = m.active_turn_seq;
+                        let prev_active_prompt = m.active_prompt.clone();
+                        let prev_joined_prompts = m.joined_prompts.clone();
                         b.explicit_reply_posted = false;
                         b.owner_turn_pending = true;
                         b.status_message_id = None;
@@ -7108,13 +7124,23 @@ impl BotRuntime {
                             prev_rl,
                             prev_prompt,
                             prev_seq,
+                            prev_active_prompt,
+                            prev_joined_prompts,
                         ))
                     }
                     _ => None,
                 }
             };
-            if let Some((next_seq, queued_count, prev_failed, prev_rl, prev_prompt, prev_seq)) =
-                claim
+            if let Some((
+                next_seq,
+                queued_count,
+                prev_failed,
+                prev_rl,
+                prev_prompt,
+                prev_seq,
+                prev_active_prompt,
+                prev_joined_prompts,
+            )) = claim
             {
                 if let Some(cb) = on_bound.as_deref_mut() {
                     cb(sid, next_seq);
@@ -7137,6 +7163,8 @@ impl BotRuntime {
                         if let Some(m) = meta_map.get_mut(&sid) {
                             m.failed_turn = prev_failed;
                             m.active_turn_seq = prev_seq;
+                            m.active_prompt = prev_active_prompt;
+                            m.joined_prompts = prev_joined_prompts;
                         }
                     }
                     if let Some(cb) = on_rollback {
@@ -7478,6 +7506,8 @@ impl BotRuntime {
                         && meta.active_turn_seq == Some(claimed_seq)
                     {
                         meta.active_turn_seq = None;
+                        meta.active_prompt = None;
+                        meta.joined_prompts.clear();
                     }
                 }
                 self.inner.persist_bindings();
@@ -8100,6 +8130,8 @@ impl RuntimeInner {
                 .get_mut(&session_id)
                 .and_then(|m| m.active_turn_seq.take());
             if let Some(m) = meta_map.get_mut(&session_id) {
+                m.active_prompt = None;
+                m.joined_prompts.clear();
                 m.failed_turn = Some(FailedTurnState {
                     turn_seq: seq.unwrap_or(0),
                     kind: TurnFailureKind::Error,
@@ -16677,6 +16709,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn prompts_in_progress_excludes_completed_turn_last_prompt() {
         let rt = BotRuntime::new();
         let bot_id = BotId::new("bot-prompts-clean").unwrap();
@@ -16741,5 +16774,127 @@ mod tests {
         assert_eq!(rt.prompts_in_progress(sid), vec!["what is the weather?"]);
 
         fs::remove_dir_all(store.root()).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn adopt_resumed_session_sets_active_prompt_and_rollbacks_clear_it() {
+        let dir =
+            std::env::temp_dir().join(format!("krill-rt-adopt-rollback-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let store = BotStore::new(dir.clone());
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "AdoptRollbackBot".into(),
+                    agent_id: "claude".into(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let rt = BotRuntime::new();
+        let sid = SessionId(702);
+        let reg = Registry::new(None, Some(&dir));
+
+        // 1. adopt_resumed_session_with_prompt sets active_prompt and keeps joined_prompts clean.
+        let peer = reg.insert_dummy_session_for_test(sid, dir.clone()).unwrap();
+        rt.adopt_resumed_session_with_prompt(
+            Some(&reg),
+            &store,
+            &bot.id,
+            sid,
+            1234,
+            None,
+            1_000,
+            Some("  resume task  "),
+        );
+        assert_eq!(rt.prompts_in_progress(sid), vec!["resume task"]);
+        drop(peer);
+
+        // 1b. Without a PTY tap, spawn_ready_waiter rolls back via record_initial_prompt_failure,
+        // clearing active_prompt and joined_prompts.
+        let sid_no_tap = SessionId(703);
+        rt.adopt_resumed_session_with_prompt(
+            None,
+            &store,
+            &bot.id,
+            sid_no_tap,
+            1235,
+            None,
+            1_000,
+            Some("  resume without tap  "),
+        );
+        assert!(
+            rt.prompts_in_progress(sid_no_tap).is_empty(),
+            "record_initial_prompt_failure must clear active_prompt/joined_prompts"
+        );
+
+        // 2. When active_prompt and joined_prompts exist and fail_initial_prompt_delivery runs,
+        // both are cleared.
+        rt.register_live_session_for_test(sid_no_tap, bot.id.clone(), BotSessionKind::Home, None);
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            let mut meta_map = lock(&rt.inner.turn_meta);
+            let b = sessions.get_mut(&sid_no_tap).unwrap();
+            b.owner_turn_pending = true;
+            let m = meta_map.entry(sid_no_tap).or_default();
+            m.turn_seq = 1;
+            m.active_turn_seq = Some(1);
+            m.active_prompt = Some("initial".to_owned());
+            m.joined_prompts.push("joined".to_owned());
+        }
+        assert_eq!(
+            rt.prompts_in_progress(sid_no_tap),
+            vec!["initial", "joined"]
+        );
+        rt.inner
+            .fail_initial_prompt_delivery(&bot.id, sid_no_tap, "pty unavailable");
+        assert!(
+            rt.prompts_in_progress(sid_no_tap).is_empty(),
+            "fail_initial_prompt_delivery must clear active_prompt and joined_prompts"
+        );
+
+        // 3. deliver_owner_prompt failure rollback restores previous active_prompt/joined_prompts.
+        {
+            let mut meta_map = lock(&rt.inner.turn_meta);
+            let m = meta_map.entry(sid_no_tap).or_default();
+            m.active_prompt = Some("prev-active".to_owned());
+            m.joined_prompts = vec!["prev-joined".to_owned()];
+        }
+        let err = rt.deliver_owner_prompt(&reg, &store, &bot.id, sid_no_tap, "new owner prompt");
+        assert!(err.is_err());
+        {
+            let meta_map = lock(&rt.inner.turn_meta);
+            let m = meta_map.get(&sid_no_tap).unwrap();
+            assert_eq!(m.active_prompt.as_deref(), Some("prev-active"));
+            assert_eq!(m.joined_prompts, vec!["prev-joined"]);
+        }
+
+        // 4. deliver_or_queue_turn failure rollback restores previous active_prompt/joined_prompts.
+        {
+            let mut sessions = lock(&rt.inner.sessions);
+            let b = sessions.get_mut(&sid_no_tap).unwrap();
+            b.owner_turn_pending = false;
+        }
+        let err2 = rt.deliver_or_queue_turn(&reg, &store, sid_no_tap, &bot.id, "new turn prompt");
+        assert!(err2.is_err());
+        {
+            let meta_map = lock(&rt.inner.turn_meta);
+            let m = meta_map.get(&sid_no_tap).unwrap();
+            assert_eq!(m.active_prompt.as_deref(), Some("prev-active"));
+            assert_eq!(m.joined_prompts, vec!["prev-joined"]);
+        }
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

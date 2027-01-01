@@ -21965,6 +21965,7 @@ for raw in sys.stdin:
     }
 
     #[test]
+    #[cfg(unix)]
     fn cancel_queued_bot_prompt_removes_only_one_matching_entry_and_validates_owner() {
         let state = temp_state("cancel-queued-rpc");
         let reg = Arc::new(Registry::new(None, Some(&state)));

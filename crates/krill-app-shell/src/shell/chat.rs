@@ -4797,6 +4797,13 @@ impl Shell {
                 chat.pending_epochs.remove(&(old_key.clone(), entry.id));
                 chat.rebased_pending_prompts
                     .remove(&(old_key.clone(), entry.id));
+                if chat
+                    .cancelling_pending_prompts
+                    .remove(&(old_key.clone(), entry.id))
+                {
+                    chat.cancelling_pending_prompts
+                        .insert((new_key.clone(), entry.id));
+                }
                 chat.pending_epochs
                     .insert((new_key.clone(), entry.id), target_epoch);
                 chat.rebased_pending_prompts
@@ -4929,6 +4936,25 @@ impl Shell {
             }
             if chat.pending_saw_working.remove(&old_entry) {
                 chat.pending_saw_working
+                    .insert((new_key.clone(), old_entry.1));
+            }
+        }
+        // Clean up any cancelling_pending_prompts entries left on old_key (e.g. without a
+        // matching pending_epochs entry); migrate only if pending_id moved to new_key.
+        let orphan_cancelling: Vec<_> = chat
+            .cancelling_pending_prompts
+            .iter()
+            .filter(|(k, _)| k == &old_key)
+            .cloned()
+            .collect();
+        for old_entry in orphan_cancelling {
+            chat.cancelling_pending_prompts.remove(&old_entry);
+            if chat
+                .pending_prompts
+                .get(&new_key)
+                .is_some_and(|entries| entries.iter().any(|p| p.id == old_entry.1))
+            {
+                chat.cancelling_pending_prompts
                     .insert((new_key.clone(), old_entry.1));
             }
         }
@@ -12425,17 +12451,37 @@ impl Shell {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.chat.cancelling_pending_prompts.remove(&entry_key);
+                // `pending_id` is globally unique across chats; clearing by (host, pending_id)
+                // handles session rebinds that happened while the cancel RPC was in flight.
+                let active_key = if this
+                    .chat
+                    .pending_prompts
+                    .get(&entry_key.0)
+                    .is_some_and(|entries| entries.iter().any(|p| p.id == pending_id))
+                {
+                    entry_key.0.clone()
+                } else {
+                    this.chat
+                        .pending_prompts
+                        .iter()
+                        .find_map(|((h, sid), entries)| {
+                            (*h == entry_key.0.0 && entries.iter().any(|p| p.id == pending_id))
+                                .then(|| (h.clone(), *sid))
+                        })
+                        .unwrap_or_else(|| entry_key.0.clone())
+                };
+                this.chat
+                    .cancelling_pending_prompts
+                    .retain(|((h, _), id)| !(*h == entry_key.0.0 && *id == pending_id));
                 match result {
                     Ok(()) => {
-                        this.dismiss_pending_chat_prompt(&entry_key.0, pending_id, cx);
+                        this.dismiss_pending_chat_prompt(&active_key, pending_id, cx);
                     }
                     Err(krill_bots_ui::bots::rpc::CancelQueuedError::NotQueued) => {
                         this.notice = Some(ctext::PENDING_CANCEL_ALREADY_RUNNING.get().to_owned());
                         let panes = this.visible_chat_panes(cx);
                         for (pane, session) in panes {
-                            if session == entry_key.0.1 && *this.layout.host(pane) == entry_key.0.0
-                            {
+                            if session == active_key.1 && *this.layout.host(pane) == active_key.0 {
                                 this.poll_session_chat(pane, session, cx);
                             }
                         }

@@ -5559,33 +5559,39 @@ impl Shell {
                 Some(
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap_1()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(ui::TEXT_XS)
                                 .text_color(palette.muted_foreground)
                                 .child(ctext::PENDING_QUEUED_BEHIND_TURN.get()),
                         )
                         .child(
-                            Button::new(SharedString::from(format!(
-                                "chat-pending-cancel-queued-{pending_id}-{}",
-                                pane.get()
-                            )))
-                            .debug_selector(|| "chat-pending-cancel-queued".into())
-                            .icon(IconName::Close)
-                            .tooltip(ctext::PENDING_CANCEL_QUEUED.get())
-                            .accessibility_label(ctext::PENDING_CANCEL_QUEUED.get())
-                            .xsmall()
-                            .ghost()
-                            .disabled(is_cancelling)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.cancel_queued_bot_prompt(&cancel_key, pending_id, cx);
-                                },
-                            )),
+                            div().flex_none().child(
+                                Button::new(SharedString::from(format!(
+                                    "chat-pending-cancel-queued-{pending_id}-{}",
+                                    pane.get()
+                                )))
+                                .debug_selector(|| "chat-pending-cancel-queued".into())
+                                .icon(IconName::Close)
+                                .tooltip(ctext::PENDING_CANCEL_QUEUED.get())
+                                .accessibility_label(ctext::PENDING_CANCEL_QUEUED.get())
+                                .xsmall()
+                                .ghost()
+                                .disabled(is_cancelling)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.cancel_queued_bot_prompt(&cancel_key, pending_id, cx);
+                                    },
+                                )),
+                            ),
                         ),
                 )
             } else {
