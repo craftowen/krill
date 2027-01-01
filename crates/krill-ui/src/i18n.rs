@@ -4582,6 +4582,11 @@ catalog! {
         MULTI_HINT => ("여러 개를 고를 수 있습니다", "Pick one or more"),
         MULTI_SEND => ("선택 보내기", "Send selection"),
         SENDING => ("보내는 중…", "Sending…"),
+        FOLLOWUP_DELIVERED_WORKER => ("실행 중인 워커에 전달됨", "Delivered to active worker"),
+        FOLLOWUP_DELIVERED_HOME => ("봇 홈에 전달됨", "Delivered to bot home"),
+        FOLLOWUP_QUEUED_WORKER => ("워커 대기열에 등록됨", "Queued for worker"),
+        FOLLOWUP_REJECTED_PAUSED => ("봇이 일시정지되어 전달할 수 없습니다", "Cannot deliver while bot is paused"),
+        FOLLOWUP_REJECTED_REASON => ("전달할 수 없습니다: {reason}", "Cannot deliver: {reason}"),
     }
     chat_work {
         STRIP => ("이 봇의 활성 작업", "This bot's active tasks"),
@@ -6854,6 +6859,52 @@ mod platform_shortcut_tests {
         assert_eq!(
             catalog::chat::THINKING_TRANSLATED_BADGE.in_language(Language::En),
             "Translated"
+        );
+    }
+
+    #[test]
+    fn bot_item_followup_i18n_keys_complete_ko_en() {
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_DELIVERED_WORKER.in_language(Language::Ko),
+            "실행 중인 워커에 전달됨"
+        );
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_DELIVERED_WORKER.in_language(Language::En),
+            "Delivered to active worker"
+        );
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_DELIVERED_HOME.in_language(Language::Ko),
+            "봇 홈에 전달됨"
+        );
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_DELIVERED_HOME.in_language(Language::En),
+            "Delivered to bot home"
+        );
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_QUEUED_WORKER.in_language(Language::Ko),
+            "워커 대기열에 등록됨"
+        );
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_QUEUED_WORKER.in_language(Language::En),
+            "Queued for worker"
+        );
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_REJECTED_PAUSED.in_language(Language::Ko),
+            "봇이 일시정지되어 전달할 수 없습니다"
+        );
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_REJECTED_PAUSED.in_language(Language::En),
+            "Cannot deliver while bot is paused"
+        );
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_REJECTED_REASON
+                .format_in(Language::Ko, &[("reason", "offline")]),
+            "전달할 수 없습니다: offline"
+        );
+        assert_eq!(
+            catalog::bot_item_ux::FOLLOWUP_REJECTED_REASON
+                .format_in(Language::En, &[("reason", "offline")]),
+            "Cannot deliver: offline"
         );
     }
 }
