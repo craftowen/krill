@@ -139,6 +139,84 @@ impl AntigravityPanelState {
     }
 }
 
+pub(super) fn is_windows_host(is_remote: bool, state: Option<&AntigravityAccountState>) -> bool {
+    (cfg!(windows) && !is_remote)
+        || state.is_some_and(|s| s.sign_in_supported && !s.restores_selection_at_launch)
+}
+
+pub(super) fn provider_subtitle(
+    is_remote: bool,
+    state: Option<&AntigravityAccountState>,
+) -> &'static str {
+    if is_windows_host(is_remote, state) {
+        text::AGY_TERMINAL_DESC_WINDOWS.get()
+    } else {
+        text::PROVIDER_AGY_DESC.get()
+    }
+}
+
+pub(super) fn summary_connection_and_active_label(
+    provider_installed: bool,
+    state: Option<&AntigravityAccountState>,
+    has_error: bool,
+    fallback_active: Option<&krill_proto::usage::AccountInfo>,
+) -> (Option<krill_proto::usage::ConnectionStatus>, String, bool) {
+    use krill_proto::usage::ConnectionStatus;
+
+    let active_conn = if !provider_installed {
+        None
+    } else if state.and_then(|s| s.current_account.as_ref()).is_some() {
+        Some(ConnectionStatus::Connected)
+    } else if state.is_some() {
+        Some(ConnectionStatus::NeedsLogin)
+    } else if has_error {
+        Some(ConnectionStatus::CheckFailed)
+    } else {
+        Some(ConnectionStatus::Checking)
+    };
+
+    let (active_label, active_muted) = if let Some(s) = state {
+        if let Some(active_acc) = s
+            .active_account_id
+            .as_deref()
+            .and_then(|id| s.accounts.iter().find(|a| a.id == id))
+        {
+            (
+                active_acc
+                    .email
+                    .clone()
+                    .unwrap_or_else(|| text::AGY_SAVED_ACCOUNT.get().to_owned()),
+                false,
+            )
+        } else if let Some(curr) = s.current_account.as_ref() {
+            (
+                curr.email
+                    .clone()
+                    .unwrap_or_else(|| text::AGY_CURRENT_LOGIN.get().to_owned()),
+                false,
+            )
+        } else {
+            (text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
+        }
+    } else if let Some(acc) = fallback_active {
+        let label = acc
+            .email
+            .as_deref()
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or(acc.label.as_str())
+            .to_owned();
+        (label, false)
+    } else if !provider_installed {
+        (text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
+    } else if has_error {
+        (text::AGY_LOAD_FAILED.get().to_owned(), true)
+    } else {
+        (text::AGY_LOADING.get().to_owned(), true)
+    };
+
+    (active_conn, active_label, active_muted)
+}
+
 pub(super) fn format_usage_reading(usage: &AntigravityStoredUsage) -> String {
     let session = usage
         .usage
@@ -444,8 +522,7 @@ impl SettingsView {
         let launches_use = state
             .and_then(AntigravityAccountState::launches_use_account)
             .map(str::to_owned);
-        let is_windows_host = (cfg!(windows) && !self.account_host.is_remote())
-            || state.is_some_and(|s| s.sign_in_supported && !s.restores_selection_at_launch);
+        let is_windows_host = is_windows_host(self.account_host.is_remote(), state);
         let changed_text = if is_windows_host {
             text::AGY_WINDOWS_CHANGED.get()
         } else {

@@ -9984,6 +9984,10 @@ impl SettingsView {
                 ),
         );
 
+        let agy_subtitle = antigravity::provider_subtitle(
+            self.account_host.is_remote(),
+            self.antigravity.state.as_ref(),
+        );
         let providers = [
             (
                 ProviderKind::Codex,
@@ -9995,11 +9999,7 @@ impl SettingsView {
                 "Claude",
                 text::PROVIDER_CLAUDE_DESC.get(),
             ),
-            (
-                ProviderKind::Antigravity,
-                "Antigravity",
-                text::PROVIDER_AGY_DESC.get(),
-            ),
+            (ProviderKind::Antigravity, "Antigravity", agy_subtitle),
             (
                 ProviderKind::OpenCode,
                 "OpenCode",
@@ -10116,56 +10116,19 @@ impl SettingsView {
                     Some(s) if s.current_account.is_some() => 1,
                     _ => accounts.len(),
                 };
-                let active_conn = if !provider_installed {
-                    None
-                } else if agy_state.and_then(|s| s.current_account.as_ref()).is_some() {
-                    Some(krill_proto::usage::ConnectionStatus::Connected)
-                } else if agy_state.is_some() {
-                    Some(krill_proto::usage::ConnectionStatus::NeedsLogin)
-                } else {
-                    Some(krill_proto::usage::ConnectionStatus::Checking)
-                };
+                let fallback_active = accounts.iter().find(|a| a.active);
+                let (active_conn, active_label, active_muted) =
+                    antigravity::summary_connection_and_active_label(
+                        provider_installed,
+                        agy_state,
+                        self.antigravity.error.is_some(),
+                        fallback_active,
+                    );
                 let (status_tone, status_label) = accounts_dashboard::summary_status_badge(
                     provider_installed,
                     active_conn,
                     false,
                 );
-
-                let fallback_active = accounts.iter().find(|a| a.active);
-                let (active_label, active_muted) = if let Some(s) = agy_state {
-                    if let Some(active_acc) = s
-                        .active_account_id
-                        .as_deref()
-                        .and_then(|id| s.accounts.iter().find(|a| a.id == id))
-                    {
-                        (
-                            active_acc
-                                .email
-                                .clone()
-                                .unwrap_or_else(|| text::AGY_SAVED_ACCOUNT.get().to_owned()),
-                            false,
-                        )
-                    } else if let Some(curr) = s.current_account.as_ref() {
-                        (
-                            curr.email
-                                .clone()
-                                .unwrap_or_else(|| text::AGY_CURRENT_LOGIN.get().to_owned()),
-                            false,
-                        )
-                    } else {
-                        (text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
-                    }
-                } else if let Some(acc) = fallback_active {
-                    let label = acc
-                        .email
-                        .as_deref()
-                        .filter(|e| !e.trim().is_empty())
-                        .unwrap_or(acc.label.as_str())
-                        .to_owned();
-                    (label, false)
-                } else {
-                    (text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
-                };
 
                 let stored_usage = self.antigravity.usage.as_ref().or_else(|| {
                     agy_state.and_then(|s| {

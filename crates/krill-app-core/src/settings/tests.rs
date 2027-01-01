@@ -14112,3 +14112,422 @@ fn accounts_dashboard_hides_unimplemented_providers_and_auto_switch(cx: &mut Tes
     }
     fs::remove_dir_all(&d).ok();
 }
+
+/// 최소 설정 모달 폭(680px 모달 - 168px 내비 - 40px 여백 = 본문 472px)과
+/// compact 폭(360px 뷰포트)에서도 요약 행 우측 액션(+, 상태바 스위치, 셰브론, 설치 버튼)과
+/// 게이지가 잘리거나 겹치지 않아야 한다.
+#[gpui::test]
+fn accounts_dashboard_narrow_modal_preserves_actions_without_clipping(cx: &mut TestAppContext) {
+    use krill_proto::usage::{
+        AccountInfo, AccountMeters, AntigravityAccountState, AntigravityAccountSummary,
+        AntigravityCurrentAccount, AntigravityStoredUsage, ProviderKind, Snapshot, UsageMeter,
+        Window,
+    };
+
+    struct BoundedSettings {
+        view: gpui::Entity<SettingsView>,
+        width: gpui::Pixels,
+        height: gpui::Pixels,
+    }
+    impl gpui::Render for BoundedSettings {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div()
+                .w(self.width)
+                .h(self.height)
+                .flex()
+                .flex_col()
+                .child(self.view.clone())
+        }
+    }
+
+    let d = dir("accounts-dashboard-narrow-modal");
+    init(cx, &d);
+    let view = cx.new(SettingsView::new);
+    let (wrapper, vcx) = cx.add_window_view(|_, _| BoundedSettings {
+        view: view.clone(),
+        width: px(680.),
+        height: px(640.),
+    });
+    vcx.update(|window, cx| {
+        cx.set_global(crate::accounts::installed::Installed(Some(vec![
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::Antigravity,
+        ])));
+        view.update(cx, |v, cx| {
+            v.set_tab(AdminTab::Accounts, cx);
+            v.not_installed_open = true;
+            v.accounts_snapshot.accounts = vec![
+                AccountInfo {
+                    id: "codex-1".into(),
+                    provider: ProviderKind::Codex,
+                    label: "Codex Work".into(),
+                    email: Some("very-long-codex-account@company.example.com".into()),
+                    profile_dir: d.join("codex-1").display().to_string(),
+                    active: true,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot {
+                        five_hour: Some(Window {
+                            percent: 42,
+                            resets_at: None,
+                        }),
+                        seven_day: Some(Window {
+                            percent: 85,
+                            resets_at: None,
+                        }),
+                    },
+                },
+                AccountInfo {
+                    id: "claude-1".into(),
+                    provider: ProviderKind::Claude,
+                    label: "Claude Work".into(),
+                    email: Some("very-long-claude-account@company.example.com".into()),
+                    profile_dir: d.join("claude-1").display().to_string(),
+                    active: true,
+                    host_default: false,
+                    stale: false,
+                    usage: Snapshot {
+                        five_hour: Some(Window {
+                            percent: 63,
+                            resets_at: None,
+                        }),
+                        seven_day: Some(Window {
+                            percent: 96,
+                            resets_at: None,
+                        }),
+                    },
+                },
+            ];
+            v.accounts_snapshot.details.accounts = vec![AccountMeters {
+                account_id: "claude-1".into(),
+                meters: vec![
+                    UsageMeter {
+                        key: "seven_day".into(),
+                        label: "7d".into(),
+                        window: Some(Window {
+                            percent: 96,
+                            resets_at: None,
+                        }),
+                        value: None,
+                    },
+                    UsageMeter {
+                        key: "five_hour".into(),
+                        label: "5h".into(),
+                        window: Some(Window {
+                            percent: 63,
+                            resets_at: None,
+                        }),
+                        value: None,
+                    },
+                ],
+                ..AccountMeters::default()
+            }];
+            v.antigravity.state = Some(AntigravityAccountState {
+                accounts: vec![AntigravityAccountSummary {
+                    id: "agy-1".into(),
+                    email: Some("very-long-antigravity@company.example.com".into()),
+                    subject: Some("sub-agy-1".into()),
+                    auth_method: "consumer".into(),
+                    created_at: 1_700_000_000_000,
+                    updated_at: 1_700_000_000_000,
+                    usage: Some(AntigravityStoredUsage {
+                        updated_at: crate::accounts::display::now(),
+                        usage: Snapshot {
+                            five_hour: Some(Window {
+                                percent: 19,
+                                resets_at: None,
+                            }),
+                            seven_day: Some(Window {
+                                percent: 45,
+                                resets_at: None,
+                            }),
+                        },
+                        meters: vec![
+                            UsageMeter {
+                                key: "gemini_5h".into(),
+                                label: "Gemini · 5h".into(),
+                                window: Some(Window {
+                                    percent: 19,
+                                    resets_at: None,
+                                }),
+                                value: None,
+                            },
+                            UsageMeter {
+                                key: "gemini_7d".into(),
+                                label: "Gemini · 7d".into(),
+                                window: Some(Window {
+                                    percent: 45,
+                                    resets_at: None,
+                                }),
+                                value: None,
+                            },
+                        ],
+                    }),
+                }],
+                selected_account_id: Some("agy-1".into()),
+                active_account_id: Some("agy-1".into()),
+                current_account: Some(AntigravityCurrentAccount {
+                    email: Some("very-long-antigravity@company.example.com".into()),
+                    subject: Some("sub-agy-1".into()),
+                    auth_method: "consumer".into(),
+                    identity_known: true,
+                }),
+                vault_locked: false,
+                restores_selection_at_launch: true,
+                sign_in_supported: true,
+                sign_in: None,
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    for (label, viewport, modal_size, expect_narrow_body) in [
+        (
+            "min-modal-472px",
+            size(px(720.), px(640.)),
+            size(px(680.), px(640.)),
+            true,
+        ),
+        (
+            "compact-360px",
+            size(px(360.), px(760.)),
+            size(px(360.), px(760.)),
+            false,
+        ),
+    ] {
+        vcx.simulate_resize(viewport);
+        vcx.update(|window, cx| {
+            wrapper.update(cx, |w, cx| {
+                w.width = modal_size.width;
+                w.height = modal_size.height;
+                cx.notify();
+            });
+            window.set_rem_size(px(16.));
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+
+        let content = vcx
+            .debug_bounds("admin-content-column")
+            .unwrap_or_else(|| panic!("{label}: missing content column"));
+        if expect_narrow_body {
+            assert!(
+                (content.size.width - px(472.)).abs() <= px(2.),
+                "{label}: expected ~472px body width, got {content:?}"
+            );
+        }
+
+        let eps = px(1.);
+        for (slug, sub_id, add_id, bar_id, toggle_id, usage_id, install_id) in [
+            (
+                "codex",
+                "admin-accounts-subheader-codex",
+                "admin-add-account-codex",
+                "admin-provider-status-bar-codex",
+                "admin-provider-toggle-codex",
+                Some("admin-provider-summary-usage-codex"),
+                None,
+            ),
+            (
+                "claude",
+                "admin-accounts-subheader-claude",
+                "admin-add-account-claude",
+                "admin-provider-status-bar-claude",
+                "admin-provider-toggle-claude",
+                Some("admin-provider-summary-usage-claude"),
+                None,
+            ),
+            (
+                "agy",
+                "admin-accounts-subheader-agy",
+                "admin-add-account-agy",
+                "admin-provider-status-bar-agy",
+                "admin-provider-toggle-agy",
+                Some("admin-provider-summary-usage-agy"),
+                None,
+            ),
+            (
+                "opencode",
+                "admin-accounts-subheader-opencode",
+                "admin-add-account-opencode",
+                "admin-provider-status-bar-opencode",
+                "admin-provider-toggle-opencode",
+                None,
+                Some("admin-install-provider-opencode"),
+            ),
+        ] {
+            let sub = vcx
+                .debug_bounds(sub_id)
+                .unwrap_or_else(|| panic!("{label}: missing {sub_id}"));
+            assert!(
+                sub.left() >= content.left() - eps && sub.right() <= content.right() + eps,
+                "{label} {slug}: summary row overflows content column: row={sub:?} content={content:?}"
+            );
+
+            let add = vcx
+                .debug_bounds(add_id)
+                .unwrap_or_else(|| panic!("{label} {slug}: missing add button"));
+            let bar = vcx
+                .debug_bounds(bar_id)
+                .unwrap_or_else(|| panic!("{label} {slug}: missing status bar switch"));
+            let toggle = vcx
+                .debug_bounds(toggle_id)
+                .unwrap_or_else(|| panic!("{label} {slug}: missing chevron toggle"));
+
+            for (name, b) in [("add", add), ("status_bar", bar), ("toggle", toggle)] {
+                assert!(
+                    b.left() >= sub.left() - eps
+                        && b.right() <= sub.right() + eps
+                        && b.top() >= sub.top() - eps
+                        && b.bottom() <= sub.bottom() + eps,
+                    "{label} {slug}: {name} clipped outside row: {name}={b:?} row={sub:?}"
+                );
+                assert!(
+                    b.size.width > px(0.) && b.size.height > px(0.),
+                    "{label} {slug}: {name} collapsed: {b:?}"
+                );
+            }
+            assert!(
+                add.right() <= bar.left() + eps || add.bottom() <= bar.top() + eps,
+                "{label} {slug}: add and status_bar overlap: add={add:?} bar={bar:?}"
+            );
+            assert!(
+                bar.right() <= toggle.left() + eps || bar.bottom() <= toggle.top() + eps,
+                "{label} {slug}: status_bar and toggle overlap: bar={bar:?} toggle={toggle:?}"
+            );
+
+            if let Some(usage_id) = usage_id {
+                let usage = vcx
+                    .debug_bounds(usage_id)
+                    .unwrap_or_else(|| panic!("{label} {slug}: missing usage gauges"));
+                assert!(
+                    usage.left() >= sub.left() - eps
+                        && usage.right() <= sub.right() + eps
+                        && usage.top() >= sub.top() - eps
+                        && usage.bottom() <= sub.bottom() + eps,
+                    "{label} {slug}: usage gauges clipped: usage={usage:?} row={sub:?}"
+                );
+            }
+            if let Some(install_id) = install_id {
+                let install = vcx
+                    .debug_bounds(install_id)
+                    .unwrap_or_else(|| panic!("{label} {slug}: missing install button"));
+                assert!(
+                    install.left() >= sub.left() - eps
+                        && install.right() <= sub.right() + eps
+                        && install.top() >= sub.top() - eps
+                        && install.bottom() <= sub.bottom() + eps,
+                    "{label} {slug}: install button clipped: install={install:?} row={sub:?}"
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(&d).ok();
+}
+
+/// Windows 호스트 또는 `sign_in_supported && !restores_selection_at_launch` 상태에서는
+/// `AGY_TERMINAL_DESC_WINDOWS` 문구를 사용한다.
+#[test]
+fn antigravity_subtitle_uses_windows_copy_when_not_restoring_at_launch() {
+    use krill_proto::usage::AntigravityAccountState;
+
+    let non_restoring = AntigravityAccountState {
+        sign_in_supported: true,
+        restores_selection_at_launch: false,
+        ..AntigravityAccountState::default()
+    };
+    let restoring = AntigravityAccountState {
+        sign_in_supported: true,
+        restores_selection_at_launch: true,
+        ..AntigravityAccountState::default()
+    };
+
+    assert_eq!(
+        antigravity::provider_subtitle(false, Some(&non_restoring)),
+        text::AGY_TERMINAL_DESC_WINDOWS.get()
+    );
+    assert_eq!(
+        antigravity::provider_subtitle(true, Some(&non_restoring)),
+        text::AGY_TERMINAL_DESC_WINDOWS.get()
+    );
+    assert_eq!(
+        antigravity::provider_subtitle(true, Some(&restoring)),
+        text::PROVIDER_AGY_DESC.get()
+    );
+    assert_eq!(
+        antigravity::provider_subtitle(true, None),
+        text::PROVIDER_AGY_DESC.get()
+    );
+    let expected_local_unknown = if cfg!(windows) {
+        text::AGY_TERMINAL_DESC_WINDOWS.get()
+    } else {
+        text::PROVIDER_AGY_DESC.get()
+    };
+    assert_eq!(
+        antigravity::provider_subtitle(false, None),
+        expected_local_unknown
+    );
+}
+
+/// Antigravity 요약 행의 로딩·오류·미로그인 상태 배지와 활성 텍스트가 서로 모순되지 않는다.
+#[test]
+fn antigravity_summary_loading_and_error_labels_match_status() {
+    use krill_proto::usage::{
+        AntigravityAccountState, AntigravityCurrentAccount, ConnectionStatus,
+    };
+
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(true, None, false, None),
+        (
+            Some(ConnectionStatus::Checking),
+            text::AGY_LOADING.get().to_owned(),
+            true,
+        )
+    );
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(true, None, true, None),
+        (
+            Some(ConnectionStatus::CheckFailed),
+            text::AGY_LOAD_FAILED.get().to_owned(),
+            true,
+        )
+    );
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(false, None, false, None),
+        (None, text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
+    );
+
+    let signed_out = AntigravityAccountState::default();
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(true, Some(&signed_out), false, None),
+        (
+            Some(ConnectionStatus::NeedsLogin),
+            text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(),
+            true,
+        )
+    );
+
+    let signed_in = AntigravityAccountState {
+        current_account: Some(AntigravityCurrentAccount {
+            email: Some("agy@example.com".into()),
+            subject: Some("sub-1".into()),
+            auth_method: "consumer".into(),
+            identity_known: true,
+        }),
+        ..AntigravityAccountState::default()
+    };
+    assert_eq!(
+        antigravity::summary_connection_and_active_label(true, Some(&signed_in), false, None),
+        (
+            Some(ConnectionStatus::Connected),
+            "agy@example.com".to_owned(),
+            false,
+        )
+    );
+}
