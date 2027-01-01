@@ -2546,10 +2546,12 @@ mod tests {
         };
         let answers = Arc::new(Mutex::new(Vec::<String>::new()));
         let comments = Arc::new(Mutex::new(Vec::<String>::new()));
+        let follow_ups = Arc::new(Mutex::new(Vec::<String>::new()));
         let item_state = Arc::new(Mutex::new(item));
         let bot_for_rpc = bot.clone();
         let ans_rpc = answers.clone();
         let com_rpc = comments.clone();
+        let fu_rpc = follow_ups.clone();
         let it_rpc = item_state.clone();
         let rpc: super::super::BotRpcCall = Arc::new(move |req| match req {
             BotRpcRequest::ListBots => Ok(BotRpcResponse::Bots(vec![bot_for_rpc.clone()])),
@@ -2586,6 +2588,18 @@ mod tests {
                     it_rpc.lock().unwrap().clone(),
                 )))
             }
+            BotRpcRequest::FollowUpBotItem { text, .. } => {
+                fu_rpc.lock().unwrap().push(text.clone());
+                Ok(BotRpcResponse::BotItemFollowUp(Box::new(
+                    krill_proto::bots::BotItemFollowUpResult {
+                        item: it_rpc.lock().unwrap().clone(),
+                        delivery: krill_proto::bots::BotItemFollowUpDelivery::Delivered,
+                        routed_to: "bot_home".to_owned(),
+                        dispatch_id: None,
+                        reason: None,
+                    },
+                )))
+            }
             BotRpcRequest::ListBotSessions { .. } => Ok(BotRpcResponse::BotSessions(vec![])),
             BotRpcRequest::ConnectorStatus { .. } => Ok(BotRpcResponse::ConnectorStatuses(vec![])),
             BotRpcRequest::ListAccessRequests { .. } => Ok(BotRpcResponse::AccessRequests(vec![])),
@@ -2615,16 +2629,11 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Pick Q1, then click Send now: posts only Q1 immediately.
+        // Pick Q1 (held), then hide "Replying to": typed text sends as a plain side comment
+        // (ITEM-9) without posting the held pick.
         let q1 = vcx.debug_bounds("bot-item-step-reply-0-0").expect("Q1");
         vcx.simulate_click(q1.center(), Modifiers::default());
         vcx.run_until_parked();
-        let send_now = vcx.debug_bounds("bot-item-send-held").expect("Send now");
-        vcx.simulate_click(send_now.center(), Modifiers::default());
-        vcx.run_until_parked();
-        assert_eq!(answers.lock().unwrap().as_slice(), ["First? → Yes"]);
-
-        // Now hide "Replying to" with no held picks: typed text sends as a plain comment.
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.items.reply_hidden.insert("multi-2".to_owned(), 71);
@@ -2633,7 +2642,34 @@ mod tests {
         });
         vcx.run_until_parked();
         assert_eq!(comments.lock().unwrap().as_slice(), ["Side note only"]);
-        assert_eq!(answers.lock().unwrap().len(), 1);
+        assert!(answers.lock().unwrap().is_empty());
+        assert!(follow_ups.lock().unwrap().is_empty());
+
+        // Click Send now: posts Q1 immediately and skips remaining lines (ask 71 closes).
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.items.reply_hidden.remove("multi-2");
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let send_now = vcx.debug_bounds("bot-item-send-held").expect("Send now");
+        vcx.simulate_click(send_now.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(answers.lock().unwrap().as_slice(), ["First? → Yes"]);
+
+        // Once the ask is closed (Working, no active ask), typing sends a FollowUpBotItem.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.send_item_comment("multi-2".to_owned(), "Follow up after skip", None, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            follow_ups.lock().unwrap().as_slice(),
+            ["Follow up after skip"]
+        );
+        assert_eq!(comments.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -2798,6 +2834,7 @@ mod tests {
                 v.record_failed_comment(
                     "item-c",
                     "Refused answer draft".to_owned(),
+                    false,
                     false,
                     None,
                     None,

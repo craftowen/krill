@@ -12,8 +12,9 @@ use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaSta
 use gpui_component::{Disableable as _, Sizable as _};
 use krill_proto::SessionId;
 use krill_proto::bots::{
-    BotConfig, BotId, BotItem, BotItemDecision, BotItemLink, BotItemStatus, BotRpcRequest,
-    BotRpcResponse, CreateBotItemParams, FieldPatch, UpdateBotItemParams,
+    BotConfig, BotId, BotItem, BotItemDecision, BotItemFollowUpDelivery, BotItemFollowUpResult,
+    BotItemLink, BotItemStatus, BotRpcRequest, BotRpcResponse, CreateBotItemParams, FieldPatch,
+    UpdateBotItemParams,
 };
 
 use crate::i18n::catalog::bots as text;
@@ -103,6 +104,7 @@ pub(super) struct FailedComment {
     pub id: u64,
     pub text: String,
     pub is_answer: bool,
+    pub follow_up: bool,
     pub option_index: Option<u32>,
     pub decision_id: Option<String>,
     pub ask_step_key: Option<(String, u64)>,
@@ -1046,6 +1048,43 @@ impl View {
         clear_attachments: bool,
         cx: &mut Context<Self>,
     ) {
+        self.submit_item_comment_or_followup(
+            item_uid,
+            body,
+            clear_input,
+            clear_attachments,
+            false,
+            cx,
+        );
+    }
+
+    pub(super) fn submit_item_followup_with_attachments(
+        &mut self,
+        item_uid: String,
+        body: &str,
+        clear_input: Option<Entity<TextareaState>>,
+        clear_attachments: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_item_comment_or_followup(
+            item_uid,
+            body,
+            clear_input,
+            clear_attachments,
+            true,
+            cx,
+        );
+    }
+
+    fn submit_item_comment_or_followup(
+        &mut self,
+        item_uid: String,
+        body: &str,
+        clear_input: Option<Entity<TextareaState>>,
+        clear_attachments: bool,
+        follow_up: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.items.busy {
             return;
         }
@@ -1062,6 +1101,7 @@ impl View {
         let req_gen = self.items.rpc_gen;
         let uid_for_clear = item_uid.clone();
         let body_for_retry = trimmed.clone();
+        let request_id = follow_up.then(next_followup_request_id);
         let busy_tok = self.items.begin_busy();
         self.error = None;
         self.notice = None;
@@ -1069,15 +1109,40 @@ impl View {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    call_checked_on(
-                        &rpc,
-                        &BotRpcRequest::AddItemComment {
-                            item_id: item_uid,
-                            author: "owner".to_owned(),
-                            text: trimmed,
-                        },
-                        host_name.as_deref(),
-                    )
+                    if let Some(req_id) = request_id {
+                        match call_checked_on(
+                            &rpc,
+                            &BotRpcRequest::FollowUpBotItem {
+                                item_id: item_uid.clone(),
+                                text: trimmed.clone(),
+                                request_id: Some(req_id),
+                            },
+                            host_name.as_deref(),
+                        ) {
+                            Err(err) if super::rpc::is_unsupported_structured_error(&err) => {
+                                call_checked_on(
+                                    &rpc,
+                                    &BotRpcRequest::AddItemComment {
+                                        item_id: item_uid,
+                                        author: "owner".to_owned(),
+                                        text: trimmed,
+                                    },
+                                    host_name.as_deref(),
+                                )
+                            }
+                            other => other,
+                        }
+                    } else {
+                        call_checked_on(
+                            &rpc,
+                            &BotRpcRequest::AddItemComment {
+                                item_id: item_uid,
+                                author: "owner".to_owned(),
+                                text: trimmed,
+                            },
+                            host_name.as_deref(),
+                        )
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -1087,6 +1152,44 @@ impl View {
                     return;
                 }
                 match res {
+                    Ok(BotRpcResponse::BotItemFollowUp(fu)) => {
+                        if fu.delivery == BotItemFollowUpDelivery::Rejected {
+                            let err = followup_rejected_error(fu.reason.as_deref());
+                            this.error = Some(SharedString::from(err));
+                            this.notice = None;
+                            if this.take_failed_draft(
+                                &uid_for_clear,
+                                clear_input,
+                                clear_attachments,
+                                cx,
+                            ) {
+                                this.record_failed_comment(
+                                    &uid_for_clear,
+                                    body_for_retry,
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            let owner_id = fu.item.owner_bot_id.clone();
+                            let notice = followup_delivery_notice(&fu);
+                            this.upsert_item(fu.item, &owner_id);
+                            if clear_attachments {
+                                this.items.attachments.remove(&uid_for_clear);
+                            }
+                            if let Some(inp) = clear_input {
+                                let mut slot = Some(inp);
+                                clear_textarea_on_window(&mut slot, this.window_handle, cx);
+                            }
+                            this.notice = Some(SharedString::from(notice));
+                            this.emit_badge(cx);
+                        }
+                    }
                     Ok(BotRpcResponse::Item(updated)) => {
                         let owner_id = updated.owner_bot_id.clone();
                         this.upsert_item(*updated, &owner_id);
@@ -1119,6 +1222,7 @@ impl View {
                                 &uid_for_clear,
                                 body_for_retry,
                                 false,
+                                follow_up,
                                 None,
                                 None,
                                 None,
@@ -1528,6 +1632,7 @@ impl View {
                                 &uid_for_clear,
                                 words,
                                 true,
+                                false,
                                 option_index,
                                 decision_id_for_recover,
                                 ask_step_for_recover,
@@ -1628,6 +1733,7 @@ impl View {
         item_uid: &str,
         text: String,
         is_answer: bool,
+        follow_up: bool,
         option_index: Option<u32>,
         decision_id: Option<String>,
         ask_step_key: Option<(String, u64)>,
@@ -1644,6 +1750,7 @@ impl View {
                 id,
                 text,
                 is_answer,
+                follow_up,
                 option_index,
                 decision_id,
                 ask_step_key,
@@ -2899,6 +3006,38 @@ impl View {
         );
 
         card
+    }
+}
+
+pub(super) fn next_followup_request_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("desk-fu-{}-{seq}", now_unix_ms())
+}
+
+pub(super) fn followup_delivery_notice(res: &BotItemFollowUpResult) -> &'static str {
+    use crate::i18n::catalog::bot_item_ux as bi;
+    match res.delivery {
+        BotItemFollowUpDelivery::Queued => bi::FOLLOWUP_QUEUED_WORKER.get(),
+        BotItemFollowUpDelivery::Delivered => {
+            if res.routed_to == "worker_session" {
+                bi::FOLLOWUP_DELIVERED_WORKER.get()
+            } else {
+                bi::FOLLOWUP_DELIVERED_HOME.get()
+            }
+        }
+        BotItemFollowUpDelivery::Rejected => bi::FOLLOWUP_REJECTED_PAUSED.get(),
+    }
+}
+
+pub(super) fn followup_rejected_error(reason: Option<&str>) -> String {
+    use crate::i18n::catalog::bot_item_ux as bi;
+    let r = reason.map_or("", str::trim);
+    if r.is_empty() || r.eq_ignore_ascii_case("bot is paused") {
+        bi::FOLLOWUP_REJECTED_PAUSED.get().to_owned()
+    } else {
+        bi::FOLLOWUP_REJECTED_REASON.format(&[("reason", r)])
     }
 }
 

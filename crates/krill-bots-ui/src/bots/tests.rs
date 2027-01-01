@@ -60,6 +60,8 @@ struct MockState {
     /// `ListAgentModels` replies by agent; a missing agent answers like a daemon that predates it.
     agent_models: BTreeMap<String, krill_proto::bots::BotAgentModels>,
     upcoming: Option<krill_proto::bots::BotUpcoming>,
+    /// Optional override for `FollowUpBotItem` responses in regression tests.
+    followup_override: Option<Result<krill_proto::bots::BotItemFollowUpResult, String>>,
 }
 
 fn sample_bot(id: &str, name: &str) -> BotConfig {
@@ -554,6 +556,34 @@ fn make_mock_rpc(state: Arc<Mutex<MockState>>) -> BotRpcCall {
                     created_at_ms: 1_700_000_000_000,
                 });
                 Ok(BotRpcResponse::Item(Box::new(item.clone())))
+            }
+            BotRpcRequest::FollowUpBotItem { item_id, text, .. } => {
+                if let Some(res) = st.followup_override.clone() {
+                    return res.map(|r| BotRpcResponse::BotItemFollowUp(Box::new(r)));
+                }
+                let item = st
+                    .items
+                    .iter_mut()
+                    .find(|i| i.uid == *item_id)
+                    .ok_or_else(|| "item not found".to_owned())?;
+                item.events.push(BotItemEvent {
+                    id: (item.events.len() as u64) + 1,
+                    item_uid: item.uid.clone(),
+                    kind: BotItemEventKind::Commented,
+                    actor: BotItemActor::Owner { device: None },
+                    text: text.clone(),
+                    decisions: Vec::new(),
+                    created_at_ms: 1_700_000_000_000,
+                });
+                Ok(BotRpcResponse::BotItemFollowUp(Box::new(
+                    krill_proto::bots::BotItemFollowUpResult {
+                        item: item.clone(),
+                        delivery: krill_proto::bots::BotItemFollowUpDelivery::Delivered,
+                        routed_to: "bot_home".to_owned(),
+                        dispatch_id: None,
+                        reason: None,
+                    },
+                )))
             }
             BotRpcRequest::AddItemLink { item_id, link } => {
                 let item = st
@@ -7228,10 +7258,12 @@ fn bot_item_comment_box_cmd_v_pastes_clipboard_images_and_submits_with_empty_tex
     assert!(
         state.lock().unwrap().requests.iter().any(|r| matches!(
             r,
-            BotRpcRequest::AddItemComment { item_id, text, .. }
-                if item_id == "work" && text.contains(&expected_png_bullet)
+            BotRpcRequest::FollowUpBotItem { item_id, text, request_id: Some(req_id) }
+                if item_id == "work"
+                    && text.contains(&expected_png_bullet)
+                    && req_id.starts_with("desk-fu-")
         )),
-        "expected AddItemComment carrying pasted image path"
+        "expected FollowUpBotItem carrying pasted image path"
     );
     vcx.update(|_, cx| assert!(!view.read(cx).items.attachments.contains_key("work")));
     assert!(vcx.debug_bounds("bot-item-attachment-0").is_none());
@@ -7670,5 +7702,449 @@ fn all_eight_bot_runtimes_are_structured_zero_pty_and_switch_in_place_emitting_d
             .iter()
             .any(|r| matches!(r, BotRpcRequest::RestartBotSession { .. })),
         "zero-PTY provider switches must never send RestartBotSession"
+    );
+}
+
+#[gpui::test]
+fn desktop_item_followup_routes_delivery_notices_and_non_needs_you_statuses(
+    cx: &mut TestAppContext,
+) {
+    use krill_proto::bots::{BotItemFollowUpDelivery, BotItemFollowUpResult};
+
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "Worker Bot"));
+    let mut work = sample_item("bot-1", "work", 1, BotItemStatus::Working);
+    work.last_activity_at_ms = super::now_unix_ms();
+    mock.items.push(work.clone());
+    for (uid, num, status) in [
+        ("wait", 2, BotItemStatus::Waiting),
+        ("plan", 3, BotItemStatus::Planned),
+        ("done", 4, BotItemStatus::Done),
+        ("canc", 5, BotItemStatus::Canceled),
+    ] {
+        let mut it = sample_item("bot-1", uid, num, status);
+        it.last_activity_at_ms = super::now_unix_ms();
+        mock.items.push(it);
+    }
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        crate::i18n::set_language(crate::i18n::Language::Ko, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(420.), px(900.)));
+    vcx.run_until_parked();
+    let bid = BotId::new("bot-1").unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&bid, DetailTab::Items, cx);
+            v.open_home_item("work".to_owned(), cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let cases = [
+        (
+            BotItemFollowUpDelivery::Delivered,
+            "worker_session",
+            "실행 중인 워커에 전달됨",
+            "Delivered to active worker",
+        ),
+        (
+            BotItemFollowUpDelivery::Delivered,
+            "bot_home",
+            "봇 홈에 전달됨",
+            "Delivered to bot home",
+        ),
+        (
+            BotItemFollowUpDelivery::Queued,
+            "worker_session",
+            "워커 대기열에 등록됨",
+            "Queued for worker",
+        ),
+    ];
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (idx, (delivery, routed_to, expected_ko, expected_en)) in cases.iter().enumerate() {
+        let mut updated = work.clone();
+        updated.events.push(BotItemEvent {
+            id: 100 + idx as u64,
+            item_uid: "work".to_owned(),
+            kind: BotItemEventKind::Commented,
+            actor: BotItemActor::Owner { device: None },
+            text: format!("follow up {idx}"),
+            decisions: Vec::new(),
+            created_at_ms: 1_700_000_001_000 + idx as u64,
+        });
+        state.lock().unwrap().followup_override = Some(Ok(BotItemFollowUpResult {
+            item: updated,
+            delivery: *delivery,
+            routed_to: (*routed_to).to_owned(),
+            dispatch_id: Some("disp-1".to_owned()),
+            reason: None,
+        }));
+        let lang = if idx % 2 == 0 {
+            crate::i18n::Language::Ko
+        } else {
+            crate::i18n::Language::En
+        };
+        let expected_msg = if lang == crate::i18n::Language::Ko {
+            *expected_ko
+        } else {
+            *expected_en
+        };
+        vcx.update(|_, cx| {
+            crate::i18n::set_language(lang, cx);
+            view.update(cx, |v, cx| {
+                v.send_item_comment("work".to_owned(), &format!("follow up {idx}"), None, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.error, None);
+            assert_eq!(v.notice.as_deref(), Some(expected_msg));
+        });
+        let last_req = state.lock().unwrap().requests.last().cloned();
+        match last_req {
+            Some(BotRpcRequest::FollowUpBotItem {
+                item_id,
+                text,
+                request_id: Some(req_id),
+            }) => {
+                assert_eq!(item_id, "work");
+                assert_eq!(text, format!("follow up {idx}"));
+                assert!(req_id.starts_with("desk-fu-"), "unexpected id: {req_id}");
+                assert!(seen_ids.insert(req_id), "request_id must be unique");
+            }
+            other => panic!("expected FollowUpBotItem, got {other:?}"),
+        }
+    }
+
+    // Waiting / Planned / Done / Canceled also route through FollowUpBotItem (including modal).
+    state.lock().unwrap().followup_override = None;
+    for uid in ["wait", "plan", "done", "canc"] {
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                if uid == "done" {
+                    v.submit_modal_item_comment(uid.to_owned(), &format!("note {uid}"), None, cx);
+                } else {
+                    v.send_item_comment(uid.to_owned(), &format!("note {uid}"), None, cx);
+                }
+            });
+        });
+        vcx.run_until_parked();
+        let last_req = state.lock().unwrap().requests.last().cloned();
+        assert!(
+            matches!(
+                &last_req,
+                Some(BotRpcRequest::FollowUpBotItem {
+                    item_id,
+                    request_id: Some(_),
+                    ..
+                }) if item_id == uid
+            ),
+            "expected FollowUpBotItem for {uid}, got {last_req:?}"
+        );
+    }
+    vcx.update(|_, cx| crate::i18n::set_language(crate::i18n::Language::En, cx));
+}
+
+#[gpui::test]
+fn desktop_item_followup_rejected_paused_preserves_draft_and_retries(cx: &mut TestAppContext) {
+    use krill_proto::bots::{BotItemFollowUpDelivery, BotItemFollowUpResult};
+
+    let mut mock = MockState::default();
+    let mut bot = sample_bot("bot-1", "Paused Bot");
+    bot.paused = true;
+    mock.bots.push(bot);
+    let mut work = sample_item("bot-1", "work", 7, BotItemStatus::Working);
+    work.last_activity_at_ms = super::now_unix_ms();
+    mock.items.push(work.clone());
+    mock.followup_override = Some(Ok(BotItemFollowUpResult {
+        item: work.clone(),
+        delivery: BotItemFollowUpDelivery::Rejected,
+        routed_to: "bot_home".to_owned(),
+        dispatch_id: None,
+        reason: Some("bot is paused".to_owned()),
+    }));
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+        crate::i18n::set_language(crate::i18n::Language::Ko, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(420.), px(1200.)));
+    vcx.run_until_parked();
+    let bid = BotId::new("bot-1").unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&bid, DetailTab::Items, cx);
+            v.open_home_item("work".to_owned(), cx);
+            v.items
+                .attachments
+                .insert("work".to_owned(), vec!["/tmp/spec.txt".into()]);
+            v.send_item_comment("work".to_owned(), "Keep this draft", None, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.error.as_deref(),
+            Some("봇이 일시정지되어 전달할 수 없습니다")
+        );
+        assert_eq!(v.notice, None);
+        assert!(!v.items.attachments.contains_key("work"));
+        let failed = v
+            .items
+            .failed_comments
+            .get("work")
+            .expect("panel moves rejected draft to Retry card");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].follow_up);
+        assert!(failed[0].text.contains("Keep this draft"));
+        assert!(failed[0].text.contains("/tmp/spec.txt"));
+    });
+    assert_eq!(
+        state.lock().unwrap().items[0].events.len(),
+        1,
+        "rejected follow-up must not save comment"
+    );
+
+    // Unpause bot and click Retry -> retries via FollowUpBotItem and clears failed card.
+    {
+        let mut st = state.lock().unwrap();
+        st.bots[0].paused = false;
+        st.followup_override = None;
+    }
+    vcx.update(|_, cx| {
+        crate::i18n::set_language(crate::i18n::Language::En, cx);
+        view.update(cx, |_, cx| cx.notify());
+    });
+    vcx.run_until_parked();
+    let btn = vcx
+        .debug_bounds("bot-item-failed-retry-1")
+        .expect("failed retry button rendered");
+    vcx.simulate_click(btn.center(), Modifiers::default());
+    vcx.run_until_parked();
+    let reqs = state.lock().unwrap().requests.clone();
+    let fu_count = reqs
+        .iter()
+        .filter(
+            |r| matches!(r, BotRpcRequest::FollowUpBotItem { item_id, .. } if item_id == "work"),
+        )
+        .count();
+    assert_eq!(
+        fu_count,
+        2,
+        "Retry must resend via FollowUpBotItem (btn={btn:?}, busy={})",
+        vcx.update(|_, cx| view.read(cx).items.busy)
+    );
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.error, None);
+        assert_eq!(v.notice.as_deref(), Some("Delivered to bot home"));
+        assert!(
+            v.items
+                .failed_comments
+                .get("work")
+                .is_none_or(Vec::is_empty)
+        );
+    });
+
+    // Modal mode: Rejected leaves the draft in the Textarea instead of creating a Retry card.
+    state.lock().unwrap().followup_override = Some(Ok(BotItemFollowUpResult {
+        item: work,
+        delivery: BotItemFollowUpDelivery::Rejected,
+        routed_to: "bot_home".to_owned(),
+        dispatch_id: None,
+        reason: Some("bot is paused".to_owned()),
+    }));
+    let modal_inp = vcx.update(|window, cx| {
+        let inp = cx.new(|cx| gpui_component::input::TextareaState::new(window, cx));
+        inp.update(cx, |s, cx| s.set_value("Modal draft", window, cx));
+        view.update(cx, |v, cx| {
+            v.mode = super::Mode::Modal;
+            v.items.failed_comments.remove("work");
+            v.submit_modal_item_comment("work".to_owned(), "Modal draft", Some(inp.clone()), cx);
+        });
+        inp
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.error.as_deref(),
+            Some("Cannot deliver while bot is paused")
+        );
+        assert_eq!(modal_inp.read(cx).value().as_ref(), "Modal draft");
+        assert!(
+            v.items
+                .failed_comments
+                .get("work")
+                .is_none_or(Vec::is_empty)
+        );
+    });
+}
+
+#[gpui::test]
+fn desktop_item_followup_legacy_daemon_falls_back_to_add_item_comment(cx: &mut TestAppContext) {
+    let mut mock = MockState::default();
+    mock.bots.push(sample_bot("bot-1", "Legacy Bot"));
+    let mut work = sample_item("bot-1", "work", 9, BotItemStatus::Working);
+    work.last_activity_at_ms = super::now_unix_ms();
+    mock.items.push(work);
+    mock.followup_override = Some(Err(
+        "unknown variant `FollowUpBotItem`, expected one of `ListBots`".to_owned(),
+    ));
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(420.), px(900.)));
+    vcx.run_until_parked();
+    let bid = BotId::new("bot-1").unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&bid, DetailTab::Items, cx);
+            v.open_home_item("work".to_owned(), cx);
+            v.items
+                .attachments
+                .insert("work".to_owned(), vec!["/tmp/log.txt".into()]);
+            v.send_item_comment("work".to_owned(), "Fallback note", None, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let reqs = state.lock().unwrap().requests.clone();
+    assert!(
+        reqs.iter().any(
+            |r| matches!(r, BotRpcRequest::FollowUpBotItem { item_id, .. } if item_id == "work")
+        )
+    );
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        BotRpcRequest::AddItemComment { item_id, text, .. }
+            if item_id == "work" && text.contains("Fallback note") && text.contains("/tmp/log.txt")
+    )));
+    vcx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.error, None);
+        assert!(!v.items.attachments.contains_key("work"));
+    });
+    assert!(
+        state.lock().unwrap().items[0]
+            .events
+            .iter()
+            .any(|e| e.text.contains("Fallback note"))
+    );
+}
+
+#[gpui::test]
+fn desktop_item_followup_preserves_needs_you_answer_and_reply_hidden_side_comment(
+    cx: &mut TestAppContext,
+) {
+    let mut mock = MockState::default();
+    let bot = sample_bot("bot-1", "Decision Bot");
+    mock.bots.push(bot.clone());
+    let mut ask_item = sample_item("bot-1", "ask-item", 11, BotItemStatus::NeedsYou);
+    ask_item.events = vec![BotItemEvent {
+        id: 50,
+        item_uid: "ask-item".to_owned(),
+        kind: BotItemEventKind::Commented,
+        actor: BotItemActor::Bot {
+            bot_id: bot.id.clone(),
+            session_id: None,
+        },
+        text: "Proceed?".to_owned(),
+        decisions: vec![BotItemDecision {
+            question: "Proceed?".to_owned(),
+            options: vec!["Yes".to_owned(), "No".to_owned()],
+            recommended: Some(0),
+            multi: false,
+        }],
+        created_at_ms: 1_700_000_000_000,
+    }];
+    ask_item.last_activity_at_ms = super::now_unix_ms();
+    mock.items.push(ask_item);
+
+    let state = Arc::new(Mutex::new(mock));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::ui::apply(gpui_component::ThemeMode::Dark, cx);
+    });
+    let rpc = make_mock_rpc(state.clone());
+    let (view, vcx) = cx.add_window_view(|_, cx| View::with_rpc(rpc, None, cx).into_panel());
+    vcx.simulate_resize(gpui::size(px(420.), px(900.)));
+    vcx.run_until_parked();
+    let bid = BotId::new("bot-1").unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.show_in_panel(&bid, DetailTab::Items, cx);
+            v.open_home_item("ask-item".to_owned(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            // 1) reply_hidden set (ITEM-9) -> side comment only (AddItemComment).
+            v.items.reply_hidden.insert("ask-item".to_owned(), 50);
+            v.send_item_comment("ask-item".to_owned(), "Just a side memo", None, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let reqs_side = state.lock().unwrap().requests.clone();
+    assert!(
+        reqs_side.iter().any(|r| matches!(
+            r,
+            BotRpcRequest::AddItemComment { item_id, text, .. }
+                if item_id == "ask-item" && text == "Just a side memo"
+        )),
+        "expected AddItemComment for reply_hidden side memo, got {reqs_side:?}"
+    );
+    assert!(
+        !reqs_side.iter().any(|r| matches!(
+            r,
+            BotRpcRequest::FollowUpBotItem { item_id, text, .. }
+                if item_id == "ask-item" && text == "Just a side memo"
+        )),
+        "reply_hidden side memo must not send FollowUpBotItem"
+    );
+
+    // 2) Clear reply_hidden -> default NeedsYou reply uses AnswerBotItem.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.items.reply_hidden.remove("ask-item");
+            v.send_item_comment("ask-item".to_owned(), "Go ahead", None, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let reqs_ans = state.lock().unwrap().requests.clone();
+    assert!(
+        reqs_ans.iter().any(|r| matches!(
+            r,
+            BotRpcRequest::AnswerBotItem {
+                item_id,
+                answer_text: Some(text),
+                ..
+            } | BotRpcRequest::AnswerBotItemWithOptions {
+                item_id,
+                answer_text: Some(text),
+                ..
+            } if item_id == "ask-item" && text == "Go ahead"
+        )),
+        "expected AnswerBotItem for NeedsYou reply, got {reqs_ans:?}"
     );
 }

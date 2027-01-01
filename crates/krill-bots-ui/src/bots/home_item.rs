@@ -497,7 +497,7 @@ pub(super) fn needs_reply_without_ask(
 }
 
 impl View {
-    /// The Modal item card's comment box: answers a `NeedsYou` item (ITEM-2), else comments.
+    /// The Modal item card's comment box: answers a `NeedsYou` item (ITEM-2), else follows up.
     pub(super) fn submit_modal_item_comment(
         &mut self,
         uid: String,
@@ -513,7 +513,7 @@ impl View {
         if needs_you {
             self.answer_item_decision_for(uid, Some(body.to_owned()), None, None, input, cx);
         } else {
-            self.submit_item_comment(uid, body, input, cx);
+            self.submit_item_followup_with_attachments(uid, body, input, false, cx);
         }
     }
 
@@ -636,7 +636,7 @@ impl View {
                 );
             }
             (_, None) => {
-                self.submit_item_comment_with_attachments(
+                self.submit_item_followup_with_attachments(
                     uid,
                     &combined_body,
                     input,
@@ -1503,6 +1503,7 @@ impl View {
                 uid,
                 body,
                 is_answer,
+                follow_up,
                 option_index,
                 decision_id,
                 ask_step_key,
@@ -1512,6 +1513,7 @@ impl View {
                 item.uid.clone(),
                 fc.text.clone(),
                 fc.is_answer,
+                fc.follow_up,
                 fc.option_index,
                 fc.decision_id.clone(),
                 fc.ask_step_key.clone(),
@@ -1564,6 +1566,9 @@ impl View {
                                                 "bot-item-failed-retry",
                                                 usize::try_from(fid).unwrap_or(0),
                                             ))
+                                            .debug_selector(move || {
+                                                format!("bot-item-failed-retry-{fid}")
+                                            })
                                             .cursor_pointer()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
@@ -1601,8 +1606,17 @@ impl View {
                                                         skip_remaining,
                                                         cx,
                                                     );
-                                                } else {
+                                                } else if follow_up {
                                                     // Submit directly without re-appending `Attached:` (`BOT-35`).
+                                                    this.submit_item_followup_with_attachments(
+                                                        uid.clone(),
+                                                        &body_retry,
+                                                        None,
+                                                        false,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    // Side comment (e.g. ITEM-9 with "Replying to" dismissed).
                                                     this.submit_item_comment_with_attachments(
                                                         uid.clone(),
                                                         &body_retry,
