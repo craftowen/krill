@@ -18,6 +18,11 @@ const TTL: Duration = Duration::from_mins(15);
 const LIST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 15 });
 const RETRY: Duration = LIST_TIMEOUT.saturating_add(Duration::from_secs(10));
 const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 10 });
+const SETTLE_RETRY_MIN: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(2)
+};
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_ITEMS: usize = 256;
 
@@ -62,8 +67,33 @@ pub(super) fn prewarm(context: &Context) {
 fn config_root(context: &Context) -> PathBuf {
     context
         .config
-        .clone()
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            context
+                .env
+                .get("OPENCODE_CONFIG_DIR")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            context
+                .env
+                .get("XDG_CONFIG_HOME")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).join("opencode"))
+        })
         .unwrap_or_else(|| context.home.join(".config/opencode"))
+}
+
+fn cache_key(context: &Context) -> Option<PathBuf> {
+    let root = config_root(context);
+    (root != context.home.join(".config/opencode")).then_some(root)
 }
 
 fn state_root(context: &Context) -> PathBuf {
@@ -82,7 +112,7 @@ fn cached(context: &Context) -> (Option<Models>, Option<&'static str>) {
 }
 
 fn ensure_cached(context: &Context) -> (Option<Models>, Option<&'static str>) {
-    let key = context.config.clone();
+    let key = cache_key(context);
     let mut cache = lock(&CACHE);
     if cache.len() >= 16 && !cache.contains_key(&key) {
         cache.pop_first();
@@ -146,13 +176,13 @@ fn run_opencode_models_with_timeout(
 ) -> Option<String> {
     let mut cmd = krill_proto::os::background_command(exe);
     cmd.arg("models")
-        .env("OPENCODE_CONFIG_DIR", cfg)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     for (k, v) in env {
         cmd.env(k, v);
     }
+    cmd.env("OPENCODE_CONFIG_DIR", cfg);
     let mut child = crate::child::spawn(crate::child::own_group(&mut cmd)).ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -375,6 +405,7 @@ pub(super) struct OpenCode;
 impl Adapter for OpenCode {
     fn catalog(&self, context: &Context) -> Value {
         let (models, failure) = cached(context);
+        let loading = models.is_none() && failure.is_none();
         let items: Vec<Value> = models
             .iter()
             .flat_map(|list| list.iter().map(OpenCodeModel::item))
@@ -384,14 +415,18 @@ impl Adapter for OpenCode {
         } else {
             NO_LIVE_CONTROL
         };
-        json!({
+        let mut out = json!({
             "agent": "opencode",
             "supported": false,
             "current": null,
             "items": items,
             "truncated": items.len() >= MAX_ITEMS,
             "reason": reason,
-        })
+        });
+        if loading {
+            set(&mut out, "loading", true.into());
+        }
+        out
     }
 
     fn control(&self, _context: &Context, _live: &Live<'_>, catalog: &mut Value) {
@@ -491,6 +526,20 @@ impl Adapter for OpenCode {
     }
 
     fn settle(&self, context: &Context) {
+        let key = cache_key(context);
+        {
+            let mut cache = lock(&CACHE);
+            if let Some(slot) = cache.get_mut(&key)
+                && slot.models.is_none()
+                && slot.failure.is_some()
+                && slot
+                    .attempted
+                    .is_none_or(|at| at.elapsed() >= SETTLE_RETRY_MIN)
+            {
+                slot.failure = None;
+                slot.attempted = None;
+            }
+        }
         let started = Instant::now();
         while started.elapsed() < SETTLE {
             let (models, failure) = cached(context);
@@ -614,5 +663,91 @@ not a valid line with spaces
             "grandchild pid {gpid_raw} must be killed on opencode models timeout"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn config_root_and_cache_key_normalize_host_and_env_and_settle_retries_failure() {
+        let home = PathBuf::from("/tmp/krill-oc-home");
+        let mut ctx_default = Context {
+            home: home.clone(),
+            cwd: home.clone(),
+            agent: "opencode".into(),
+            config: None,
+            env: BTreeMap::new(),
+        };
+        assert_eq!(config_root(&ctx_default), home.join(".config/opencode"));
+        assert_eq!(cache_key(&ctx_default), None);
+
+        ctx_default.config = Some(home.join(".config/opencode"));
+        assert_eq!(cache_key(&ctx_default), None);
+
+        let mut ctx_xdg = Context {
+            home: home.clone(),
+            cwd: home.clone(),
+            agent: "opencode".into(),
+            config: None,
+            env: BTreeMap::from([("XDG_CONFIG_HOME".to_owned(), "/tmp/krill-oc-xdg".to_owned())]),
+        };
+        assert_eq!(
+            config_root(&ctx_xdg),
+            PathBuf::from("/tmp/krill-oc-xdg/opencode")
+        );
+        assert_eq!(
+            cache_key(&ctx_xdg),
+            Some(PathBuf::from("/tmp/krill-oc-xdg/opencode"))
+        );
+
+        ctx_xdg.env.insert(
+            "OPENCODE_CONFIG_DIR".to_owned(),
+            "/tmp/krill-oc-dir".to_owned(),
+        );
+        assert_eq!(config_root(&ctx_xdg), PathBuf::from("/tmp/krill-oc-dir"));
+
+        // Seed a cold failure slot; explicit settle() must retry immediately (in test mode)
+        // and discover models from local fallback under the isolated config dir.
+        let root = std::env::temp_dir().join(format!(
+            "krill-opencode-settle-retry-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let ctx = Context {
+            home: root.join("home"),
+            cwd: root.clone(),
+            agent: "opencode".into(),
+            config: Some(cfg.clone()),
+            env: BTreeMap::new(),
+        };
+        let key = cache_key(&ctx);
+        {
+            let mut cache = lock(&CACHE);
+            cache.insert(
+                key.clone(),
+                Slot {
+                    models: None,
+                    failure: Some(LIST_FAILED),
+                    loaded: None,
+                    attempted: Some(Instant::now()),
+                },
+            );
+        }
+        std::fs::write(
+            cfg.join("opencode.json"),
+            r#"{"model":"anthropic/claude-sonnet-4-5"}"#,
+        )
+        .unwrap();
+        OpenCode.settle(&ctx);
+        let (models, failure) = cached(&ctx);
+        assert!(models.is_some(), "settle must retry cold failure slot");
+        assert_eq!(failure, None);
+        assert!(
+            models
+                .unwrap()
+                .iter()
+                .any(|m| m.id == "anthropic/claude-sonnet-4-5")
+        );
+        lock(&CACHE).remove(&key);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

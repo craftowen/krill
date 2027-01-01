@@ -12,6 +12,14 @@ pub(crate) fn prewarm_agy_launch(home: &std::path::Path, config: Option<std::pat
     pwa_rpc::composer::prewarm_agy_launch(home, config);
 }
 
+pub(crate) fn prewarm_provider_models(
+    home: &std::path::Path,
+    provider: &str,
+    account_home: Option<std::path::PathBuf>,
+) {
+    pwa_rpc::composer::prewarm_provider_models(home, provider, account_home);
+}
+
 pub(crate) fn evict_agy_models_cache() {
     pwa_rpc::composer::evict_agy_cache();
 }

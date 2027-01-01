@@ -3496,6 +3496,8 @@ catalog! {
         PICKER_WAIT => ("에이전트가 입력을 기다릴 때 바꿀 수 있습니다", "Available while the agent waits for input"),
         PICKER_MODEL_SEARCH_PLACEHOLDER => ("모델 검색…", "Search models…"),
         PICKER_MODEL_NO_MATCH => ("일치하는 모델이 없습니다", "No matching models"),
+        PICKER_MODEL_LOADING => ("모델 목록 불러오는 중...", "Loading models..."),
+        PICKER_MODEL_RETRY => ("다시 불러오기", "Retry"),
         PICKER_LOADING => ("모델 목록을 불러오는 중입니다", "Loading models…"),
         PICKER_UNAVAILABLE => ("이 세션에서는 실시간 모델 변경을 지원하지 않습니다", "Live model switching isn't available in this session"),
         PICKER_CLI_NOT_FOUND => ("Antigravity CLI를 찾을 수 없습니다", "Antigravity CLI was not found"),

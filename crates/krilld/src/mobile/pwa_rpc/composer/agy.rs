@@ -25,6 +25,11 @@ const RETRY: Duration = VERSION_TIMEOUT
     .saturating_add(Duration::from_secs(10));
 const MAX_BYTES: u64 = 64 * 1024;
 const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
+const SETTLE_RETRY_MIN: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(2)
+};
 const CONFIRM: Duration = Duration::from_secs(3);
 
 const NOT_INSTALLED: &str = "Antigravity CLI was not found on this computer.";
@@ -141,6 +146,82 @@ fn to_listed_models(families: &[Family]) -> Vec<krill_proto::agent::AgyListedMod
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgyTarget {
+    cache_key: Option<PathBuf>,
+    gemini_dir: Option<PathBuf>,
+    ssh: bool,
+}
+
+fn normalize_lex(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_eq_norm(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
+/// Normalizes an Antigravity `config` / `account_home` path so host default paths
+/// (`<home>`, `<home>/.gemini`, `<home>/.gemini/antigravity-cli`) always map to the native host
+/// keyring (`ssh = false`, `--gemini_dir=<home>/.gemini`, cache key `None`), and isolated profile
+/// paths (`<prof>`, `<prof>/.gemini`, `<prof>/.gemini/antigravity-cli`) never double-nest `.gemini`.
+fn normalize_agy_target(home: &Path, config: Option<&Path>) -> AgyTarget {
+    let norm_home = normalize_lex(home);
+    let host_gemini = norm_home.join(".gemini");
+    let host_agy = host_gemini.join("antigravity-cli");
+    let host_target = || AgyTarget {
+        cache_key: None,
+        gemini_dir: home.is_absolute().then(|| host_gemini.clone()),
+        ssh: false,
+    };
+
+    let Some(raw) = config.filter(|p| !p.as_os_str().is_empty()) else {
+        return host_target();
+    };
+    let norm_dir = normalize_lex(raw);
+    if norm_dir.as_os_str().is_empty()
+        || path_eq_norm(&norm_dir, &norm_home)
+        || path_eq_norm(&norm_dir, &host_gemini)
+        || path_eq_norm(&norm_dir, &host_agy)
+    {
+        return host_target();
+    }
+
+    let last = norm_dir.file_name().and_then(|s| s.to_str());
+    let parent = norm_dir.parent();
+    let parent_last = parent.and_then(|p| p.file_name()).and_then(|s| s.to_str());
+    let gemini_dir = if last == Some("antigravity-cli")
+        && parent_last == Some(".gemini")
+        && let Some(p) = parent
+    {
+        p.to_path_buf()
+    } else if last == Some(".gemini") {
+        norm_dir
+    } else {
+        norm_dir.join(".gemini")
+    };
+    if path_eq_norm(&gemini_dir, &host_gemini) {
+        return host_target();
+    }
+    AgyTarget {
+        cache_key: Some(gemini_dir.clone()),
+        gemini_dir: Some(gemini_dir),
+        ssh: true,
+    }
+}
+
 /// Peeks the cached Antigravity model listing and folds a level model ID (e.g.
 /// `gemini-4-argon-medium`) onto its listed family + effort (`("gemini-4-argon", "medium")`) so
 /// effort stays adjustable after launch (Orca `c5de2672` / `#46941`).
@@ -150,10 +231,15 @@ pub(crate) fn fold_listed_family(
     model: &str,
     effort: Option<&str>,
 ) -> Option<(String, String)> {
+    let key = krill_proto::os::home_dir().map_or_else(
+        || config.map(Path::to_path_buf),
+        |home| normalize_agy_target(&home, config).cache_key,
+    );
     let families = {
         let cache = lock(&CACHE);
         cache
-            .get(&config.map(Path::to_path_buf))
+            .get(&key)
+            .or_else(|| cache.get(&config.map(Path::to_path_buf)))
             .or_else(|| cache.get(&None))
             .and_then(|slot| slot.families.clone())
     }?;
@@ -177,29 +263,33 @@ fn cached(context: &Context) -> (Option<Families>, Option<&'static str>) {
 }
 
 fn ensure_cached(home: &Path, config: Option<PathBuf>) -> (Option<Families>, Option<&'static str>) {
+    let target = normalize_agy_target(home, config.as_deref());
+    let key = target.cache_key;
     let mut cache = lock(&CACHE);
-    if cache.len() >= 16 && !cache.contains_key(&config) {
+    if cache.len() >= 16 && !cache.contains_key(&key) {
         cache.pop_first();
     }
-    let slot = cache.entry(config.clone()).or_default();
+    let slot = cache.entry(key.clone()).or_default();
     if slot.loaded.is_none_or(|at| at.elapsed() >= TTL)
         && slot.attempted.is_none_or(|at| at.elapsed() >= RETRY)
     {
         slot.attempted = Some(Instant::now());
         let home = home.to_path_buf();
+        let raw_config = config;
         std::thread::Builder::new()
             .name("agy-models".into())
-            .spawn(move || refresh(config, &home))
+            .spawn(move || refresh(raw_config.as_deref(), &home))
             .ok();
     }
     (slot.families.clone(), slot.failure)
 }
 
-fn refresh(config: Option<PathBuf>, home: &Path) {
+fn refresh(config: Option<&Path>, home: &Path) {
+    let target = normalize_agy_target(home, config);
     let gen_before = direct::agy::current_listing_generation();
-    let result = fetch_gated(config.as_deref(), home);
+    let result = fetch_gated_target(&target, home);
     let mut cache = lock(&CACHE);
-    let slot = cache.entry(config).or_default();
+    let slot = cache.entry(target.cache_key).or_default();
     match result {
         Ok(families) => {
             // Discard stale listing if an account operation ran while we were fetching.
@@ -303,30 +393,31 @@ fn fetch(config: Option<&Path>, home: &Path) -> Result<Vec<Family>, &'static str
     }
 }
 
+#[cfg(all(test, unix))]
 fn fetch_gated(config: Option<&Path>, home: &Path) -> Result<Vec<Family>, FetchError> {
+    let target = normalize_agy_target(home, config);
+    fetch_gated_target(&target, home)
+}
+
+fn fetch_gated_target(target: &AgyTarget, home: &Path) -> Result<Vec<Family>, FetchError> {
     let exe = direct::agy_exe()
         .or_else(|| krill_proto::agent::which("agy", home.join(".local/bin").as_os_str()))
         .ok_or(FetchError::Failed(NOT_INSTALLED))?;
     let gate = direct::agy::enter_listing().map_err(|_| FetchError::Stopped)?;
     // Native host `agy models` uses the host credential store directly (Orca parity);
     // only explicit isolated `--gemini_dir` configs enable forced file storage.
-    let ssh = config.is_some();
+    let ssh = target.ssh;
     match verify_exe_status(&exe, ssh, gate.cancel_flag())? {
         VerifiedExe::Ok => {}
         VerifiedExe::TooOld(_) => return Err(FetchError::Failed(UNVERIFIED)),
         VerifiedExe::Failed(reason) => return Err(FetchError::Failed(reason)),
     }
     let mut args = Vec::new();
-    if let Some(dir) = config {
-        let gemini = dir.join(".gemini");
+    if let Some(ref gemini) = target.gemini_dir {
         args.push(format!(
             "--gemini_dir={}",
             gemini.to_str().ok_or(FetchError::Failed(LIST_FAILED))?
         ));
-    } else if home.is_absolute()
-        && let Some(gemini) = home.join(".gemini").to_str()
-    {
-        args.push(format!("--gemini_dir={gemini}"));
     }
     args.push("models".to_owned());
     let output = match direct::agy::run_agy_cancellable(
@@ -1095,12 +1186,17 @@ fn has_native_ui(screen: &Screen, families: &[Family]) -> bool {
 impl Adapter for Agy {
     fn catalog(&self, context: &Context) -> Value {
         let (families, failure) = cached(context);
+        let loading = families.is_none() && failure.is_none();
         let reason = failure.unwrap_or(if families.is_some() { WAIT } else { LOADING });
         let items = families
             .iter()
             .flat_map(|families| families.iter().map(Family::item))
             .collect::<Vec<_>>();
-        json!({"agent":"agy","supported":false,"current":null,"items":items,"truncated":false,"reason":reason})
+        let mut out = json!({"agent":"agy","supported":false,"current":null,"items":items,"truncated":false,"reason":reason});
+        if loading {
+            set(&mut out, "loading", true.into());
+        }
+        out
     }
 
     fn control(&self, context: &Context, live: &Live<'_>, catalog: &mut Value) {
@@ -1295,11 +1391,15 @@ impl Adapter for Agy {
     }
 
     fn settle(&self, context: &Context) {
+        let key = normalize_agy_target(&context.home, context.config.as_deref()).cache_key;
         {
             let mut cache = lock(&CACHE);
-            if let Some(slot) = cache.get_mut(&context.config)
+            if let Some(slot) = cache.get_mut(&key)
                 && slot.families.is_none()
                 && slot.failure.is_some()
+                && slot
+                    .attempted
+                    .is_none_or(|at| at.elapsed() >= SETTLE_RETRY_MIN)
             {
                 slot.failure = None;
                 slot.attempted = None;

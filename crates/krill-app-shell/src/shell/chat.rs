@@ -106,6 +106,10 @@ pub(crate) struct ComposerMeta {
     pub efforts: Vec<String>,
     pub supported: bool,
     pub effort_supported: bool,
+    /// True while the daemon (or a pending provider switch) is still discovering models.
+    pub models_loading: bool,
+    /// Last model-list discovery error when `models` is empty and no longer loading.
+    pub models_error: Option<String>,
     /// Populated ONLY when `supported == false` (never for normal-state helper prose).
     pub unavailable_reason: Option<String>,
     /// Populated ONLY when a `set_model` or `set_effort` call fails or returns `applied == false`.
@@ -647,6 +651,8 @@ impl SessionChatLog {
         self.agent = agent;
         self.meta.models.clear();
         self.meta.model_label = None;
+        self.meta.models_loading = true;
+        self.meta.models_error = None;
     }
 
     pub(super) fn reset_transcript(&mut self) {
@@ -1703,7 +1709,11 @@ pub(crate) struct ChatState {
     copied_scheduled_timer: Option<Task<()>>,
     pub quick_menu: BTreeSet<ChatKey>,
     pub composer_popover: BTreeMap<ChatKey, ModelPickerState>,
-    composer_models_in_flight: BTreeSet<ChatKey>,
+    composer_models_in_flight: BTreeMap<ChatKey, String>,
+    composer_models_retry_tasks: BTreeMap<ChatKey, Task<()>>,
+    composer_models_retry_attempts: BTreeMap<ChatKey, u8>,
+    composer_models_bot_fallback_in_flight: BTreeSet<ChatKey>,
+    composer_models_bot_fallback_tried: BTreeSet<ChatKey>,
     pub(super) finds: BTreeMap<ChatKey, ChatFindState>,
     composer_poll_tasks: BTreeMap<ChatKey, Task<()>>,
     composer_poll_generations: BTreeMap<ChatKey, u64>,
@@ -3051,8 +3061,24 @@ pub(crate) fn apply_composer_models_json(raw: &str, meta: &mut ComposerMeta) {
     }
     if let Some(items) = data.get("items").and_then(serde_json::Value::as_array) {
         let parsed = parse_composer_items(items);
-        if !parsed.is_empty() {
+        if parsed.is_empty() {
+            let reason_text = data
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let loading = data
+                .get("loading")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| {
+                    reason_text.is_some_and(|r| r.to_ascii_lowercase().contains("still loading"))
+                });
+            meta.models_loading = loading;
+            meta.models_error = (!loading).then(|| reason_text.map(str::to_owned)).flatten();
+        } else {
             meta.models = parsed;
+            meta.models_loading = false;
+            meta.models_error = None;
         }
     }
     meta.model_queued = data
@@ -4707,6 +4733,10 @@ impl Shell {
         chat.composer_poll_generations.remove(&old_key);
         chat.composer_applies.remove(&old_key);
         chat.composer_models_in_flight.remove(&old_key);
+        chat.composer_models_retry_tasks.remove(&old_key);
+        chat.composer_models_retry_attempts.remove(&old_key);
+        chat.composer_models_bot_fallback_in_flight.remove(&old_key);
+        chat.composer_models_bot_fallback_tried.remove(&old_key);
         chat.last_composer_poll.remove(&old_key);
         chat.earlier_tasks.remove(&old_key);
         chat.earlier_retry_after.remove(&old_key);
@@ -5148,7 +5178,12 @@ impl Shell {
         }
         chat.resume_search.retain(|key, _| keep(key));
         chat.resolved_bot_cards.retain(|(key, _), _| keep(key));
-        chat.composer_models_in_flight.retain(keep);
+        chat.composer_models_in_flight.retain(|key, _| keep(key));
+        chat.composer_models_retry_tasks.retain(|key, _| keep(key));
+        chat.composer_models_retry_attempts
+            .retain(|key, _| keep(key));
+        chat.composer_models_bot_fallback_in_flight.retain(keep);
+        chat.composer_models_bot_fallback_tried.retain(keep);
         chat.finds.retain(|key, _| keep(key));
         chat.composer_poll_tasks.retain(|key, _| keep(key));
         chat.composer_poll_generations.retain(|key, _| keep(key));
@@ -6787,6 +6822,183 @@ impl Shell {
         )))
     }
 
+    pub(super) fn stop_composer_models_retry(&mut self, key: &ChatKey) {
+        self.chat.composer_models_retry_tasks.remove(key);
+        self.chat.composer_models_retry_attempts.remove(key);
+    }
+
+    pub(super) fn retry_chat_composer_models(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+        self.stop_composer_models_retry(key);
+        self.chat.composer_models_in_flight.remove(key);
+        self.chat.composer_models_bot_fallback_tried.remove(key);
+        let log = self.chat.logs.entry(key.clone()).or_default();
+        log.meta.models_loading = true;
+        log.meta.models_error = None;
+        self.refresh_chat_composer(key, true, cx);
+        cx.notify();
+    }
+
+    fn schedule_composer_models_retry(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+        const MAX_RETRIES: u8 = 20;
+        const RETRY_INTERVAL: Duration = Duration::from_millis(600);
+        if !self.is_model_picker_open(key)
+            || self.chat.composer_models_retry_tasks.contains_key(key)
+        {
+            return;
+        }
+        let attempts = self
+            .chat
+            .composer_models_retry_attempts
+            .get(key)
+            .copied()
+            .unwrap_or(0);
+        if attempts >= MAX_RETRIES {
+            let log = self.chat.logs.entry(key.clone()).or_default();
+            if log.meta.models.is_empty() && log.meta.models_loading {
+                log.meta.models_loading = false;
+                if log.meta.models_error.is_none() {
+                    log.meta.models_error = Some(
+                        "Model list did not finish loading. Try again in a moment.".to_owned(),
+                    );
+                }
+                cx.notify();
+            }
+            return;
+        }
+        self.chat
+            .composer_models_retry_attempts
+            .insert(key.clone(), attempts.saturating_add(1));
+        let retry_key = key.clone();
+        let retry_agent = krill_proto::agent::canonical_id(&self.chat_agent_id(key, cx)).to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RETRY_INTERVAL).await;
+            this.update(cx, |this, cx| {
+                this.chat.composer_models_retry_tasks.remove(&retry_key);
+                if !this.is_model_picker_open(&retry_key) {
+                    return;
+                }
+                let cur_agent =
+                    krill_proto::agent::canonical_id(&this.chat_agent_id(&retry_key, cx))
+                        .to_owned();
+                if !retry_agent.is_empty() && !cur_agent.is_empty() && retry_agent != cur_agent {
+                    return;
+                }
+                let still_empty = this
+                    .chat
+                    .logs
+                    .get(&retry_key)
+                    .is_none_or(|log| log.meta.models.is_empty());
+                if !still_empty {
+                    this.chat.composer_models_retry_attempts.remove(&retry_key);
+                    return;
+                }
+                this.refresh_chat_composer(&retry_key, true, cx);
+            })
+            .ok();
+        });
+        self.chat
+            .composer_models_retry_tasks
+            .insert(key.clone(), task);
+    }
+
+    fn try_bot_models_fallback(&mut self, key: &ChatKey, agent_id: &str, cx: &mut Context<Self>) {
+        let canon = krill_proto::agent::canonical_id(agent_id).to_owned();
+        if canon.is_empty()
+            || self.bound_bot_id_for_chat(key, cx).is_none()
+            || self
+                .chat
+                .composer_models_bot_fallback_in_flight
+                .contains(key)
+            || self.chat.composer_models_bot_fallback_tried.contains(key)
+        {
+            return;
+        }
+        let Some(rpc) = self.bot_rpc_on(&key.0) else {
+            return;
+        };
+        self.chat
+            .composer_models_bot_fallback_in_flight
+            .insert(key.clone());
+        self.chat
+            .composer_models_bot_fallback_tried
+            .insert(key.clone());
+        let task_key = key.clone();
+        let query_agent = canon.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    krill_bots_ui::bots::rpc::call_checked(
+                        &rpc,
+                        &krill_proto::bots::BotRpcRequest::ListAgentModels {
+                            agent_id: query_agent,
+                        },
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.chat
+                    .composer_models_bot_fallback_in_flight
+                    .remove(&task_key);
+                let cur_agent =
+                    krill_proto::agent::canonical_id(&this.chat_agent_id(&task_key, cx)).to_owned();
+                if !cur_agent.is_empty() && cur_agent != canon {
+                    return;
+                }
+                let log = this.chat.logs.entry(task_key.clone()).or_default();
+                if !log.meta.models.is_empty() {
+                    return;
+                }
+                match res {
+                    Ok(krill_proto::bots::BotRpcResponse::AgentModels(reply)) => {
+                        let items: Vec<ComposerModelItem> = reply
+                            .models
+                            .into_iter()
+                            .filter(|m| !m.id.trim().is_empty())
+                            .map(|m| ComposerModelItem {
+                                label: if m.label.trim().is_empty() {
+                                    m.id.clone()
+                                } else {
+                                    m.label
+                                },
+                                id: m.id,
+                                efforts: Vec::new(),
+                                default_effort: None,
+                            })
+                            .collect();
+                        if !items.is_empty() {
+                            log.meta.models = items;
+                            log.meta.models_loading = false;
+                            log.meta.models_error = None;
+                            this.stop_composer_models_retry(&task_key);
+                            cx.notify();
+                        } else if let Some(reason) = reply.reason.filter(|s| !s.trim().is_empty()) {
+                            if reason.to_ascii_lowercase().contains("still loading") {
+                                log.meta.models_loading = true;
+                                log.meta.models_error = None;
+                                this.schedule_composer_models_retry(&task_key, cx);
+                            } else {
+                                log.meta.models_loading = false;
+                                log.meta.models_error = Some(reason);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if log.meta.models_error.is_none() && !err.trim().is_empty() {
+                            log.meta.models_loading = false;
+                            log.meta.models_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_chat_composer(
         &mut self,
         key: &ChatKey,
@@ -6796,13 +7008,18 @@ impl Shell {
         if self.is_remote_host_offline(&key.0, cx) {
             return;
         }
+        let req_agent = krill_proto::agent::canonical_id(&self.chat_agent_id(key, cx)).to_owned();
         if self
             .chat
             .composer_applies
             .get(key)
             .is_some_and(|a| a.in_flight.is_some())
             || self.chat.logs.get(key).is_some_and(|log| log.meta.pending)
-            || (!include_models && self.chat.composer_models_in_flight.contains(key))
+        {
+            return;
+        }
+        if let Some(in_flight_agent) = self.chat.composer_models_in_flight.get(key)
+            && (!include_models || in_flight_agent == &req_agent)
         {
             return;
         }
@@ -6813,7 +7030,9 @@ impl Shell {
         let session = key.1.0;
         let poll_gen = self.bump_composer_poll_gen(key);
         if include_models {
-            self.chat.composer_models_in_flight.insert(key.clone());
+            self.chat
+                .composer_models_in_flight
+                .insert(key.clone(), req_agent.clone());
         }
         self.chat
             .last_composer_poll
@@ -6853,19 +7072,46 @@ impl Shell {
                 {
                     return;
                 }
-                let log = this.chat.logs.entry(task_key.clone()).or_default();
-                let prev_meta = log.meta.clone();
-                let prev_agent = log.agent.clone();
-                if let Some(raw) = status_raw
-                    && let Some(agent) = apply_composer_status_json(&raw, &mut log.meta)
-                    && log.agent.is_empty()
-                {
-                    log.agent = agent;
+                let cur_agent =
+                    krill_proto::agent::canonical_id(&this.chat_agent_id(&task_key, cx)).to_owned();
+                let stale_provider =
+                    !req_agent.is_empty() && !cur_agent.is_empty() && req_agent != cur_agent;
+                let mut should_retry_loading = false;
+                let mut should_try_bot_fallback = false;
+                let changed = {
+                    let log = this.chat.logs.entry(task_key.clone()).or_default();
+                    let prev_meta = log.meta.clone();
+                    let prev_agent = log.agent.clone();
+                    if let Some(raw) = status_raw
+                        && let Some(agent) = apply_composer_status_json(&raw, &mut log.meta)
+                        && log.agent.is_empty()
+                    {
+                        log.agent = agent;
+                    }
+                    if include_models && !stale_provider {
+                        if let Some(raw) = models_raw {
+                            apply_composer_models_json(&raw, &mut log.meta);
+                        }
+                        if log.meta.models.is_empty() {
+                            if log.meta.models_loading {
+                                should_retry_loading = true;
+                            } else {
+                                should_try_bot_fallback = true;
+                            }
+                        } else {
+                            this.chat.composer_models_retry_attempts.remove(&task_key);
+                            this.chat
+                                .composer_models_bot_fallback_tried
+                                .remove(&task_key);
+                        }
+                    }
+                    log.meta != prev_meta || log.agent != prev_agent
+                };
+                if should_retry_loading {
+                    this.schedule_composer_models_retry(&task_key, cx);
+                } else if should_try_bot_fallback {
+                    this.try_bot_models_fallback(&task_key, &cur_agent, cx);
                 }
-                if let Some(raw) = models_raw {
-                    apply_composer_models_json(&raw, &mut log.meta);
-                }
-                let changed = log.meta != prev_meta || log.agent != prev_agent;
                 this.sync_auto_continue(&task_key, cx);
                 if changed {
                     cx.notify();
@@ -7249,6 +7495,8 @@ impl Shell {
                             log.meta.current_model_id = None;
                             log.meta.model_label = None;
                             log.meta.effort = None;
+                            log.meta.models_loading = true;
+                            log.meta.models_error = None;
                         }
                         if let Some(staged_label) = staged_target {
                             this.notice = Some(
@@ -7262,6 +7510,17 @@ impl Shell {
                                 ctext::AGENT_SWITCH_DONE_NOTICE.format(&[("agent", &agent_label)]),
                             );
                             this.chat.composer_applies.remove(&task_key);
+                            this.stop_composer_models_retry(&task_key);
+                            this.chat.composer_models_in_flight.remove(&task_key);
+                            this.chat
+                                .composer_models_bot_fallback_tried
+                                .remove(&task_key);
+                            if let Some(log) = this.chat.logs.get_mut(&task_key)
+                                && log.meta.models.is_empty()
+                            {
+                                log.meta.models_loading = true;
+                                log.meta.models_error = None;
+                            }
                             this.poll_visible_chats(cx);
                             this.refresh_chat_composer(&task_key, true, cx);
                         }
@@ -7348,6 +7607,7 @@ impl Shell {
         let mut closed = false;
         closed |= self.chat.quick_menu.remove(key);
         closed |= self.chat.composer_popover.remove(key).is_some();
+        self.stop_composer_models_retry(key);
         closed |= self.chat.permission_picker.remove(key);
         closed |= self.chat.agy_auth_picker.remove(key);
         closed |= self.chat.resume_search.remove(key).is_some();
@@ -7369,6 +7629,7 @@ impl Shell {
                 .as_deref()
                 .is_some_and(|w| self.chat_model_search_is_focused(key, w, cx));
             self.chat.composer_popover.remove(key);
+            self.stop_composer_models_retry(key);
             if search_had_focus
                 && let Some(window) = window
                 && let Some(input) = self.chat.inputs.get(key).map(|(input, _)| input.clone())
@@ -7379,6 +7640,8 @@ impl Shell {
             return;
         }
         self.close_all_composer_popovers(key);
+        self.chat.composer_models_retry_attempts.remove(key);
+        self.chat.composer_models_bot_fallback_tried.remove(key);
         if let Some(ac) = self.chat.autocomplete.get_mut(key) {
             ac.dismiss_current();
         }
