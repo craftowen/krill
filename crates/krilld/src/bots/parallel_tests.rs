@@ -111,8 +111,47 @@ impl Chat {
     }
 
     fn open_with(label: &str, permission: Permission) -> Self {
+        Self::open_with_options(label, permission, false)
+    }
+
+    fn open_with_workspace(label: &str) -> Self {
+        Self::open_with_options(label, Permission::Yolo, true)
+    }
+
+    fn open_with_options(label: &str, permission: Permission, with_workspace: bool) -> Self {
         let fx = Fixture::with_fake(&format!("parallel-{label}"), FAKE_CLAUDE);
-        let bot = fx.bot(permission);
+        let mut bot = fx.bot(permission);
+        if with_workspace {
+            let repo = fx.state.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let repo_str = repo.to_string_lossy().into_owned();
+            bot = fx
+                .mgr()
+                .store()
+                .update_bot(
+                    krill_proto::bots::UpdateBotParams {
+                        bot_id: bot.id.clone(),
+                        name: None,
+                        description: None,
+                        emoji: krill_proto::bots::FieldPatch::Unchanged,
+                        avatar: krill_proto::bots::FieldPatch::Unchanged,
+                        agent_id: None,
+                        model: krill_proto::bots::FieldPatch::Unchanged,
+                        effort: krill_proto::bots::FieldPatch::Unchanged,
+                        permission_mode: None,
+                        workspace: krill_proto::bots::FieldPatch::Set(repo_str),
+                        paused: None,
+                        first_run_completed: None,
+                        notifications: None,
+                        schedules: None,
+                        look_around: None,
+                        memory_tidy: None,
+                        mcp_tools: None,
+                    },
+                    1_001,
+                )
+                .unwrap();
+        }
         let started = fx.mgr().handle_rpc(
             &fx.reg,
             BotRpcRequest::WithCapabilities {
@@ -437,7 +476,7 @@ fn corrections_join_the_turn_they_are_about() {
 
 #[test]
 fn a_write_waits_for_the_work_it_builds_on() {
-    let chat = Chat::open("after");
+    let chat = Chat::open_with_workspace("after");
     chat.hold(&["QB2로 돌릴", "로그인", "커밋"]);
     chat.say(RESEARCH);
     chat.say("로그인 버그 고쳐줘");

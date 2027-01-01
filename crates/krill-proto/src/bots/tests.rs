@@ -5374,6 +5374,66 @@ fn cancel_queued_bot_prompt_wire_layout_is_fixed_and_redacts_debug() {
     );
 }
 
+#[test]
+fn promote_queued_bot_prompt_wire_layout_is_fixed_and_redacts_debug() {
+    let bot_id = BotId::new("bot-promote-1").unwrap();
+    let req = BotRpcRequest::PromoteQueuedBotPrompt {
+        bot_id: bot_id.clone(),
+        session_id: crate::SessionId(42),
+        prompt: "private queued promote".to_owned(),
+    };
+    assert!(!req.is_read_only());
+    let dbg = format!("{req:?}");
+    assert!(dbg.contains("PromoteQueuedBotPrompt"));
+    assert!(!dbg.contains("private queued promote"));
+
+    let body = req.encode_wire_body().unwrap();
+    assert_eq!(body.first().copied(), Some(126));
+    let frame = req.encode().unwrap();
+    let (kind, decoded_body) = crate::ipc::read_frame(&mut frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(kind, BOT_REQ);
+    assert_eq!(BotRpcRequest::decode(kind, &decoded_body).unwrap(), req);
+
+    let json = serde_json::to_string(&req).unwrap();
+    assert_eq!(serde_json::from_str::<BotRpcRequest>(&json).unwrap(), req);
+
+    // Response roundtrip and tag 58.
+    let resp = BotRpcResponse::BotQueuedPromptPromoted(BotQueuedPromptPromoted {
+        promoted: true,
+        already_started: false,
+        item_id: Some("item-99".to_owned()),
+    });
+    let resp_body = resp.encode_wire_body().unwrap();
+    assert_eq!(resp_body.first().copied(), Some(58));
+    let resp_frame = resp.encode().unwrap();
+    let (resp_kind, decoded_resp_body) = crate::ipc::read_frame(&mut resp_frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp_kind, BOT_REPLY);
+    assert_eq!(
+        BotRpcResponse::decode(resp_kind, &decoded_resp_body).unwrap(),
+        resp
+    );
+    let resp_json = serde_json::to_string(&resp).unwrap();
+    assert_eq!(
+        serde_json::from_str::<BotRpcResponse>(&resp_json).unwrap(),
+        resp
+    );
+    let resp_dbg = format!("{resp:?}");
+    assert!(resp_dbg.contains("BotQueuedPromptPromoted"));
+    assert!(resp_dbg.contains("item-99"));
+
+    // Prior request tag 125 stays intact (N-1 postcard compatibility).
+    let prev = BotRpcRequest::CancelQueuedBotPrompt {
+        bot_id,
+        session_id: crate::SessionId(42),
+        prompt: "p".to_owned(),
+    };
+    assert_eq!(prev.encode_wire_body().unwrap().first().copied(), Some(125));
+}
+
 /// Workroom fields added after v0.6.0 must not move a single byte an N-1 decoder reads, and JSON
 /// written by a v0.6.0 daemon must still parse.
 #[test]

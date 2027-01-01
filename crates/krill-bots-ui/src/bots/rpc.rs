@@ -488,6 +488,7 @@ fn wakes_session(req: &BotRpcRequest) -> bool {
             | BotRpcRequest::TakeoverBotTerminal { .. }
             | BotRpcRequest::SendBotParallelTurn { .. }
             | BotRpcRequest::SendBotParallelTurnFollowUp { .. }
+            | BotRpcRequest::PromoteQueuedBotPrompt { .. }
     )
 }
 
@@ -1004,6 +1005,45 @@ pub fn cancel_queued_prompt(
             Err(CancelQueuedError::NotQueued)
         }
         Err(err) => Err(CancelQueuedError::Failed(err)),
+    }
+}
+
+/// Outcome when promoting a single queued follow-up prompt into its own parallel work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromoteQueuedError {
+    /// The prompt already started running or is no longer in `pending_turns`.
+    AlreadyStarted,
+    /// The connected daemon predates `PromoteQueuedBotPrompt`.
+    Unsupported,
+    /// Any other RPC or transport error.
+    Failed(String),
+}
+
+/// Promotes at most one queued follow-up prompt matching `prompt.trim()` on `session_id` into its
+/// own parallel work immediately.
+pub fn promote_queued_prompt(
+    call: &BotRpcCall,
+    bot_id: BotId,
+    session_id: SessionId,
+    prompt: String,
+) -> Result<Option<String>, PromoteQueuedError> {
+    let req = BotRpcRequest::PromoteQueuedBotPrompt {
+        bot_id,
+        session_id,
+        prompt,
+    };
+    match call_checked_on(call, &req, None) {
+        Ok(BotRpcResponse::BotQueuedPromptPromoted(res)) if res.promoted => Ok(res.item_id),
+        Ok(BotRpcResponse::BotQueuedPromptPromoted(res)) if res.already_started => {
+            Err(PromoteQueuedError::AlreadyStarted)
+        }
+        Ok(BotRpcResponse::BotQueuedPromptPromoted(_)) => Err(PromoteQueuedError::AlreadyStarted),
+        Ok(_) => Err(PromoteQueuedError::Failed(unexpected_response_error())),
+        Err(err) if is_unsupported_structured_error(&err) => Err(PromoteQueuedError::Unsupported),
+        Err(err) if err.contains("already started") || err.contains("no longer queued") => {
+            Err(PromoteQueuedError::AlreadyStarted)
+        }
+        Err(err) => Err(PromoteQueuedError::Failed(err)),
     }
 }
 

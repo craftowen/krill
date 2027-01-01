@@ -2560,6 +2560,14 @@ fn screenshot_p0_raw_image_path_preamble_sending_reset_rebind_and_later_turn_evi
             .chat
             .cancelling_pending_prompts
             .insert((key.clone(), 999));
+        shell
+            .chat
+            .promoting_pending_prompts
+            .insert((key.clone(), 104));
+        shell
+            .chat
+            .promoting_pending_prompts
+            .insert((key.clone(), 998));
         shell.rebind_chat_session(
             &krill_app_core::hosts::HostId::Local,
             SESSION,
@@ -2600,6 +2608,31 @@ fn screenshot_p0_raw_image_path_preamble_sending_reset_rebind_and_later_turn_evi
                     .cancelling_pending_prompts
                     .contains(&(next_key.clone(), 999)),
             "orphaned cancelling key must be dropped on rebind"
+        );
+        assert!(
+            !shell
+                .chat
+                .promoting_pending_prompts
+                .contains(&(key.clone(), 104)),
+            "old promoting key must be removed on rebind"
+        );
+        assert!(
+            shell
+                .chat
+                .promoting_pending_prompts
+                .contains(&(next_key.clone(), 104)),
+            "active promoting key must migrate to new_key on rebind"
+        );
+        assert!(
+            !shell
+                .chat
+                .promoting_pending_prompts
+                .contains(&(key.clone(), 998))
+                && !shell
+                    .chat
+                    .promoting_pending_prompts
+                    .contains(&(next_key.clone(), 998)),
+            "orphaned promoting key must be dropped on rebind"
         );
     });
 }

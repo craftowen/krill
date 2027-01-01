@@ -2591,6 +2591,44 @@ impl BotRuntime {
         taken
     }
 
+    /// Removes the first queued turn accepted by `matches(turn_seq, prompt)` along with its
+    /// original queue index so callers can restore it losslessly if a downstream step fails.
+    pub(crate) fn take_first_queued_turn_with_index(
+        &self,
+        session_id: SessionId,
+        matches: impl Fn(u64, &str) -> bool,
+    ) -> Option<(usize, QueuedBotTurn)> {
+        let removed = {
+            let mut meta_map = lock(&self.inner.turn_meta);
+            let meta = meta_map.get_mut(&session_id)?;
+            let idx = meta
+                .pending_turns
+                .iter()
+                .position(|turn| matches(turn.turn_seq, &turn.prompt))?;
+            meta.pending_turns.remove(idx).map(|turn| (idx, turn))
+        };
+        if removed.is_some() {
+            self.inner.persist_bindings();
+        }
+        removed
+    }
+
+    /// Restores a previously removed queued turn at `index` (clamped to queue length).
+    pub(crate) fn restore_queued_turn(
+        &self,
+        session_id: SessionId,
+        index: usize,
+        turn: QueuedBotTurn,
+    ) {
+        {
+            let mut meta_map = lock(&self.inner.turn_meta);
+            let meta = meta_map.entry(session_id).or_default();
+            let at = index.min(meta.pending_turns.len());
+            meta.pending_turns.insert(at, turn);
+        }
+        self.inner.persist_bindings();
+    }
+
     /// The item `session_id` works on beside Home, when the router opened it for one.
     pub(crate) fn parallel_lane(&self, session_id: SessionId) -> Option<ParallelLane> {
         lock(&self.inner.turn_meta).get(&session_id)?.lane.clone()

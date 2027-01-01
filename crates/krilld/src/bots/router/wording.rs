@@ -329,6 +329,234 @@ const WRITE_EN: &[&str] = &[
     "generate",
     "edit",
 ];
+/// Words that refer to external services/assets rather than local workspace code/files.
+const EXTERNAL_TARGET_CUES: Cues = &[
+    &['계', '정'],
+    &['가', '입'],
+    &['서', '버'],
+    &['인', '스', '턴', '스'],
+    &['클', '라', '우', '드'],
+    &['오', '라', '클'],
+    &['영', '상'],
+    &['동', '영', '상'],
+    &['이', '미', '지'],
+    &['그', '림'],
+    &['사', '진'],
+    &['메', '일'],
+    &['이', '메', '일'],
+    &['슬', '랙'],
+    &['카', '톡'],
+    &['카', '카', '오'],
+    &['디', '스', '코', '드'],
+    &['일', '정'],
+    &['캘', '린', '더'],
+    &['브', '라', '우', '저'],
+    &['프', '로', '필'],
+    &['유', '튜', '브'],
+    &['스', '레', '드'],
+    &['노', '션'],
+    &['리', '니', '어'],
+    &['지', '라'],
+];
+const EXTERNAL_TARGET_EN: &[&str] = &[
+    "account",
+    "signup",
+    "server",
+    "instance",
+    "cloud",
+    "oracle",
+    "aws",
+    "gcp",
+    "azure",
+    "video",
+    "image",
+    "photo",
+    "mail",
+    "email",
+    "gmail",
+    "slack",
+    "kakao",
+    "kakaotalk",
+    "discord",
+    "calendar",
+    "event",
+    "browser",
+    "aside",
+    "profile",
+    "youtube",
+    "threads",
+    "notion",
+    "linear",
+    "jira",
+    "vm",
+];
+/// Imperative cues that mark an external action request even without a local write verb.
+const EXTERNAL_ACTION_ORDERS: Cues = &[
+    &['생', '성', '해'],
+    &['가', '입', '해'],
+    &['만', '들', '어', '보'],
+    &['만', '들', '어', '주'],
+    &['만', '들', '어', '줘'],
+    &['해', '보', '자'],
+    &['이', '전', '해'],
+    &['올', '려', '줘'],
+    &['보', '내', '줘'],
+    &['등', '록', '해'],
+];
+/// Words indicating local workspace code/file edits, which override [`EXTERNAL_TARGET_CUES`].
+const LOCAL_WRITE_CUES: Cues = &[
+    &['파', '일'],
+    &['코', '드'],
+    &['소', '스'],
+    &['모', '듈'],
+    &['함', '수'],
+    &['메', '서', '드'],
+    &['클', '래', '스'],
+    &['구', '조', '체'],
+    &['컴', '포', '넌', '트'],
+    &['버', '그'],
+    &['로', '직'],
+    &['스', '크', '립', '트'],
+    &['테', '스', '트'],
+    &['쿼', '리'],
+    &['스', '키', '마'],
+    &['마', '이', '그', '레', '이', '션'],
+    &['엔', '드', '포', '인', '트'],
+    &['라', '우', '터'],
+    &['핸', '들', '러'],
+    &['미', '들', '웨', '어'],
+    &['패', '키', '지'],
+    &['의', '존', '성'],
+    &['라', '이', '브', '러', '리'],
+    &['리', '포'],
+    &['저', '장', '소'],
+    &['브', '랜', '치'],
+    &['커', '밋'],
+    &['빌', '드'],
+    &['컴', '파', '일'],
+    &['타', '입'],
+    &['인', '터', '페', '이', '스'],
+    &['문', '서'],
+    &['리', '드', '미'],
+    &['버', '튼'],
+    &['화', '면'],
+    &['레', '이', '아', '웃'],
+    &['스', '타', '일'],
+    &['토', '큰'],
+    &['폴', '더'],
+    &['디', '렉', '터', '리'],
+    &['디', '렉', '토', '리'],
+    &['경', '로'],
+    &['소', '울'],
+    &['메', '모', '리'],
+    &['리', '팩', '터'],
+    &['구', '현'],
+    &['작', '성'],
+];
+const LOCAL_WRITE_EN: &[&str] = &[
+    "file",
+    "files",
+    "code",
+    "source",
+    "module",
+    "function",
+    "fn",
+    "method",
+    "class",
+    "struct",
+    "enum",
+    "component",
+    "bug",
+    "logic",
+    "script",
+    "test",
+    "tests",
+    "unit",
+    "query",
+    "schema",
+    "migration",
+    "endpoint",
+    "api",
+    "rpc",
+    "ipc",
+    "router",
+    "route",
+    "handler",
+    "middleware",
+    "package",
+    "dep",
+    "dependency",
+    "library",
+    "repo",
+    "repository",
+    "branch",
+    "commit",
+    "build",
+    "compile",
+    "type",
+    "interface",
+    "doc",
+    "docs",
+    "readme",
+    "ui",
+    "ux",
+    "css",
+    "html",
+    "button",
+    "screen",
+    "layout",
+    "style",
+    "token",
+    "folder",
+    "dir",
+    "directory",
+    "path",
+    "config",
+    "env",
+    "cli",
+    "sdk",
+    "hook",
+    "lint",
+    "clippy",
+    "cargo",
+    "npm",
+    "pnpm",
+    "bun",
+    "pip",
+    "git",
+    "diff",
+    "patch",
+    "pr",
+    "soul",
+    "memory",
+    "agents",
+];
+const CODE_FILE_EXTENSIONS: &[&str] = &[
+    ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".java", ".kt", ".swift", ".c", ".cpp",
+    ".h", ".cs", ".rb", ".php", ".sh", ".zsh", ".md", ".json", ".toml", ".yaml", ".yml", ".xml",
+    ".html", ".css", ".scss", ".sql", ".env", ".lock", ".txt", ".cfg", ".ini", ".conf",
+];
+const BOT_HOME_FILES_EN: &[&str] = &[
+    "soul.md",
+    "memory.md",
+    "identity.md",
+    "user.md",
+    "agents.md",
+    "heartbeat.md",
+    "tools.md",
+    "bots.json",
+    "config.json",
+    "bot.json",
+    "bot home",
+];
+const BOT_HOME_FILES_KO: Cues = &[
+    &['소', '울'],
+    &['메', '모', '리'],
+    &['봇', '홈'],
+    &['봇', '설', '정'],
+    &['설', '정', '파', '일'],
+];
+
 /// Status words that turn an opening English write-like word ("build is broken?") into a report.
 const STATUS_AFTER_WRITE_EN: &[&str] = &[
     "is", "are", "was", "were", "failed", "failing", "broken", "status", "error", "errors", "log",
@@ -417,8 +645,10 @@ pub(super) struct Wording {
     words: Vec<String>,
     /// Same words joined by single spaces.
     line: String,
+    /// Lower-case whitespace tokens (after attachment path filtering) for extension/email checks.
+    tokens: Vec<String>,
     question_mark: bool,
-    /// Has a word like "그거" or "이것".
+    /// Has an unresolved pointer like "그거" or "이것" referring to a previous turn.
     pointer: bool,
 }
 
@@ -427,12 +657,24 @@ impl Wording {
         let typed: Vec<&str> = message.split_whitespace().filter(|w| !is_path(w)).collect();
         // Next to an attachment or a link, "이거" means that.
         let alone = typed.len() == message.split_whitespace().count();
-        let pointer = alone && typed.iter().any(|word| after_pointer(word).is_some());
+        let mut seen_inline_referent = false;
+        let pointer = alone
+            && typed.iter().any(|word| {
+                let is_ptr = after_pointer(word).is_some();
+                let is_proximal = is_ptr && word.starts_with('이');
+                let unresolved = is_ptr && !(is_proximal && seen_inline_referent);
+                if !is_ptr && is_inline_referent(word) {
+                    seen_inline_referent = true;
+                }
+                unresolved
+            });
         let text = typed.join(" ").to_lowercase();
+        let tokens: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
         let words = words(&text);
         Self {
             compact: text.chars().filter(|c| !c.is_whitespace()).collect(),
             line: format!(" {} ", words.join(" ")),
+            tokens,
             words,
             question_mark: text.contains(['?', '？']),
             pointer,
@@ -534,8 +776,43 @@ impl Wording {
             || self.has_word(ASK_FOR_EN)
     }
 
+    fn has_external_cue(&self) -> bool {
+        self.has(EXTERNAL_TARGET_CUES) || self.has_word(EXTERNAL_TARGET_EN)
+    }
+
+    fn has_local_write_cue(&self) -> bool {
+        self.has(LOCAL_WRITE_CUES)
+            || self.has_word(LOCAL_WRITE_EN)
+            || self
+                .tokens
+                .iter()
+                .any(|token| has_code_file_extension(token))
+    }
+
+    /// `true` when the message explicitly targets bot-home config/persona/memory files.
+    pub fn edits_bot_home_files(&self) -> bool {
+        let mentions_file = BOT_HOME_FILES_EN
+            .iter()
+            .any(|name| self.tokens.iter().any(|t| t.contains(name)) || self.line.contains(name))
+            || self.has(BOT_HOME_FILES_KO);
+        mentions_file && (self.has(WRITE) || self.has_write_noun_order() || self.has_write_en())
+    }
+
+    /// `true` for requests aimed purely at external services/media without local code/file cues.
+    pub fn requests_external_action(&self) -> bool {
+        self.has_external_cue()
+            && !self.has_local_write_cue()
+            && (self.has(WRITE) || self.has(EXTERNAL_ACTION_ORDERS) || self.has_write_en())
+    }
+
     pub fn writes(&self) -> bool {
-        self.has(WRITE) || self.has_write_noun_order() || self.has_write_en()
+        if self.has_write_noun_order() {
+            return true;
+        }
+        if self.has_external_cue() && !self.has_local_write_cue() {
+            return false;
+        }
+        self.has(WRITE) || self.has_write_en()
     }
 
     fn has_write_noun_order(&self) -> bool {
@@ -708,6 +985,73 @@ fn is_filler(word: &str, about: &[Vec<String>]) -> bool {
 fn is_path(word: &str) -> bool {
     let bare = word.trim_matches(['\'', '"']);
     (bare.starts_with('/') && bare.len() > 1) || bare.contains(":\\") || bare.contains("://")
+}
+
+/// `true` for concrete inline targets (email, quoted token, dotted file/domain, ASCII ID with digit).
+fn is_inline_referent(word: &str) -> bool {
+    let bare = word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\'' | '"' | '`' | ',' | '.' | ':' | ';' | '!' | '?' | '(' | ')' | '[' | ']'
+        )
+    });
+    if bare.len() < 2 {
+        return false;
+    }
+    if is_path(bare) {
+        return true;
+    }
+    if let Some((local, domain)) = bare.split_once('@')
+        && !local.is_empty()
+        && domain.contains('.')
+    {
+        return true;
+    }
+    if word.len() >= 3
+        && ((word.starts_with('\'') && word.ends_with('\''))
+            || (word.starts_with('"') && word.ends_with('"'))
+            || (word.starts_with('`') && word.ends_with('`')))
+    {
+        return true;
+    }
+    if let Some((left, right)) = bare.split_once('.')
+        && !left.is_empty()
+        && !right.is_empty()
+        && left
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        && right
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && right.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    let mut has_alpha = false;
+    let mut has_digit = false;
+    for c in bare
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        has_alpha |= c.is_ascii_alphabetic();
+        has_digit |= c.is_ascii_digit();
+    }
+    has_alpha && has_digit
+}
+
+fn has_code_file_extension(token: &str) -> bool {
+    let bare = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\'' | '"' | '`' | ',' | ':' | ';' | '!' | '?' | '(' | ')' | '[' | ']'
+        )
+    });
+    if bare.contains('@') {
+        return false;
+    }
+    CODE_FILE_EXTENSIONS
+        .iter()
+        .any(|ext| bare.strip_suffix(ext).is_some_and(|stem| !stem.is_empty()))
 }
 
 fn words(text: &str) -> Vec<String> {
