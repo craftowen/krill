@@ -302,6 +302,9 @@ pub(crate) struct LaneState {
 #[derive(Debug, Default, Clone)]
 struct SessionTurnMeta {
     lane: Option<ParallelLane>,
+    /// Prompt of the currently running turn only; cleared on turn finish so a completed turn's
+    /// `last_prompt` never leaks into `prompts_in_progress` for a later turn.
+    active_prompt: Option<String>,
     /// Messages the running structured turn took in after the prompt that opened it.
     joined_prompts: Vec<String>,
     group_key: Option<(String, String)>,
@@ -635,6 +638,14 @@ impl BotRuntime {
     #[cfg(test)]
     pub(crate) fn sessions_for_test(&self) -> &Mutex<HashMap<SessionId, BotSessionBinding>> {
         &self.inner.sessions
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn queued_prompts_for_test(&self, sid: SessionId) -> Vec<String> {
+        lock(&self.inner.turn_meta)
+            .get(&sid)
+            .map(|m| m.pending_turns.iter().map(|t| t.prompt.clone()).collect())
+            .unwrap_or_default()
     }
 
     #[cfg(all(test, unix))]
@@ -989,6 +1000,12 @@ impl BotRuntime {
                 } else {
                     rec.label_source
                 };
+                let owner_turn_pending = rec.owner_turn_pending;
+                let active_turn_seq = rec.active_turn_seq;
+                let last_prompt = rec.last_prompt;
+                let active_prompt = (owner_turn_pending && active_turn_seq.is_some())
+                    .then(|| last_prompt.clone())
+                    .flatten();
                 sessions.entry(rec.session_id).or_insert(BotSessionBinding {
                     bot_id: rec.bot_id,
                     link_id: rec.link_id,
@@ -1002,8 +1019,8 @@ impl BotRuntime {
                     label_source: inferred_label_source,
                     first_prompt: rec.first_prompt,
                     created_at_ms: rec.created_at_ms,
-                    owner_turn_pending: rec.owner_turn_pending,
-                    last_prompt: rec.last_prompt,
+                    owner_turn_pending,
+                    last_prompt,
                     status_message_id: rec.status_message_id,
                     rate_limit_pause: rec.rate_limit_pause,
                 });
@@ -1016,7 +1033,8 @@ impl BotRuntime {
                         lane: rec.lane,
                         group_key: rec.group_key,
                         turn_seq,
-                        active_turn_seq: rec.active_turn_seq,
+                        active_turn_seq,
+                        active_prompt,
                         pending_turns,
                         failed_turn: rec.failed_turn,
                         last_activity_at_ms: if rec.last_activity_at_ms > 0 {
@@ -2273,13 +2291,13 @@ impl BotRuntime {
         let sessions = lock(&self.inner.sessions);
         let running = sessions
             .get(&session_id)
-            .filter(|binding| binding.owner_turn_pending);
-        let mut prompts: Vec<String> = running
-            .and_then(|binding| binding.last_prompt.clone())
-            .into_iter()
-            .collect();
+            .is_some_and(|binding| binding.owner_turn_pending);
+        let mut prompts = Vec::new();
         if let Some(meta) = lock(&self.inner.turn_meta).get(&session_id) {
-            if running.is_some() {
+            if running {
+                if let Some(ref active) = meta.active_prompt {
+                    prompts.push(active.clone());
+                }
                 prompts.extend(meta.joined_prompts.iter().cloned());
             }
             prompts.extend(meta.pending_turns.iter().map(|turn| turn.prompt.clone()));
@@ -2341,6 +2359,8 @@ impl BotRuntime {
                 meta.failed_turn = None;
                 meta.active_turn_seq = None;
                 meta.active_submission_id = None;
+                meta.active_prompt = None;
+                meta.joined_prompts.clear();
             }
         }
         self.inner.persist_bindings();
@@ -2414,6 +2434,8 @@ impl BotRuntime {
                 meta.lifecycle = BotSessionLifecycle::AtRest;
                 meta.active_turn_seq = None;
                 meta.active_submission_id = None;
+                meta.active_prompt = None;
+                meta.joined_prompts.clear();
                 if !keep_queue {
                     meta.pending_turns.clear();
                 }
@@ -2453,6 +2475,8 @@ impl BotRuntime {
                 meta.lifecycle = BotSessionLifecycle::PtyTakeover;
                 meta.active_turn_seq = None;
                 meta.active_submission_id = None;
+                meta.active_prompt = None;
+                meta.joined_prompts.clear();
                 meta.failed_turn = None;
             }
             prev
@@ -2692,19 +2716,24 @@ impl BotRuntime {
                 active_submission_id: meta.active_submission_id.clone(),
                 active_mail_hop: meta.active_mail_hop,
                 failed_turn: meta.failed_turn.take(),
+                active_prompt: meta.active_prompt.clone(),
                 joined_prompts: meta.joined_prompts.clone(),
             };
             let was_pending = binding.owner_turn_pending;
             binding.owner_turn_pending = true;
             if was_pending {
-                meta.joined_prompts.push(prompt.to_owned());
+                if meta.active_prompt.is_none() && !prompt.trim().is_empty() {
+                    meta.active_prompt = Some(prompt.to_owned());
+                } else {
+                    meta.joined_prompts.push(prompt.to_owned());
+                }
+                if binding.last_prompt.is_none() {
+                    binding.last_prompt = Some(prompt.to_owned());
+                }
             } else {
                 meta.joined_prompts.clear();
-            }
-            if !was_pending {
+                meta.active_prompt = (!prompt.trim().is_empty()).then(|| prompt.to_owned());
                 binding.explicit_reply_posted = false;
-                binding.last_prompt = Some(prompt.to_owned());
-            } else if binding.last_prompt.is_none() {
                 binding.last_prompt = Some(prompt.to_owned());
             }
             if let Some(lid) = link_id {
@@ -2749,6 +2778,7 @@ impl BotRuntime {
                 meta.active_submission_id = prev.active_submission_id;
                 meta.active_mail_hop = prev.active_mail_hop;
                 meta.failed_turn = prev.failed_turn;
+                meta.active_prompt = prev.active_prompt;
                 meta.joined_prompts = prev.joined_prompts;
             }
         }
@@ -2894,6 +2924,8 @@ impl BotRuntime {
                 if let Some(meta) = meta_map.get_mut(&session_id) {
                     meta.active_turn_seq = None;
                     meta.active_submission_id = None;
+                    meta.active_prompt = None;
+                    meta.joined_prompts.clear();
                     meta.last_activity_at_ms = ts;
                     meta.failed_turn = Some(FailedTurnState {
                         turn_seq: failed_seq,
@@ -2958,6 +2990,8 @@ impl BotRuntime {
             if let Some(meta) = meta_map.get_mut(&session_id) {
                 meta.active_turn_seq = None;
                 meta.active_submission_id = None;
+                meta.active_prompt = None;
+                meta.joined_prompts.clear();
                 meta.failed_turn = None;
                 meta.last_activity_at_ms = ts;
                 if let Some(ref reply_text) = cleaned_reply {
@@ -3656,6 +3690,7 @@ impl BotRuntime {
                     cwd: Some(launch_cwd.to_string_lossy().into_owned()),
                     active_submission_id: None,
                     lane: None,
+                    active_prompt: initial_pending.then(|| trimmed_prompt.clone()).flatten(),
                     joined_prompts: Vec::new(),
                 },
             );
@@ -3821,6 +3856,8 @@ impl BotRuntime {
                 }
                 if let Some(m) = meta_map.get_mut(&session_id) {
                     m.active_turn_seq = None;
+                    m.active_prompt = None;
+                    m.joined_prompts.clear();
                 }
             }
             ctrl.mark_ready();
@@ -4480,6 +4517,8 @@ impl BotRuntime {
                 } else {
                     meta.turn_seq = meta.turn_seq.saturating_add(1);
                     meta.active_turn_seq = Some(meta.turn_seq);
+                    meta.active_prompt = Some(trimmed.to_owned());
+                    meta.joined_prompts.clear();
                     Some(meta.turn_seq)
                 }
             };
@@ -4652,6 +4691,8 @@ impl BotRuntime {
             if let Some(meta) = meta_map.get_mut(&session_id) {
                 meta.failed_turn = None;
                 meta.active_turn_seq = None;
+                meta.active_prompt = None;
+                meta.joined_prompts.clear();
                 meta.last_recent_chats_key = None;
             }
             had_binding
@@ -4920,6 +4961,8 @@ impl BotRuntime {
                 }
                 meta.active_turn_seq = Some(seq);
                 meta.active_mail_hop = mail_hop;
+                meta.active_prompt = (!prompt.trim().is_empty()).then(|| prompt.to_owned());
+                meta.joined_prompts.clear();
                 meta.last_activity_at_ms = turn_now_ms;
                 if !is_owner_private_chat_session(binding.kind, binding.link_id.as_deref())
                     || meta.group_key.is_some()
@@ -5141,6 +5184,8 @@ impl BotRuntime {
                     meta.failed_turn = None;
                     meta.turn_seq = meta.turn_seq.saturating_add(1);
                     meta.active_turn_seq = Some(meta.turn_seq);
+                    meta.active_prompt = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    meta.joined_prompts.clear();
                     meta.last_activity_at_ms = now_ms();
                     changed = true;
                 }
@@ -5345,6 +5390,8 @@ impl BotRuntime {
             let mut meta_map = lock(&self.inner.turn_meta);
             if let Some(meta) = meta_map.get_mut(&session_id) {
                 meta.active_turn_seq = None;
+                meta.active_prompt = None;
+                meta.joined_prompts.clear();
                 meta.pending_turns.clear();
             }
         }
@@ -5773,7 +5820,11 @@ impl BotRuntime {
                         entry.explicit_reply_posted = false;
                         meta.turn_seq = meta.turn_seq.saturating_add(1);
                         meta.active_turn_seq = Some(meta.turn_seq);
+                        meta.active_prompt.clone_from(&submitted_prompt);
+                        meta.joined_prompts.clear();
                         changed = true;
+                    } else if meta.active_prompt.is_none() && submitted_prompt.is_some() {
+                        meta.active_prompt.clone_from(&submitted_prompt);
                     }
                     if entry.rate_limit_pause.take().is_some() {
                         changed = true;
@@ -5890,6 +5941,8 @@ impl BotRuntime {
                     }
                     if let Some(meta) = meta_map.get_mut(&session_id) {
                         meta.active_turn_seq = None;
+                        meta.active_prompt = None;
+                        meta.joined_prompts.clear();
                         meta.failed_turn = Some(FailedTurnState {
                             turn_seq: failed_seq,
                             kind: failure_kind,
@@ -6048,6 +6101,8 @@ impl BotRuntime {
                 entry.explicit_reply_posted = false;
                 let meta = meta_map.entry(session_id).or_default();
                 let completed_seq = meta.active_turn_seq.take();
+                meta.active_prompt = None;
+                meta.joined_prompts.clear();
                 let failed_seq = completed_seq.unwrap_or_else(|| ts.max(1));
                 meta.failed_turn = Some(FailedTurnState {
                     turn_seq: failed_seq,
@@ -6241,6 +6296,8 @@ impl BotRuntime {
                 };
                 if let Some(meta) = meta_map.get_mut(&session_id) {
                     meta.active_turn_seq = None;
+                    meta.active_prompt = None;
+                    meta.joined_prompts.clear();
                     meta.failed_turn = None;
                     meta.last_activity_at_ms = ts;
                     if let Some(ref reply_text) = cleaned_reply {
@@ -6673,6 +6730,8 @@ impl BotRuntime {
             if deliver_prompt {
                 entry.turn_seq = entry.turn_seq.saturating_add(1);
                 entry.active_turn_seq = Some(entry.turn_seq);
+                entry.active_prompt.clone_from(&trimmed_prompt);
+                entry.joined_prompts.clear();
             }
             // Any background title-gen thread still running targets `old` and will no-op
             // once `old` is removed; clear `title_gen_in_flight` so `new` is never stuck.
@@ -7039,6 +7098,8 @@ impl BotRuntime {
                         m.turn_seq = m.turn_seq.saturating_add(1);
                         let next_seq = m.turn_seq;
                         m.active_turn_seq = Some(next_seq);
+                        m.active_prompt = Some(CONNECTOR_RESUME_TEXT.to_owned());
+                        m.joined_prompts.clear();
                         let queued_count = m.pending_turns.len();
                         Some((
                             next_seq,
@@ -7378,6 +7439,8 @@ impl BotRuntime {
                     meta.turn_seq = meta.turn_seq.saturating_add(1);
                     let next_seq = meta.turn_seq;
                     meta.active_turn_seq = Some(next_seq);
+                    meta.active_prompt = Some(RATE_LIMIT_AUTO_CONTINUE_PROMPT.to_owned());
+                    meta.joined_prompts.clear();
                     Some((next_seq, b.link_id.clone()))
                 } else {
                     None
@@ -7888,6 +7951,8 @@ impl RuntimeInner {
                 let mut meta_map = lock(&self.turn_meta);
                 let meta = meta_map.entry(session_id).or_default();
                 meta.active_turn_seq = None;
+                meta.active_prompt = None;
+                meta.joined_prompts.clear();
                 let kind =
                     if classify_error(reason) == krill_proto::bots::BotErrorCategory::UsageLimit {
                         TurnFailureKind::UsageLimit
@@ -8164,6 +8229,9 @@ impl RuntimeInner {
                 if let Some(meta) = meta_map.get_mut(&session_id) {
                     meta.active_turn_seq = Some(queued.turn_seq);
                     meta.active_mail_hop = queued.mail_hop;
+                    meta.active_prompt =
+                        (!queued.prompt.trim().is_empty()).then(|| queued.prompt.clone());
+                    meta.joined_prompts.clear();
                     meta.last_activity_at_ms = ts;
                 }
                 let effective_link_id = queued
@@ -8231,6 +8299,8 @@ impl RuntimeInner {
                         }
                         if let Some(meta) = meta_map.get_mut(&session_id) {
                             meta.active_turn_seq = None;
+                            meta.active_prompt = None;
+                            meta.joined_prompts.clear();
                         }
                     }
                     self.persist_bindings();
@@ -9196,6 +9266,7 @@ pub(crate) struct StructuredTurnRollback {
     active_submission_id: Option<String>,
     active_mail_hop: u32,
     failed_turn: Option<FailedTurnState>,
+    active_prompt: Option<String>,
     joined_prompts: Vec<String>,
 }
 
@@ -16603,5 +16674,72 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prompts_in_progress_excludes_completed_turn_last_prompt() {
+        let rt = BotRuntime::new();
+        let bot_id = BotId::new("bot-prompts-clean").unwrap();
+        let sid = SessionId(701);
+        rt.register_live_session_for_test(sid, bot_id.clone(), BotSessionKind::Home, None);
+
+        // Turn 1 starts with a writing prompt and finishes.
+        let (_, _seq1) = rt
+            .mark_structured_turn_started(
+                sid,
+                &bot_id,
+                None,
+                "fix login bug",
+                "sub-1",
+                None,
+                0,
+                100,
+            )
+            .unwrap();
+        assert_eq!(rt.prompts_in_progress(sid), vec!["fix login bug"]);
+
+        let dir =
+            std::env::temp_dir().join(format!("krill-rt-prompts-clean-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let store = BotStore::new(dir.clone());
+        let _ = rt.on_structured_turn_finished(
+            &Registry::new(None, Some(&dir)),
+            &store,
+            None,
+            None,
+            sid,
+            false,
+            None,
+            200,
+        );
+        // `last_prompt` stays for title_gen/rerun, but nothing is in progress now.
+        assert!(rt.has_last_prompt(sid));
+        assert!(rt.prompts_in_progress(sid).is_empty());
+
+        // A promptless hook turning `owner_turn_pending = true` must NOT resurrect turn 1's prompt.
+        rt.on_owner_prompt_submitted_with_store(None, sid, "");
+        assert!(rt.turn_running(sid));
+        assert!(
+            rt.prompts_in_progress(sid).is_empty(),
+            "stale completed last_prompt leaked into prompts_in_progress"
+        );
+
+        // A real turn 2 replaces `active_prompt` cleanly.
+        let (_, _seq2) = rt
+            .mark_structured_turn_started(
+                sid,
+                &bot_id,
+                None,
+                "what is the weather?",
+                "sub-2",
+                None,
+                0,
+                300,
+            )
+            .unwrap();
+        assert_eq!(rt.prompts_in_progress(sid), vec!["what is the weather?"]);
+
+        fs::remove_dir_all(store.root()).ok();
     }
 }

@@ -299,15 +299,19 @@ const ASK_FOR_EN: &[&str] = &[
 
 const WRITE: Cues = &[
     &['만', '들', '어'],
-    &['작', '성'],
-    &['구', '현'],
     &['고', '쳐'],
     &['수', '정', '해'],
     &['삭', '제', '해'],
     &['지', '워'],
     &['설', '치', '해'],
     &['업', '데', '이', '트', '해'],
+];
+/// Noun-form Korean write verbs that only mean a write when followed by an order/request ending.
+const WRITE_NOUNS: Cues = &[
+    &['리', '팩', '터', '링'],
     &['리', '팩', '터'],
+    &['구', '현'],
+    &['작', '성'],
 ];
 const WRITE_EN: &[&str] = &[
     "create",
@@ -324,6 +328,11 @@ const WRITE_EN: &[&str] = &[
     "rename",
     "generate",
     "edit",
+];
+/// Status words that turn an opening English write-like word ("build is broken?") into a report.
+const STATUS_AFTER_WRITE_EN: &[&str] = &[
+    "is", "are", "was", "were", "failed", "failing", "broken", "status", "error", "errors", "log",
+    "logs", "result", "results", "time", "ready", "green", "red", "done",
 ];
 
 /// Openings of words that only answer or react to the running conversation.
@@ -526,7 +535,97 @@ impl Wording {
     }
 
     pub fn writes(&self) -> bool {
-        self.has(WRITE) || self.has_word(WRITE_EN)
+        self.has(WRITE) || self.has_write_noun_order() || self.has_write_en()
+    }
+
+    fn has_write_noun_order(&self) -> bool {
+        WRITE_NOUNS.iter().any(|noun| {
+            self.compact.windows(noun.len()).enumerate().any(|(at, w)| {
+                if w != *noun {
+                    return false;
+                }
+                let Some(after) = self.compact.get(at + noun.len()..) else {
+                    return false;
+                };
+                match after {
+                    // Exclude queries and passive forms like "구현 안 된", "구현된", "구현 현황".
+                    ['하', next, ..] => !matches!(next, '는' | '나' | '기'),
+                    ['할', next, ..] => !matches!(
+                        next,
+                        '거' | '것' | '게' | '목' | '기' | '일' | '항' | '분' | '내' | '작'
+                    ),
+                    ['해' | '좀' | '부' | '시' | '까' | '자' | '줘' | '주', ..]
+                    | ['되', '게', ..]
+                    | ['할'] => true,
+                    _ => false,
+                }
+            })
+        })
+    }
+
+    fn opens_with_write_verb_en(&self) -> bool {
+        let mut iter = self
+            .words
+            .iter()
+            .skip_while(|w| CONNECTIVES_EN.contains(&w.as_str()) || w.as_str() == "please");
+        let Some(first) = iter.next() else {
+            return false;
+        };
+        if !WRITE_EN.contains(&first.as_str()) {
+            return false;
+        }
+        iter.next()
+            .is_none_or(|next| !STATUS_AFTER_WRITE_EN.contains(&next.as_str()))
+    }
+
+    fn requests_write_en(&self) -> bool {
+        for (i, word) in self.words.iter().enumerate() {
+            let word = word.as_str();
+            let mut j = if matches!(word, "can" | "could" | "would" | "will")
+                && self.words.get(i + 1).map(String::as_str) == Some("you")
+            {
+                i + 2
+            } else if word == "please" {
+                i + 1
+            } else {
+                continue;
+            };
+            while let Some(mid) = self.words.get(j).map(String::as_str) {
+                if matches!(mid, "please" | "just" | "also" | "quickly" | "help" | "me") {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(verb) = self.words.get(j).map(String::as_str)
+                && WRITE_EN.contains(&verb)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_write_en(&self) -> bool {
+        if self.opens_with_write_verb_en() || self.requests_write_en() {
+            return true;
+        }
+        if self.asks() {
+            return false;
+        }
+        // In declarative statements, skip status reports like "the build failed".
+        let Some(pos) = self
+            .words
+            .iter()
+            .position(|w| WRITE_EN.contains(&w.as_str()))
+        else {
+            return false;
+        };
+        let prev = pos.checked_sub(1).and_then(|i| self.words.get(i));
+        let next = self.words.get(pos + 1);
+        let is_status_subject = prev.is_none_or(|w| matches!(w.as_str(), "the" | "this" | "a"))
+            && next.is_some_and(|w| STATUS_AFTER_WRITE_EN.contains(&w.as_str()));
+        !is_status_subject
     }
 
     pub fn waits_for_the_end(&self) -> bool {

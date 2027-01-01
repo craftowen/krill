@@ -128,7 +128,10 @@ impl BotsManager {
 
     fn route_request(&self, home: &JournalSessionRecord, message: &str) -> RouteRequest {
         let sid = home.session_id;
-        let starting = lock(&self.starting_turns).get(&sid).cloned();
+        let starting = lock(&self.starting_turns)
+            .get(&sid)
+            .filter(|p| !p.trim().is_empty())
+            .cloned();
         let mut recent = self.recent_home_messages(home);
         if let Some(prompt) = starting.as_ref()
             && !recent.iter().any(|(owner, text)| *owner && text == prompt)
@@ -136,9 +139,13 @@ impl BotsManager {
             recent.push((true, prompt.clone()));
         }
         let mut active = Vec::new();
-        if starting.is_some() || self.runtime.turn_running(sid) {
+        if lock(&self.starting_turns).contains_key(&sid) || self.runtime.turn_running(sid) {
             let mut told: Vec<String> = starting.into_iter().collect();
-            told.extend(self.runtime.prompts_in_progress(sid));
+            for prompt in self.runtime.prompts_in_progress(sid) {
+                if !prompt.trim().is_empty() && !told.contains(&prompt) {
+                    told.push(prompt);
+                }
+            }
             active.push(ActiveWork {
                 item_id: None,
                 number: 0,

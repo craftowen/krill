@@ -3299,6 +3299,50 @@ impl BotsManager {
         }
     }
 
+    /// Handles `BotRpcRequest::CancelQueuedBotPrompt` (tag 125).
+    /// Removes at most one queued turn matching `prompt.trim()` so duplicates stay intact.
+    fn handle_cancel_queued_bot_prompt(
+        &self,
+        bot_id: &BotId,
+        session_id: SessionId,
+        prompt: &str,
+    ) -> BotRpcResponse {
+        let belongs = self.runtime.session_belongs_to_bot(session_id, bot_id)
+            || self
+                .journal
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| &s.bot_id == bot_id);
+        if !belongs {
+            return BotRpcResponse::Error(format!(
+                "session {} is not bound to bot {}",
+                session_id.0,
+                bot_id.as_str()
+            ));
+        }
+        let target = prompt.trim();
+        if target.is_empty() {
+            return BotRpcResponse::Error("queued prompt is empty".to_owned());
+        }
+        let removed = std::cell::Cell::new(false);
+        let taken = self.runtime.take_queued_turns(session_id, |_, queued| {
+            if !removed.get() && queued.trim() == target {
+                removed.set(true);
+                true
+            } else {
+                false
+            }
+        });
+        if taken.is_empty() {
+            return BotRpcResponse::Error(
+                "prompt is already running or no longer queued".to_owned(),
+            );
+        }
+        crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+        BotRpcResponse::Ok
+    }
+
     /// Computes upcoming schedule / Look Around metadata for `bot` without re-reading `bots.json`.
     #[must_use]
     pub(crate) fn bot_upcoming_for(
@@ -6163,6 +6207,11 @@ impl BotsManager {
             BotRpcRequest::InterruptBotTurn { bot_id, session_id } => {
                 self.handle_interrupt_bot_turn(registry, &bot_id, session_id)
             }
+            BotRpcRequest::CancelQueuedBotPrompt {
+                bot_id,
+                session_id,
+                prompt,
+            } => self.handle_cancel_queued_bot_prompt(&bot_id, session_id, &prompt),
             BotRpcRequest::StopBotSession { bot_id, session_id } => {
                 let owned = self.runtime.session_belongs_to_bot(session_id, &bot_id);
                 if owned {
@@ -9507,6 +9556,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::GetBotChatState { .. }
         | BotRpcRequest::RespondBotStructuredPrompt { .. }
         | BotRpcRequest::InterruptBotTurn { .. }
+        | BotRpcRequest::CancelQueuedBotPrompt { .. }
         | BotRpcRequest::FollowUpBotItem { .. }
         | BotRpcRequest::StopBotItemWorker { .. }
         | BotRpcRequest::RerouteBotItem { .. }
@@ -9784,6 +9834,7 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::GetBotChatState { .. } => "GetBotChatState",
         BotRpcRequest::RespondBotStructuredPrompt { .. } => "RespondBotStructuredPrompt",
         BotRpcRequest::InterruptBotTurn { .. } => "InterruptBotTurn",
+        BotRpcRequest::CancelQueuedBotPrompt { .. } => "CancelQueuedBotPrompt",
         BotRpcRequest::GetBotItemWorkroom { .. } => "GetBotItemWorkroom",
         BotRpcRequest::FollowUpBotItem { .. } => "FollowUpBotItem",
         BotRpcRequest::StopBotItemWorker { .. } => "StopBotItemWorker",
@@ -21907,6 +21958,119 @@ for raw in sys.stdin:
         // Second check after unpause still does not duplicate.
         reg.notify_pending_bot_worker_mail();
         assert_eq!(home_drv.sent_prompts.lock().unwrap().len(), 2);
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn cancel_queued_bot_prompt_removes_only_one_matching_entry_and_validates_owner() {
+        let state = temp_state("cancel-queued-rpc");
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot_a = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "Bot A".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let bot_b = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "Bot B".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let sid = SessionId(9201);
+        mgr.runtime().register_live_session_for_test(
+            sid,
+            bot_a.id.clone(),
+            BotSessionKind::Home,
+            None,
+        );
+
+        // Enqueue two identical prompts and one distinct prompt.
+        mgr.runtime()
+            .enqueue_structured_turn(sid, "dup prompt".to_owned(), None, None, 0);
+        mgr.runtime()
+            .enqueue_structured_turn(sid, "other prompt".to_owned(), None, None, 0);
+        mgr.runtime()
+            .enqueue_structured_turn(sid, "dup prompt".to_owned(), None, None, 0);
+
+        // Reject wrong bot owner.
+        let wrong_owner = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CancelQueuedBotPrompt {
+                bot_id: bot_b.id.clone(),
+                session_id: sid,
+                prompt: "dup prompt".to_owned(),
+            },
+        );
+        assert!(matches!(wrong_owner, BotRpcResponse::Error(_)));
+
+        // Cancel one duplicate using trimmed match; second duplicate and distinct prompt stay.
+        let ok = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CancelQueuedBotPrompt {
+                bot_id: bot_a.id.clone(),
+                session_id: sid,
+                prompt: "  dup prompt \n".to_owned(),
+            },
+        );
+        assert!(matches!(ok, BotRpcResponse::Ok), "{ok:?}");
+        assert_eq!(
+            mgr.runtime().queued_prompts_for_test(sid),
+            vec!["other prompt", "dup prompt"]
+        );
+
+        // Cancel remaining duplicate, then cancelling a third time returns an explicit error.
+        let ok2 = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CancelQueuedBotPrompt {
+                bot_id: bot_a.id.clone(),
+                session_id: sid,
+                prompt: "dup prompt".to_owned(),
+            },
+        );
+        assert!(matches!(ok2, BotRpcResponse::Ok), "{ok2:?}");
+        let missing = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::CancelQueuedBotPrompt {
+                bot_id: bot_a.id.clone(),
+                session_id: sid,
+                prompt: "dup prompt".to_owned(),
+            },
+        );
+        assert!(
+            matches!(missing, BotRpcResponse::Error(ref e) if e.contains("already running")),
+            "{missing:?}"
+        );
 
         mgr.shutdown();
         drop(reg);

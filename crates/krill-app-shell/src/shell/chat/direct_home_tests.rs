@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use krill_app_core::i18n::catalog::chat as ctext;
 use krill_app_core::i18n::catalog::chat_work as work;
 use krill_app_core::settings;
 use krill_bots_ui::bots::SidebarBot;
@@ -31,6 +32,8 @@ struct Daemon {
     working: AtomicBool,
     items: Mutex<Vec<BotItem>>,
     sent: Mutex<Vec<String>>,
+    cancelled: Mutex<Vec<String>>,
+    cancel_response: Mutex<Option<Result<(), &'static str>>>,
     fails: AtomicBool,
     moves: Mutex<Vec<(String, BotItemRerouteMode)>>,
     /// Why it leaves a message where it is (`Ok`), or the error of a krilld that knows no moves.
@@ -55,6 +58,13 @@ impl Daemon {
                     return Err("disk full".into());
                 }
                 Ok(BotRpcResponse::Ok)
+            }
+            BotRpcRequest::CancelQueuedBotPrompt { prompt, .. } => {
+                self.cancelled.lock().unwrap().push(prompt.clone());
+                match *self.cancel_response.lock().unwrap() {
+                    Some(Err(err)) => Err(err.into()),
+                    _ => Ok(BotRpcResponse::Ok),
+                }
             }
             BotRpcRequest::ClearBotChat { .. } => {
                 self.sent.lock().unwrap().push("cleared".into());
@@ -612,4 +622,88 @@ fn only_a_direct_home_offers_a_move(cx: &mut TestAppContext) {
     click(cx, "chat-work-card");
     assert_eq!(workroom(&shell, cx), (true, None));
     close_panel(&shell, cx);
+}
+
+/// An idle Home keeps the clean optimistic bubble (`status_row = None`, P0-1).
+#[gpui::test]
+fn idle_home_submitted_bubble_has_no_queued_status_or_cancel_button(cx: &mut TestAppContext) {
+    let (shell, daemon, cx) = home(cx, "home-idle-clean-bubble", vec![], vec![]);
+    turn(&shell, &daemon, cx, false);
+    say(&shell, cx, "Hello idle Home");
+
+    assert_eq!(bubbles(&shell, cx), submitted(&["Hello idle Home"]));
+    assert!(cx.debug_bounds("chat-pending-card").is_some());
+    assert!(cx.debug_bounds("chat-pending-cancel-queued").is_none());
+}
+
+/// A follow-up sent while Home is busy shows a waiting status row and cancel button that calls
+/// `CancelQueuedBotPrompt` and removes only that bubble on success.
+#[gpui::test]
+fn busy_home_queued_bubble_shows_status_and_cancels_only_selected_entry(cx: &mut TestAppContext) {
+    let transcript = vec![said(ChatItemKind::User, "Long task", NOW - MINUTE)];
+    let (shell, daemon, cx) = home(cx, "home-busy-cancel-queued", transcript, vec![]);
+    turn(&shell, &daemon, cx, true);
+
+    say(&shell, cx, "First follow-up");
+    say(&shell, cx, "Second follow-up");
+    assert_eq!(
+        bubbles(&shell, cx),
+        submitted(&["First follow-up", "Second follow-up"])
+    );
+    assert!(cx.debug_bounds("chat-pending-cancel-queued").is_some());
+
+    // `debug_bounds` returns the last matching selector (`Second follow-up`); only that bubble is
+    // cancelled and the other waiting bubble stays intact.
+    click(cx, "chat-pending-cancel-queued");
+    assert_eq!(
+        daemon.cancelled.lock().unwrap().as_slice(),
+        ["Second follow-up"]
+    );
+    assert_eq!(bubbles(&shell, cx), submitted(&["First follow-up"]));
+    assert!(cx.debug_bounds("chat-pending-cancel-queued").is_some());
+}
+
+/// When the daemon replies that the queued prompt already started running, the UI shows a notice
+/// and triggers a transcript poll instead of crashing or silently dropping it.
+#[gpui::test]
+fn cancelling_already_running_queued_prompt_notifies_and_polls(cx: &mut TestAppContext) {
+    let mut transcript = vec![said(ChatItemKind::User, "Long task", NOW - MINUTE)];
+    let (shell, daemon, cx) = home(cx, "home-busy-cancel-running", transcript.clone(), vec![]);
+    turn(&shell, &daemon, cx, true);
+    say(&shell, cx, "Already started");
+
+    *daemon.cancel_response.lock().unwrap() =
+        Some(Err("prompt is already running or no longer queued"));
+    click(cx, "chat-pending-cancel-queued");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(ctext::PENDING_CANCEL_ALREADY_RUNNING.get())
+        );
+    });
+    // Bubble stays until the transcript poll confirms it.
+    assert_eq!(bubbles(&shell, cx), submitted(&["Already started"]));
+    transcript.push(said(ChatItemKind::User, "Already started", NOW + 1));
+    poll_items(&shell, cx, SESSION, &transcript);
+    assert!(bubbles(&shell, cx).is_empty());
+}
+
+/// An older daemon that does not recognize `CancelQueuedBotPrompt` falls back safely with a notice.
+#[gpui::test]
+fn cancelling_queued_prompt_on_outdated_daemon_shows_notice_safely(cx: &mut TestAppContext) {
+    let transcript = vec![said(ChatItemKind::User, "Long task", NOW - MINUTE)];
+    let (shell, daemon, cx) = home(cx, "home-busy-cancel-outdated", transcript, vec![]);
+    turn(&shell, &daemon, cx, true);
+    say(&shell, cx, "Waiting message");
+
+    *daemon.cancel_response.lock().unwrap() = Some(Err("Bad request"));
+    click(cx, "chat-pending-cancel-queued");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(ctext::PENDING_CANCEL_DAEMON_OUTDATED.get())
+        );
+    });
+    assert_eq!(bubbles(&shell, cx), submitted(&["Waiting message"]));
+    assert!(cx.debug_bounds("chat-pending-cancel-queued").is_some());
 }

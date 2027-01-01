@@ -5476,8 +5476,16 @@ impl Shell {
             .children(attachment_strip)
             .children(text_block);
 
+        let waits_below = matches!(pending.status, super::PendingStatus::Submitted)
+            && self.waits_below_turn(&key, pending_id);
+        let is_cancelling = waits_below
+            && self
+                .chat
+                .cancelling_pending_prompts
+                .contains(&(key.clone(), pending_id));
         let retry_key = key.clone();
         let dismiss_key = key.clone();
+        let cancel_key = key.clone();
         let copy_key = key;
         let copy_text = pending.display_text.clone();
         let status_row: Option<gpui::Div> = if is_review {
@@ -5547,9 +5555,44 @@ impl Shell {
                     ),
             )
         } else if matches!(pending.status, super::PendingStatus::Submitted) {
-            // P0-1: Already accepted and delivered by daemon; render as a clean optimistic user
-            // bubble without `"대기열에 등록됨 X"`.
-            None
+            if waits_below {
+                Some(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(ui::TEXT_XS)
+                                .text_color(palette.muted_foreground)
+                                .child(ctext::PENDING_QUEUED_BEHIND_TURN.get()),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "chat-pending-cancel-queued-{pending_id}-{}",
+                                pane.get()
+                            )))
+                            .debug_selector(|| "chat-pending-cancel-queued".into())
+                            .icon(IconName::Close)
+                            .tooltip(ctext::PENDING_CANCEL_QUEUED.get())
+                            .accessibility_label(ctext::PENDING_CANCEL_QUEUED.get())
+                            .xsmall()
+                            .ghost()
+                            .disabled(is_cancelling)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.cancel_queued_bot_prompt(&cancel_key, pending_id, cx);
+                                },
+                            )),
+                        ),
+                )
+            } else {
+                // P0-1: Already accepted and delivered by daemon; render as a clean optimistic user
+                // bubble without `"대기열에 등록됨 X"`.
+                None
+            }
         } else {
             let is_queued = matches!(pending.status, super::PendingStatus::Queued);
             let status_label = match pending.status {

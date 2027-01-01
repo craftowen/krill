@@ -973,6 +973,40 @@ pub fn call_checked(call: &BotRpcCall, req: &BotRpcRequest) -> Result<BotRpcResp
     call_checked_on(call, req, Some(local_host_label()))
 }
 
+/// Outcome when cancelling a single queued follow-up prompt waiting behind an active turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelQueuedError {
+    /// The prompt already started running or is no longer in `pending_turns`.
+    NotQueued,
+    /// The connected daemon predates `CancelQueuedBotPrompt`.
+    Unsupported,
+    /// Any other RPC or transport error.
+    Failed(String),
+}
+
+/// Cancels at most one queued follow-up prompt matching `prompt.trim()` on `session_id`.
+pub fn cancel_queued_prompt(
+    call: &BotRpcCall,
+    bot_id: BotId,
+    session_id: SessionId,
+    prompt: String,
+) -> Result<(), CancelQueuedError> {
+    let req = BotRpcRequest::CancelQueuedBotPrompt {
+        bot_id,
+        session_id,
+        prompt,
+    };
+    match call_checked_on(call, &req, None) {
+        Ok(BotRpcResponse::Ok) => Ok(()),
+        Ok(_) => Err(CancelQueuedError::Failed(unexpected_response_error())),
+        Err(err) if is_unsupported_structured_error(&err) => Err(CancelQueuedError::Unsupported),
+        Err(err) if err.contains("already running") || err.contains("no longer queued") => {
+            Err(CancelQueuedError::NotQueued)
+        }
+        Err(err) => Err(CancelQueuedError::Failed(err)),
+    }
+}
+
 /// Moves what an item was given into the main chat, or into a work of its own. Returns what to
 /// tell the owner: `Ok`, with the item, once it moved, `Err` with why it stayed.
 pub fn reroute_item(
