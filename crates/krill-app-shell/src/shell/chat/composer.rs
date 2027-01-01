@@ -2001,6 +2001,7 @@ impl Shell {
                                 .gap_1p5()
                                 .child(
                                     Icon::new(gpui_kit_assets::IconName::ListEnd)
+                                        .flex_none()
                                         .size(px(ui::ICON_MD))
                                         .text_color(muted_fg),
                                 )
@@ -3904,6 +3905,7 @@ impl Shell {
                                 krill_app_core::i18n::catalog::shell::ACCOUNT_SWITCH_CANCEL_BTN
                                     .get(),
                             )
+                            .flex_none()
                             .xsmall()
                             .debug_selector(|| "chat-account-switch-cancel".into())
                             .on_click(cx.listener(
@@ -3958,6 +3960,7 @@ impl Shell {
                             )),
                             ctext::SWITCH_TO_TERMINAL.get(),
                         )
+                        .flex_none()
                         .xsmall()
                         .debug_selector(|| "chat-no-agent-switch-terminal".into())
                         .on_click(cx.listener(
@@ -4027,6 +4030,9 @@ impl Shell {
                     .into_any_element(),
             ));
         }
+        let is_working = self.effective_chat_agent_state(key, cx)
+            == krill_proto::control::AgentState::Working
+            || self.bot_prompt_in_flight(key);
         let prompt_error_text = self.chat.prompt_error_messages.get(key).map(String::as_str);
         if self.chat.prompt_failed.contains(key) {
             let dismiss_key = key.clone();
@@ -4044,6 +4050,7 @@ impl Shell {
                             "chat-prompt-error-dismiss-{pid}"
                         )))
                         .debug_selector(|| "chat-prompt-error-dismiss".into())
+                        .flex_none()
                         .icon(IconName::Close)
                         .tooltip(ctext::DISMISS_ERROR.get())
                         .accessibility_label(ctext::DISMISS_ERROR.get())
@@ -4060,11 +4067,12 @@ impl Shell {
         }
         // DAEMON-2: Surface `BotSessionSummary.last_error` in Chat UI when non-empty and not
         // already dismissed or duplicated by the active prompt error banner.
-        if let Some(last_err) = self
-            .chat_bot_session_summary(key)
-            .and_then(|s| s.last_error.as_deref())
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
+        if !is_working
+            && let Some(last_err) = self
+                .chat_bot_session_summary(key)
+                .and_then(|s| s.last_error.as_deref())
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
             && self
                 .chat
                 .dismissed_bot_session_errors
@@ -4088,6 +4096,7 @@ impl Shell {
                             "chat-bot-session-error-dismiss-{pid}"
                         )))
                         .debug_selector(|| "chat-bot-session-error-dismiss".into())
+                        .flex_none()
                         .icon(IconName::Close)
                         .tooltip(ctext::DISMISS_ERROR.get())
                         .accessibility_label(ctext::DISMISS_ERROR.get())
@@ -4118,6 +4127,7 @@ impl Shell {
                             "chat-multiline-error-dismiss-{pid}"
                         )))
                         .debug_selector(|| "chat-multiline-error-dismiss".into())
+                        .flex_none()
                         .icon(IconName::Close)
                         .tooltip(ctext::DISMISS_ERROR.get())
                         .accessibility_label(ctext::DISMISS_ERROR.get())
@@ -4131,13 +4141,14 @@ impl Shell {
                     .into_any_element(),
             ));
         }
-        if self
-            .chat
-            .logs
-            .get(key)
-            .is_some_and(|log| log.meta.rate_limited)
+        if !is_working
+            && self
+                .chat
+                .logs
+                .get(key)
+                .is_some_and(|log| log.meta.rate_limited)
         {
-            notices.push(self.render_rate_limit_banner(pane, key, cx));
+            notices.push(column(self.render_rate_limit_banner(pane, key, cx)));
         }
         if let Some((busy_pane, busy_bot_id)) = self.chat.bot_takeover_busy.get(key).cloned() {
             let force_key = key.clone();
@@ -4178,6 +4189,7 @@ impl Shell {
                                     .gap_0p5()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(ui::TEXT_SM)
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(palette.foreground)
@@ -4185,6 +4197,7 @@ impl Shell {
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_size(ui::TEXT_XS)
                                             .text_color(palette.muted_foreground)
                                             .child(ctext::TAKEOVER_BUSY_DESC.get()),
@@ -4245,6 +4258,8 @@ impl Shell {
         if self.chat.prompt_review.contains(key) {
             notices.push(column(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -4256,6 +4271,7 @@ impl Shell {
                     .child(
                         Button::new(SharedString::from(format!("chat-prompt-review-done-{pid}")))
                             .debug_selector(|| "chat-prompt-review-done".into())
+                            .flex_none()
                             .label(ctext::REVIEW_DONE.get())
                             .small()
                             .ghost()
@@ -4307,7 +4323,7 @@ impl Shell {
             rate_limit::banner_words(info, &agent, scheduled.is_some())
         };
         let muted = palette.muted_foreground;
-        let mut tools = div().flex_none().flex().items_center().gap_0p5();
+        let mut tools = div().flex_none().ml_auto().flex().items_center().gap_0p5();
         if ready_after_switch {
             let continue_key = key.clone();
             tools = tools.child(
@@ -4489,24 +4505,26 @@ impl Shell {
             .pl_2p5()
             .pr_1p5()
             .flex()
-            .items_start()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
             .gap_x_2()
-            .text_size(ui::TEXT_LG)
+            .gap_y_1()
+            .text_size(ui::TEXT_SM)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .pt_1()
                     .flex()
-                    .items_start()
+                    .items_center()
                     .gap_2()
-                    .child(div().flex_none().mt_px().child(if ready_after_switch {
+                    .child(div().flex_none().child(if ready_after_switch {
                         gpui_component::Icon::new(gpui_kit_assets::IconName::Check)
-                            .with_size(ui::ICON_LG)
+                            .with_size(ui::ICON_MD)
                             .text_color(palette.success)
                     } else {
                         gpui_component::Icon::new(gpui_kit_assets::IconName::Gauge)
-                            .with_size(ui::ICON_LG)
+                            .with_size(ui::ICON_MD)
                             .text_color(palette.warning)
                     }))
                     .child(
@@ -4520,6 +4538,7 @@ impl Shell {
                             .child(
                                 div()
                                     .debug_selector(|| "chat-rate-limit-text".into())
+                                    .text_size(ui::TEXT_SM)
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.foreground)
                                     .child(title),
@@ -4532,7 +4551,7 @@ impl Shell {
                                                 "chat-auto-continue-scheduled".into()
                                             })
                                         })
-                                        .text_size(ui::TEXT_SM)
+                                        .text_size(ui::TEXT_XS)
                                         .text_color(muted)
                                         .child(status),
                                 )

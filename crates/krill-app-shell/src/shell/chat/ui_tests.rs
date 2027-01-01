@@ -2777,13 +2777,16 @@ fn chat_phase2b_queue_steer_stop_cooldown_and_banners_work_end_to_end(cx: &mut T
     );
     drop(all_sent);
 
-    // Rate-limit banner opens Settings -> Accounts on click.
+    // Rate-limit banner stays hidden while Working, then opens Settings -> Accounts once stopped.
     shell.update(cx, |s, cx| {
         if let Some(log) = s.chat.logs.get_mut(&local_key(SESSION)) {
             log.meta.rate_limited = true;
         }
         cx.notify();
     });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-rate-limit-banner").is_none());
+    set_phase2b_session_state(&shell, cx, AgentState::Done, 302);
     cx.run_until_parked();
     assert!(cx.debug_bounds("chat-rate-limit-banner").is_some());
     let switch_btn = cx.debug_bounds("chat-switch-account").unwrap();
@@ -3340,9 +3343,20 @@ fn auto_continue_arms_from_setting_cancels_and_sends_once_after_reset(cx: &mut T
     cx.run_until_parked();
     assert!(shell.read_with(cx, |s, _| !s.chat.auto_continue.contains_key(&key)));
     assert!(sent_text(&sent).contains("by hand"));
+    assert!(
+        cx.debug_bounds("chat-rate-limit-banner").is_none(),
+        "manual prompt submit clears stale rate_limited banner immediately"
+    );
 
-    // Re-armed by hand, the reset passes and the continue prompt goes out exactly once.
+    // Hit the limit again, re-arm by hand, and verify the reset sends the continue prompt once.
     sent.lock().unwrap().clear();
+    shell.update(cx, |s, cx| {
+        if let Some(log) = s.chat.logs.get_mut(&key) {
+            log.meta.rate_limited = true;
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
     let arm = cx.debug_bounds("chat-auto-continue-arm").unwrap();
     cx.simulate_click(arm.center(), gpui::Modifiers::default());
     cx.run_until_parked();
@@ -13643,4 +13657,92 @@ Read with: krill orchestration check --to coordinator --run 'run-8488' --unread 
         cx.debug_bounds("chat-orch-mail-details").is_some(),
         "clicking orchestration mail row must expand full raw details"
     );
+}
+
+#[gpui::test]
+fn rate_limit_banner_matches_composer_column_and_hides_while_working(cx: &mut TestAppContext) {
+    let (shell, cx, _) = rate_limited_fixture(cx, "chat-rate-limit-column-working", true, false);
+    let key = local_key(SESSION);
+    shell.update(cx, |s, cx| {
+        let log = s.chat.logs.entry(key.clone()).or_default();
+        log.meta.rate_limited = true;
+        log.rate_limit_account_switched = true;
+        cx.notify();
+    });
+
+    for width in [1200., 380.] {
+        cx.simulate_resize(size(px(width), px(900.)));
+        cx.run_until_parked();
+        let composer = cx.debug_bounds("desktop-chat-composer").unwrap();
+        let banner = cx.debug_bounds("chat-rate-limit-banner").unwrap();
+        assert_eq!(
+            (banner.left(), banner.right()),
+            (composer.left(), composer.right()),
+            "rate-limit banner must align with CHAT_CONTENT_MAX_WIDTH composer at {width}px"
+        );
+        for btn_sel in [
+            "chat-rate-limit-continue",
+            "chat-switch-account",
+            "chat-rate-limit-more",
+        ] {
+            let btn = cx.debug_bounds(btn_sel).unwrap();
+            assert!(
+                banner.contains(&btn.center()) && btn.right() <= banner.right(),
+                "{btn_sel} ({btn:?}) must stay inside banner ({banner:?}) at {width}px"
+            );
+        }
+    }
+
+    // While actively Working, stale rate_limited and bot last_error banners must stay hidden.
+    let long_err = "previous turn failed with a very long diagnostic message ".repeat(6);
+    let mut bot = bot_for(SESSION, false);
+    bot.sessions[0].working = true;
+    bot.sessions[0].last_error = Some(long_err);
+    let bot_id = bot.id.clone();
+    let mut working_snap = structured_state_snap(
+        bot_id,
+        SESSION,
+        krill_proto::bots::BotSessionLifecycle::Live,
+    );
+    working_snap.engine_mode = krill_proto::bots::BotEngineMode::Pty;
+    working_snap.active_agent_id = "agy".to_owned();
+    working_snap.working = true;
+    shell.update(cx, |s, cx| {
+        s.apply_sidebar_state(0, vec![bot], Vec::new(), cx);
+        s.chat.bot_chat_states.insert(key.clone(), working_snap);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-rate-limit-banner").is_none(),
+        "stale rate-limit banner must not show while Working"
+    );
+    assert!(
+        cx.debug_bounds("chat-bot-session-error").is_none(),
+        "stale bot session error banner must not show while Working"
+    );
+
+    // Once Done (not Working), bot-session-error aligns with composer and keeps close button inside.
+    shell.update(cx, |s, cx| {
+        if let Some(st) = s.chat.bot_chat_states.get_mut(&key) {
+            st.working = false;
+        }
+        cx.notify();
+    });
+    for width in [1200., 380.] {
+        cx.simulate_resize(size(px(width), px(900.)));
+        cx.run_until_parked();
+        let composer = cx.debug_bounds("desktop-chat-composer").unwrap();
+        let err_banner = cx.debug_bounds("chat-bot-session-error").unwrap();
+        let dismiss = cx.debug_bounds("chat-bot-session-error-dismiss").unwrap();
+        assert_eq!(
+            (err_banner.left(), err_banner.right()),
+            (composer.left(), composer.right()),
+            "chat-bot-session-error must align with composer at {width}px"
+        );
+        assert!(
+            err_banner.contains(&dismiss.center()) && dismiss.right() <= err_banner.right(),
+            "chat-bot-session-error-dismiss ({dismiss:?}) must stay inside {err_banner:?} at {width}px"
+        );
+    }
 }

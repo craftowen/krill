@@ -336,6 +336,7 @@ impl Shell {
                                 pane.get()
                             )))
                             .debug_selector(|| "chat-mission-open".into())
+                            .flex_none()
                             .icon(IconName::ChevronRight)
                             .tooltip(work::STRIP_OPEN.get())
                             .accessibility_label(work::STRIP_OPEN.get())

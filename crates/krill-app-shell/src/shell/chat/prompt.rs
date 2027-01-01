@@ -310,6 +310,13 @@ impl Shell {
         };
         self.chat.prompt_failed.remove(&key);
         self.chat.prompt_error_messages.remove(&key);
+        if kind == PromptKind::Regular
+            && let Some(log) = self.chat.logs.get_mut(&key)
+        {
+            log.meta.rate_limited = false;
+            log.rate_limited_account = None;
+            log.rate_limit_account_switched = false;
+        }
         let task_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
             // Queue acceptance can precede the actual Windows pipe write by an
@@ -617,6 +624,11 @@ impl Shell {
         let win = window.map(Window::window_handle).or(self.window);
         self.chat.prompt_failed.remove(&key);
         self.chat.prompt_error_messages.remove(&key);
+        if !local_slash && let Some(log) = self.chat.logs.get_mut(&key) {
+            log.meta.rate_limited = false;
+            log.rate_limited_account = None;
+            log.rate_limit_account_switched = false;
+        }
         let task_key = key.clone();
         let log_bot_id = bot_id.clone();
         let fallback_dispatch = dispatch;

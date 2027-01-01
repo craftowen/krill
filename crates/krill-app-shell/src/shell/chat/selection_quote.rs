@@ -247,6 +247,7 @@ pub(super) fn render_reply_banner(
                 pane.get()
             )))
             .debug_selector(|| "chat-reply-banner-dismiss".into())
+            .flex_none()
             .icon(IconName::Close)
             .tooltip(dismiss_label)
             .accessibility_label(dismiss_label)
