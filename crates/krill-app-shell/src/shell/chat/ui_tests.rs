@@ -13644,3 +13644,192 @@ Read with: krill orchestration check --to coordinator --run 'run-8488' --unread 
         "clicking orchestration mail row must expand full raw details"
     );
 }
+
+#[gpui::test]
+fn chat_model_picker_shows_loading_then_auto_updates_and_retry_and_no_match_only_for_query(
+    cx: &mut TestAppContext,
+) {
+    use krill_app_core::i18n::{self, Language};
+
+    let (shell, cx) = fixture(cx, "chat-model-picker-loading-ux", Vec::new());
+    let key = local_key(SESSION);
+    let prev_lang = i18n::language();
+    cx.update(|_, cx| i18n::set_language(Language::Ko, cx));
+
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_bg = std::sync::Arc::clone(&calls);
+    let mode = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mode_bg = std::sync::Arc::clone(&mode);
+
+    // mode 0 = still loading (empty items, loading: true)
+    // mode 1 = failed (empty items, error reason)
+    // mode 2 = loaded (agy models)
+    shell.update(cx, |s, _| {
+        let log = s.chat.logs.entry(key.clone()).or_default();
+        log.agent = "agy".to_owned();
+        log.meta = ComposerMeta {
+            supported: true,
+            models_loading: true,
+            ..Default::default()
+        };
+        s.chat.workflow_call = Some(std::sync::Arc::new(move |req| {
+            let v: serde_json::Value = serde_json::from_str(req).unwrap_or_default();
+            if v.get("action").and_then(serde_json::Value::as_str) == Some("composer_models") {
+                calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return match mode_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 => Ok(serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "agent": "agy",
+                            "supported": true,
+                            "loading": true,
+                            "items": [],
+                            "reason": "Antigravity models are still loading. Try again in a moment."
+                        }
+                    })
+                    .to_string()),
+                    1 => Ok(serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "agent": "agy",
+                            "supported": true,
+                            "loading": false,
+                            "items": [],
+                            "reason": "Antigravity did not return its model list. Try again in a moment."
+                        }
+                    })
+                    .to_string()),
+                    _ => Ok(serde_json::json!({
+                        "ok": true,
+                        "data": {
+                            "agent": "agy",
+                            "supported": true,
+                            "items": [
+                                {"id": "gemini-4-argon", "label": "Gemini 4 Argon", "efforts": ["low", "high"]}
+                            ]
+                        }
+                    })
+                    .to_string()),
+                };
+            }
+            Ok(serde_json::json!({"ok": true, "data": {"agent": "agy", "supported": true}}).to_string())
+        }));
+    });
+
+    // 1. Open picker while loading: must show loading row, NOT "일치하는 모델이 없습니다".
+    cx.update(|window, cx| {
+        window.activate_window();
+        shell.update(cx, |s, cx| {
+            s.toggle_chat_model_picker(&key, Some(window), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("chat-model-loading").is_some(),
+        "empty loading state must render chat-model-loading"
+    );
+    assert!(
+        cx.debug_bounds("chat-model-no-match").is_none(),
+        "empty loading state must NOT render chat-model-no-match"
+    );
+
+    // 2. When backend reports failure with empty items, show retry button; clicking Retry fetches models.
+    mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    shell.update(cx, |s, cx| {
+        s.refresh_chat_composer(&key, true, cx);
+    });
+    cx.run_until_parked();
+
+    let retry_bounds = cx
+        .debug_bounds("chat-model-retry")
+        .expect("empty failed state must render chat-model-retry button");
+    assert!(cx.debug_bounds("chat-model-no-match").is_none());
+
+    let before_retry = calls.load(std::sync::atomic::Ordering::SeqCst);
+    mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_click(retry_bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) > before_retry,
+        "clicking retry must trigger a fresh composer_models call"
+    );
+    assert!(
+        cx.debug_bounds("chat-model-option-gemini-4-argon")
+            .is_some(),
+        "retried models must populate picker live"
+    );
+
+    // 3. Only when search query is non-empty and matches 0 items should chat-model-no-match appear.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            if let Some(pop) = s.chat.composer_popover.get_mut(&key) {
+                pop.query = "does-not-exist-xyz".to_owned();
+                if let Some(ref search) = pop.search_input {
+                    search.update(cx, |st, cx| {
+                        st.set_value("does-not-exist-xyz", window, cx);
+                    });
+                }
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("chat-model-no-match").is_some(),
+        "non-empty unmatched search query must render chat-model-no-match"
+    );
+
+    // 4. `apply_composer_models_json` preserves loading vs error semantics with supported=true.
+    let mut meta = ComposerMeta::default();
+    apply_composer_models_json(
+        &serde_json::json!({
+            "ok": true,
+            "data": {
+                "supported": true,
+                "loading": true,
+                "items": [],
+                "reason": "Antigravity models are still loading. Try again in a moment."
+            }
+        })
+        .to_string(),
+        &mut meta,
+    );
+    assert!(meta.supported);
+    assert!(meta.models_loading);
+    assert!(meta.models_error.is_none());
+
+    apply_composer_models_json(
+        &serde_json::json!({
+            "ok": true,
+            "data": {
+                "supported": true,
+                "items": [],
+                "reason": "Antigravity did not return its model list. Try again in a moment."
+            }
+        })
+        .to_string(),
+        &mut meta,
+    );
+    assert!(meta.supported);
+    assert!(!meta.models_loading);
+    assert!(meta.models_error.is_some());
+
+    apply_composer_models_json(
+        &serde_json::json!({
+            "ok": true,
+            "data": {
+                "supported": true,
+                "items": [{"id": "gemini-4-argon", "label": "Gemini 4 Argon"}]
+            }
+        })
+        .to_string(),
+        &mut meta,
+    );
+    assert!(!meta.models_loading);
+    assert!(meta.models_error.is_none());
+    assert_eq!(meta.models.len(), 1);
+
+    cx.update(|_, cx| i18n::set_language(prev_lang, cx));
+}

@@ -525,11 +525,31 @@ impl LiveModelCatalogCache {
         }
     }
 
+    fn is_host_default_account_home(provider_canon: &str, home: &Path, path: &Path) -> bool {
+        match provider_canon {
+            "claude" => path == home.join(".claude"),
+            "codex" => path == home.join(".codex"),
+            "agy" => path == home.join(".gemini") || path == home.join(".gemini/antigravity-cli"),
+            "opencode" | "opencode2" => path == home.join(".config/opencode"),
+            "pi" | "omp" => path == home.join(".pi/agent"),
+            _ => false,
+        }
+    }
+
     fn cache_key(provider: &str, account_home: Option<&Path>) -> (String, String) {
         let canon = krill_proto::agent::canonical_id(provider).to_owned();
-        let home = account_home
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let home = match account_home.filter(|p| !p.as_os_str().is_empty()) {
+            None => String::new(),
+            Some(path) => {
+                if krill_proto::os::home_dir().is_some_and(|os_home| {
+                    Self::is_host_default_account_home(&canon, &os_home, path)
+                }) {
+                    String::new()
+                } else {
+                    path.to_string_lossy().into_owned()
+                }
+            }
+        };
         (canon, home)
     }
 
