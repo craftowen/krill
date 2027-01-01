@@ -83,8 +83,7 @@ impl Receipt {
 
     fn is_legacy_agy(&self) -> bool {
         self.changes.iter().any(|change| {
-            change.after.contains("hook agy")
-                && !change.after.contains(hooks::AGY_ASYNC_HOOK_MARKER)
+            change.after.contains("hook agy") && hooks::agy_hooks_need_upgrade(&change.after)
         })
     }
 
@@ -271,7 +270,7 @@ impl Plan {
         };
         // A complete receipt is kept, except:
         // - an old Windows Codex PowerShell command that npm's codex.cmd cannot start
-        // - a legacy synchronous Antigravity (`agy`) command that can block `PreToolUse` with SIGKILL
+        // - a legacy synchronous, `{"decision":"ask"}`, or empty-stdout Antigravity (`agy`) command
         // - a legacy v1-only OpenCode plugin (missing v2 default export / TUI plugin / tui.json)
         // - a legacy synchronous Pi extension (missing lifecycle events / marker)
         let mut superseded_codex = None;

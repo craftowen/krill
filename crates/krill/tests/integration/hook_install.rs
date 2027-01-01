@@ -936,6 +936,24 @@ fn agy_hook_install_roundtrip_and_pre_tool_use_response() {
     assert_eq!(payload["hook_event_name"], "PreToolUse");
     assert_eq!(payload["tool_name"], "ask_question");
 
+    // Direct `krill hook agy <event>` stdout responses stay aligned with the wrapper.
+    let direct_state = h.0.join("direct-state");
+    for (event, expected_stdout) in [
+        ("PreToolUse", b"{\"decision\":\"allow\"}\n".as_slice()),
+        ("Stop", b"{\"decision\":\"\"}\n".as_slice()),
+        ("PostToolUse", b"{}\n".as_slice()),
+    ] {
+        let mut hook_cmd = Command::new(MK);
+        hook_cmd
+            .args(["hook", "agy", event])
+            .env("MK_PANE_ID", "test-pane")
+            .env("HOME", &h.0)
+            .env("KRILL_STATE_DIR", &direct_state);
+        let ho = output(&mut hook_cmd, r#"{"tool_name":"update_steps"}"#);
+        success(&ho);
+        assert_eq!(ho.stdout, expected_stdout, "event={event}");
+    }
+
     // Uninstall removes only krill bundle and restores original
     success(&h.run("uninstall", "agy", &["--yes"], ""));
     assert_eq!(h.read("agy"), original);

@@ -2214,6 +2214,12 @@ fn gui_hook_install_matches_cli_shapes_and_preserves_user_hooks() {
             ev_cmd.contains("hook agy"),
             "agy base command lost for {event}"
         );
+        if event == "PreToolUse" {
+            assert!(
+                ev_cmd.contains(r#""decision":"allow""#) && !ev_cmd.contains(r#""decision":"ask""#),
+                "PreToolUse must emit allow pass-through: {ev_cmd}"
+            );
+        }
         let entry = if matches!(event, "PreToolUse" | "PostToolUse") {
             json!({
                 "matcher": "*",
