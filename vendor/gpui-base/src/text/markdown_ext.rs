@@ -391,6 +391,8 @@ impl MarkdownExtensions {
 
     pub(crate) fn parse_options(&self) -> ParseOptions {
         let mut options = ParseOptions::gfm();
+        // Krill patch: disable single-tilde strikethrough so Korean/numeric ranges (e.g. `8~10주 / 2~3명`) stay literal.
+        options.gfm_strikethrough_single_tilde = false;
         options.constructs.frontmatter = self.enable_frontmatter;
         options.constructs.math_text = true;
         // Both fences or neither: with only `math_text` on, the inline

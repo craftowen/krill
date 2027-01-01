@@ -7632,6 +7632,41 @@ fn chat_markdown_file_links_after_korean_text_and_inline_code_click_and_open(
 }
 
 #[gpui::test]
+fn chat_markdown_preserves_single_tilde_ranges_and_parses_double_tilde_strikethrough(
+    cx: &mut TestAppContext,
+) {
+    let source = concat!(
+        "8~10주 / 2~3명 / 3,600만~4,500만 원\n\n",
+        "| A | B |\n",
+        "| --- | --- |\n",
+        "| 10~12주 / 3명 / 4,800만~6,000만 원 | 8~10주 / 1~2명 / 2,400만~3,000만 원 |\n\n",
+        "정상 ~~취소선~~ 텍스트"
+    );
+    let state = cx.new(|cx| {
+        gpui_component::init(cx);
+        gpui_component::text::TextViewState::markdown(source, cx)
+    });
+    cx.run_until_parked();
+    let rendered = state.read_with(cx, |state, _| state.rendered_text().as_str().to_string());
+    assert!(
+        rendered.contains("8~10주 / 2~3명 / 3,600만~4,500만 원"),
+        "expected paragraph single-tilde ranges preserved, got: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("10~12주 / 3명 / 4,800만~6,000만 원"),
+        "expected first table cell single-tilde ranges preserved, got: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("8~10주 / 1~2명 / 2,400만~3,000만 원"),
+        "expected second table cell single-tilde ranges preserved, got: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("정상 취소선 텍스트") && !rendered.contains("~~취소선~~"),
+        "expected double-tilde strikethrough delimiters consumed, got: {rendered:?}"
+    );
+}
+
+#[gpui::test]
 fn p0_3_plan_a_claude_sequential_apply_search_filter_rollback_and_hidden_effort_chip(
     cx: &mut TestAppContext,
 ) {

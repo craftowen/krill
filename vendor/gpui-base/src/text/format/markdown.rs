@@ -2995,4 +2995,62 @@ mod tests {
             })
         );
     }
+
+    fn strikethrough_runs(paragraph: &Paragraph) -> Vec<String> {
+        paragraph
+            .children
+            .iter()
+            .flat_map(|node| {
+                node.marks
+                    .iter()
+                    .filter(|(_, mark)| mark.strikethrough)
+                    .map(|(range, _)| node.text[range.clone()].to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn single_tilde_ranges_in_paragraph_do_not_parse_as_strikethrough() {
+        let source = "8~10주 / 2~3명 / 3,600만~4,500만 원";
+        let mut cx = NodeContext::default();
+        let document = parse(source, &mut cx).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(paragraph.text(), source);
+        assert!(strikethrough_runs(paragraph).is_empty());
+    }
+
+    #[test]
+    fn single_tilde_ranges_in_gfm_table_cells_do_not_parse_as_strikethrough() {
+        let source = "| A | B |\n| --- | --- |\n| 10~12주 / 3명 / 4,800만~6,000만 원 | 8~10주 / 1~2명 / 2,400만~3,000만 원 |\n";
+        let mut cx = NodeContext::default();
+        let document = parse(source, &mut cx).unwrap();
+        let BlockNode::Table(table) = &document.blocks[0] else {
+            panic!("expected table");
+        };
+        let row = &table.children[1];
+        assert_eq!(
+            row.children[0].children.text(),
+            "10~12주 / 3명 / 4,800만~6,000만 원"
+        );
+        assert!(strikethrough_runs(&row.children[0].children).is_empty());
+        assert_eq!(
+            row.children[1].children.text(),
+            "8~10주 / 1~2명 / 2,400만~3,000만 원"
+        );
+        assert!(strikethrough_runs(&row.children[1].children).is_empty());
+    }
+
+    #[test]
+    fn double_tilde_strikethrough_still_applies() {
+        let mut cx = NodeContext::default();
+        let document = parse("정상 ~~취소선~~ 텍스트", &mut cx).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(paragraph.text(), "정상 취소선 텍스트");
+        assert_eq!(strikethrough_runs(paragraph), ["취소선"]);
+    }
 }
