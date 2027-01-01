@@ -7094,3 +7094,360 @@ fn new_bot_created_event_forwards_onboarding_kickoff_to_start_bot_session(cx: &m
         "Event::Created kickoff must flow through open_bot_home_on into StartBotSession.prompt"
     );
 }
+
+#[test]
+fn attention_count_format_caps_above_99() {
+    assert_eq!(super::rows::format_attention_count(0), "0");
+    assert_eq!(super::rows::format_attention_count(1), "1");
+    assert_eq!(super::rows::format_attention_count(99), "99");
+    assert_eq!(super::rows::format_attention_count(100), "99+");
+    assert_eq!(super::rows::format_attention_count(1500), "99+");
+}
+
+#[gpui::test]
+fn bot_sidebar_attention_badges_render_narrow_without_overlap_and_cover_header_scope(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open(cx, state_path("bot-sidebar-attention-narrow"));
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+    let now_ns = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    )
+    .unwrap_or(u64::MAX);
+    let mut hub_session = session(501, AgentState::Working, Some("Running deploy check"), None);
+    hub_session.status.since_unix_ns = now_ns.saturating_sub(60 * 1_000_000_000);
+    let quiet_session = session(502, AgentState::Done, Some("All clear"), None);
+    let snapshot = sidebar::Snapshot {
+        sessions: vec![hub_session, quiet_session],
+        trees: std::collections::BTreeMap::new(),
+    };
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.layout.sidebar_width = 220.;
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(Memory(snapshot)), cx);
+            });
+            let mut hub_chat = chat("hub", 501, "");
+            hub_chat.working = true;
+            hub_chat.last_message = Some("Checking deploy".to_owned());
+            let mut hub = bot(
+                "hub",
+                "API 허브 아주 긴 봇 이름 테스트",
+                "API hub",
+                vec![hub_chat],
+            );
+            hub.attention = 120;
+            let quiet = bot("quiet", "Quiet bot", "Idle", vec![chat("quiet", 502, "")]);
+            s.apply_sidebar_bots(120, vec![hub, quiet], cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let row = cx.debug_bounds("bot-row-hub").expect("bot-row-hub bounds");
+    let badge = cx
+        .debug_bounds("bot-row-attention-hub")
+        .expect("bot-row-attention-hub bounds");
+    let spinner = cx
+        .debug_bounds("bot-row-working-mark-hub")
+        .expect("bot-row-working-mark-hub bounds");
+
+    assert!(
+        cx.debug_bounds("bot-row-attention-quiet").is_none(),
+        "bot with 0 attention must not render attention badge"
+    );
+    assert!(
+        badge.left() >= row.left()
+            && badge.right() <= row.right()
+            && badge.top() >= row.top()
+            && badge.bottom() <= row.bottom(),
+        "attention badge {badge:?} must stay inside row {row:?} at 220px sidebar width"
+    );
+    assert!(
+        badge.right() <= spinner.left() + px(0.5),
+        "attention badge {badge:?} must not overlap working spinner {spinner:?}"
+    );
+
+    // Waiting chat with activity timestamp renders both attention badge ("99+") and age ("1m")
+    // inside the 220px row with no overlap.
+    let mut waiting_session = session(501, AgentState::Waiting, Some("Need approval"), None);
+    waiting_session.status.since_unix_ns = now_ns.saturating_sub(60 * 1_000_000_000);
+    let waiting_snapshot = sidebar::Snapshot {
+        sessions: vec![
+            waiting_session,
+            session(502, AgentState::Done, Some("All clear"), None),
+        ],
+        trees: std::collections::BTreeMap::new(),
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(Memory(waiting_snapshot)), cx);
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let row = cx.debug_bounds("bot-row-hub").expect("bot-row-hub bounds");
+    let badge = cx
+        .debug_bounds("bot-row-attention-hub")
+        .expect("bot-row-attention-hub bounds");
+    let age = cx
+        .debug_bounds("bot-row-age-hub")
+        .expect("bot-row-age-hub bounds");
+    assert!(
+        badge.left() >= row.left()
+            && badge.right() <= row.right()
+            && badge.top() >= row.top()
+            && badge.bottom() <= row.bottom(),
+        "attention badge {badge:?} must stay inside row {row:?} with age present"
+    );
+    assert!(
+        badge.right() <= age.left() + px(0.5),
+        "attention badge {badge:?} must not overlap age {age:?}"
+    );
+
+    // Header badge visible when expanded.
+    assert!(cx.debug_bounds("bots-section-attention-badge").is_some());
+
+    // Scope tab badge visible and fits inside `sidebar-scope-tools` even at 220px.
+    let tools_tab = cx
+        .debug_bounds("sidebar-scope-tools")
+        .expect("sidebar-scope-tools bounds");
+    let scope_badge = cx
+        .debug_bounds("sidebar-scope-tools-attention-badge")
+        .expect("sidebar-scope-tools-attention-badge bounds");
+    assert!(
+        scope_badge.left() >= tools_tab.left() && scope_badge.right() <= tools_tab.right(),
+        "scope tab badge {scope_badge:?} must stay inside tools tab {tools_tab:?}"
+    );
+
+    // Header badge stays visible when Bots section is collapsed.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_ui.collapsed = true;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bots-section-attention-badge").is_some());
+    assert!(
+        cx.debug_bounds("sidebar-scope-tools-attention-badge")
+            .is_some()
+    );
+
+    // Scope tab badge stays visible even when viewing the Projects tab.
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.bot_ui.collapsed = false;
+            s.sidebar_scope = crate::shell::SidebarScope::Projects;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bots-section-header").is_none());
+    assert!(
+        cx.debug_bounds("sidebar-scope-tools-attention-badge")
+            .is_some(),
+        "scope tab badge must remain visible on Projects tab"
+    );
+
+    // Clearing attention and live waiting state hides every attention badge.
+    let done_snapshot = sidebar::Snapshot {
+        sessions: vec![
+            session(501, AgentState::Done, Some("All clear"), None),
+            session(502, AgentState::Done, Some("All clear"), None),
+        ],
+        trees: std::collections::BTreeMap::new(),
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.sidebar_scope = crate::shell::SidebarScope::All;
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(Memory(done_snapshot)), cx);
+            });
+            let mut cleared = s.sidebar_bots.clone();
+            for b in &mut cleared {
+                b.attention = 0;
+            }
+            s.apply_sidebar_bots(0, cleared, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("bot-row-attention-hub").is_none());
+    assert!(cx.debug_bounds("bots-section-attention-badge").is_none());
+    assert!(
+        cx.debug_bounds("sidebar-scope-tools-attention-badge")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn bot_sidebar_attention_dedup_folder_and_group_scope_isolation(cx: &mut TestAppContext) {
+    use krill_app_core::hosts::HostId;
+    use krill_proto::bots::{BotFolder, BotGroupChat, BotGroupReplyAudience, BotGroupSummary};
+    use krill_proto::orchestration::{
+        Dispatch, DispatchReleaseState, DispatchSessionOrigin, DispatchStatus, OrchestrationStore,
+        Run, RunStatus,
+    };
+
+    let (view, cx) = open(cx, state_path("bot-sidebar-attention-dedup-group-folder"));
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+
+    let snapshot = sidebar::Snapshot {
+        sessions: vec![
+            session(101, AgentState::Waiting, Some("Home question"), None),
+            session(102, AgentState::Waiting, Some("Group question"), None),
+            session(103, AgentState::Done, Some("Idle"), None),
+            session(201, AgentState::Waiting, Some("Worker approval"), None),
+        ],
+        trees: std::collections::BTreeMap::new(),
+    };
+
+    // Duplicate dispatches pointing to worker 201 plus a dispatch pointing to waiting chat 101.
+    let make_dispatch = |id: &str, sid: u64| Dispatch {
+        id: id.to_owned(),
+        run_id: "r-attn".to_owned(),
+        task_id: None,
+        worker_name: id.to_owned(),
+        agent: "claude".to_owned(),
+        session_id: Some(sid),
+        depth: 1,
+        cwd: "/tmp".to_owned(),
+        prompt: String::new(),
+        status: DispatchStatus::Active,
+        summary: None,
+        archived_output: None,
+        started_at_ms: 1,
+        ended_at_ms: None,
+        release_state: DispatchReleaseState::default(),
+        session_origin: DispatchSessionOrigin::default(),
+        model: None,
+        effort: None,
+        retry_of: None,
+        request_id: None,
+    };
+    let orch = OrchestrationStore {
+        runs: vec![Run {
+            id: "r-attn".to_owned(),
+            title: "attn".to_owned(),
+            coordinator_session_id: Some(101),
+            status: RunStatus::Active,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }],
+        dispatches: vec![
+            make_dispatch("d-dup-a", 201),
+            make_dispatch("d-dup-b", 201),
+            make_dispatch("d-self", 101),
+        ],
+        ..OrchestrationStore::default()
+    };
+
+    let grp_ops = BotGroupSummary {
+        group: BotGroupChat {
+            id: "grp-ops".to_owned(),
+            name: "Ops Group".to_owned(),
+            bot_ids: vec![BotId::new("alpha").unwrap(), BotId::new("beta").unwrap()],
+            description: String::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        },
+        reply_audience: BotGroupReplyAudience::Mentions,
+        threads: Vec::new(),
+        latest_message: None,
+        active_turns: Vec::new(),
+    };
+    let grp_quiet = BotGroupSummary {
+        group: BotGroupChat {
+            id: "grp-quiet".to_owned(),
+            name: "Quiet Group".to_owned(),
+            bot_ids: vec![BotId::new("alpha").unwrap(), BotId::new("beta").unwrap()],
+            description: String::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        },
+        reply_audience: BotGroupReplyAudience::Mentions,
+        threads: Vec::new(),
+        latest_message: None,
+        active_turns: Vec::new(),
+    };
+    let folder = BotFolder {
+        id: "fld-ops".to_owned(),
+        name: "Ops Folder".to_owned(),
+        color: None,
+        collapsed: false,
+        bot_ids: vec![BotId::new("alpha").unwrap()],
+        group_ids: vec!["grp-ops".to_owned()],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+
+    cx.update(|_, cx| {
+        view.update(cx, |s, cx| {
+            s.orch_snapshot = Arc::new(orch);
+            s.sidebar.update(cx, |sb, cx| {
+                sb.connect_source(Arc::new(Memory(snapshot)), cx);
+            });
+            let mut alpha = bot(
+                "alpha",
+                "Alpha",
+                "Lead",
+                vec![chat("alpha", 101, ""), {
+                    let mut gc = chat("alpha", 102, "Ops (group:grp-ops)");
+                    gc.kind = krill_proto::bots::BotSessionKind::Group;
+                    gc
+                }],
+            );
+            alpha.attention = 1;
+            let beta = bot("beta", "Beta", "Idle", vec![chat("beta", 103, "")]);
+            s.apply_sidebar_state(0, vec![alpha, beta], vec![grp_ops, grp_quiet], cx);
+            s.sidebar_folders = vec![crate::shell::bot_section::SidebarFolder {
+                host: HostId::Local,
+                folder,
+            }];
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        let alpha_facts = s.bot_facts(&s.sidebar_bots[0], None, cx);
+        let beta_facts = s.bot_facts(&s.sidebar_bots[1], None, cx);
+        // 1 (bot.attention) + 2 (waiting chats 101, 102) + 1 (deduped waiting worker 201; 101 skipped).
+        assert_eq!(alpha_facts.attention_count, 4);
+        assert!(alpha_facts.needs_you);
+        assert_eq!(alpha_facts.status, super::rows::RowStatus::Permission);
+        assert_eq!(beta_facts.attention_count, 0);
+        assert!(!beta_facts.needs_you);
+
+        // BOT-06: grp-ops sees only session 102; grp-quiet sees nothing from private Home Chat 101.
+        let ops_facts = s.bot_group_facts(&s.sidebar_groups[0], cx);
+        let quiet_facts = s.bot_group_facts(&s.sidebar_groups[1], cx);
+        assert_eq!(ops_facts.attention_count, 1);
+        assert_eq!(ops_facts.status, super::rows::RowStatus::Permission);
+        assert_eq!(quiet_facts.attention_count, 0);
+        assert_ne!(quiet_facts.status, super::rows::RowStatus::Permission);
+
+        // Folder and global totals must NOT double-count group-bound session 102.
+        let view_opts = s.bot_view(cx);
+        let computed = s.compute_bots_section_cached(None, &view_opts, cx);
+        assert_eq!(computed.arranged.folders.len(), 1);
+        assert_eq!(computed.arranged.folders[0].attention_count, 4);
+        assert_eq!(s.sidebar_bots_attention_total(cx), 4);
+    });
+
+    assert!(cx.debug_bounds("bot-row-attention-alpha").is_some());
+    assert!(cx.debug_bounds("bot-row-attention-beta").is_none());
+    assert!(cx.debug_bounds("bot-group-row-attention-grp-ops").is_some());
+    assert!(
+        cx.debug_bounds("bot-group-row-attention-grp-quiet")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("bot-folder-attention-fld-ops").is_some());
+}

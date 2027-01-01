@@ -160,22 +160,19 @@ impl Shell {
                 d.child(div().flex_none().size(px(6.)).rounded_full().bg(p.primary))
             })
             .when(arranged.attention_count > 0, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .min_w(px(16.))
-                        .h(px(16.))
-                        .px_1()
-                        .rounded_full()
-                        .bg(p.primary)
-                        .text_color(p.primary_foreground)
-                        .text_size(ui::TEXT_2XS)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(arranged.attention_count.to_string()),
-                )
+                let sel = format!("bot-folder-attention-{fid}");
+                let elem_id = if host.is_local() {
+                    sel.clone()
+                } else {
+                    format!("bot-folder-attention-{}-{fid}", host.as_key())
+                };
+                d.child(super::rows::render_attention_badge(
+                    elem_id,
+                    sel,
+                    arranged.attention_count,
+                    false,
+                    p,
+                ))
             })
             .context_menu(Self::folder_row_menu(folder, cx.weak_entity()))
     }

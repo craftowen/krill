@@ -23,7 +23,7 @@ use krill_proto::bots::{
 };
 use krill_proto::control::AgentState;
 
-use super::rows::{AVATAR, RowStatus, avatar_badge};
+use super::rows::{AVATAR, RowStatus, avatar_badge, render_attention_badge};
 use super::{Shell, SidebarGroup, now_secs};
 
 /// Derived sidebar row facts for one group.
@@ -32,6 +32,8 @@ pub(super) struct GroupFacts {
     pub active: bool,
     pub all_paused: bool,
     pub status: RowStatus,
+    pub attention_count: usize,
+    pub attention_sessions: Vec<(BotId, krill_proto::SessionId)>,
     pub preview: Option<String>,
     pub activity_ms: u64,
 }
@@ -81,8 +83,9 @@ impl Shell {
             }
         }
         let all_paused = !member_bots.is_empty() && member_bots.iter().all(|b| b.paused);
-        let mut needs_you = false;
         let mut working = !summary.active_turns.is_empty();
+        let mut attention_sessions: Vec<(BotId, krill_proto::SessionId)> = Vec::new();
+        let mut seen_attention_sessions = std::collections::HashSet::new();
         // Scope group status strictly to sessions bound to this group (`BOT-06`), never bleeding
         // private Home Chat or other groups' `Waiting`/`Working` state into this row.
         for bot in &member_bots {
@@ -100,15 +103,27 @@ impl Shell {
                 if s.working {
                     working = true;
                 }
-                if let Some(sess) = sidebar.session_on(host, s.session_id) {
-                    match sess.status.state {
-                        AgentState::Waiting | AgentState::Blocked => needs_you = true,
-                        AgentState::Working => working = true,
-                        _ => {}
-                    }
+                let live_waiting = !self.chat.bot_chat_states.is_empty()
+                    && self
+                        .chat
+                        .bot_chat_states
+                        .get(&(host.clone(), s.session_id))
+                        .is_some_and(|st| st.pending_prompt.is_some());
+                let sess_waiting = sidebar.session_on(host, s.session_id).is_some_and(|sess| {
+                    matches!(sess.status.state, AgentState::Waiting | AgentState::Blocked)
+                });
+                if (live_waiting || sess_waiting) && seen_attention_sessions.insert(s.session_id) {
+                    attention_sessions.push((bot.id.clone(), s.session_id));
+                }
+                if let Some(sess) = sidebar.session_on(host, s.session_id)
+                    && sess.status.state == AgentState::Working
+                {
+                    working = true;
                 }
             }
         }
+        let attention_count = attention_sessions.len();
+        let needs_you = attention_count > 0;
         let status = if needs_you {
             RowStatus::Permission
         } else if working {
@@ -152,6 +167,8 @@ impl Shell {
             active,
             all_paused,
             status,
+            attention_count,
+            attention_sessions,
             preview,
             activity_ms,
         }
@@ -217,6 +234,15 @@ impl Shell {
             .flatten();
         let trailing_working = (!facts.all_paused && facts.status == RowStatus::Working)
             .then(|| self.render_row_working_mark(&host, &format!("group-{gid}"), cx));
+        let attention_badge = (facts.attention_count > 0).then(|| {
+            let sel = format!("bot-group-row-attention-{gid}");
+            let elem_id = if host.is_local() {
+                sel.clone()
+            } else {
+                format!("bot-group-row-attention-{}-{gid}", host.as_key())
+            };
+            render_attention_badge(elem_id, sel, facts.attention_count, false, p)
+        });
 
         let unread = facts.status == RowStatus::Permission
             || (!facts.active && self.group_is_unread(&host, &gid, &summary.summary));
@@ -377,18 +403,19 @@ impl Shell {
                                         div()
                                             .flex_1()
                                             .min_w_0()
+                                            .overflow_hidden()
                                             .flex()
                                             .items_center()
                                             .gap_1()
                                             .child(name)
                                             .children(remote_host_badge),
                                     )
+                                    .children(attention_badge)
                                     .when_some(age, |d, age| {
                                         let age_sel = format!("bot-group-row-age-{gid}");
                                         d.child(
                                             div()
                                                 .debug_selector(move || age_sel.clone())
-                                                .ml_auto()
                                                 .flex_none()
                                                 .text_size(ui::TEXT_3XS)
                                                 .line_height(gpui::relative(1.))

@@ -139,6 +139,16 @@ impl Shell {
         let searching = self.bot_ui.search.is_some();
         let has_bots = !self.sidebar_bots.is_empty();
         let has_entries = has_bots || !self.sidebar_groups.is_empty();
+        let attention_total = self.sidebar_bots_attention_total(cx);
+        let attention_badge = (attention_total > 0).then(|| {
+            super::rows::render_attention_badge(
+                "bots-section-attention-badge".to_owned(),
+                "bots-section-attention-badge".to_owned(),
+                attention_total,
+                true,
+                p,
+            )
+        });
 
         let title = div()
             .id("bots-section-title")
@@ -188,7 +198,8 @@ impl Shell {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.muted_foreground.opacity(0.8))
                     .child(text::SB_SECTION_TITLE.get()),
-            );
+            )
+            .children(attention_badge);
 
         let header = div()
             .id("bots-section-header")
@@ -203,7 +214,7 @@ impl Shell {
             .gap_1p5()
             .child(title);
         if collapsed {
-            return header.child(self.render_collapsed_faces(p, cx));
+            return header.child(self.render_collapsed_faces(p, attention_total > 0, cx));
         }
         header.child(div().flex_1()).child(
             div()
@@ -352,6 +363,7 @@ impl Shell {
     fn render_collapsed_faces(
         &self,
         p: &'static ui::Palette,
+        has_attention_badge: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let focused = self.focused_session();
@@ -406,7 +418,8 @@ impl Shell {
         }
         items.sort_by_key(|(idx, _, signal)| (view::PreviewSignal::rank(*signal), *idx));
 
-        let available_px = (self.layout.sidebar_width - 88.).max(64.);
+        let badge_reserve = if has_attention_badge { 24. } else { 0. };
+        let available_px = (self.layout.sidebar_width - 88. - badge_reserve).max(64.);
         let win =
             compute_collapsed_track_window(items.len(), self.bot_ui.preview_offset, available_px);
 

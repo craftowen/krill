@@ -34,7 +34,7 @@ mod rows;
 #[cfg(unix)]
 mod tests;
 
-pub(in crate::shell) use rows::render_remote_host_badge;
+pub(in crate::shell) use rows::{render_attention_badge, render_remote_host_badge};
 
 /// A right-click menu action on the Shell.
 type ShellAction = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
