@@ -3784,6 +3784,7 @@ impl Shell {
                         .id(SharedString::from(format!("chat-bot-server-outage-{pid}")))
                         .debug_selector(|| "chat-bot-server-outage".into())
                         .w_full()
+                        .min_w_0()
                         .max_w(gpui::px(576.))
                         .flex()
                         .items_center()
@@ -3856,6 +3857,7 @@ impl Shell {
                                     "chat-bot-server-reconnect-{pid}"
                                 )))
                                 .debug_selector(|| "chat-bot-server-reconnect".into())
+                                .flex_none()
                                 .label(ctext::SERVER_RECONNECT.get())
                                 .primary()
                                 .small()
@@ -3893,6 +3895,7 @@ impl Shell {
                 .role(gpui::Role::Status)
                 .flex_none()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_2p5()
@@ -3905,6 +3908,7 @@ impl Shell {
                 .text_size(ui::TEXT_SM)
                 .child(
                     gpui_component::Icon::new(IconName::Pause)
+                        .flex_none()
                         .with_size(ui::ICON_LG)
                         .text_color(palette.warning),
                 )
@@ -3919,6 +3923,7 @@ impl Shell {
                 .child(
                     Button::new(SharedString::from(format!("chat-bot-paused-resume-{pid}")))
                         .debug_selector(|| "chat-bot-paused-resume".into())
+                        .flex_none()
                         .label(ctext::PAUSED_RESUME.get())
                         .outline()
                         .xsmall()
@@ -3999,6 +4004,7 @@ impl Shell {
                 .role(gpui::Role::Status)
                 .flex_none()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_2p5()
@@ -4020,6 +4026,7 @@ impl Shell {
                 .child(
                     Button::new(SharedString::from(format!("chat-bot-exited-resume-{pid}")))
                         .debug_selector(|| "chat-bot-exited-resume".into())
+                        .flex_none()
                         .label(if starting {
                             krill_app_core::i18n::catalog::bots::GRP_STARTING.get()
                         } else {
@@ -5753,6 +5760,7 @@ impl Shell {
                 .role(gpui::Role::Alert)
                 .flex_none()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_2p5()
@@ -5766,6 +5774,7 @@ impl Shell {
                 .child(
                     gpui_component::Icon::default()
                         .data(ui::icons::TRIANGLE_ALERT_SVG)
+                        .flex_none()
                         .with_size(ui::ICON_SM)
                         .text_color(palette.warning),
                 )
@@ -5791,6 +5800,7 @@ impl Shell {
                 .child(
                     Button::new(SharedString::from(format!("chat-auth-open-term-{pid}")))
                         .debug_selector(|| "chat-auth-open-term".into())
+                        .flex_none()
                         .label(ctext::APPROVAL_OPEN_TERM.get())
                         .outline()
                         .xsmall()
@@ -7831,6 +7841,7 @@ impl Shell {
                     .gap_2()
                     .child(
                         gpui_component::Icon::new(header_icon)
+                            .flex_none()
                             .with_size(ui::ICON_MD)
                             .text_color(header_icon_color),
                     )
@@ -8766,6 +8777,7 @@ impl Shell {
                         .id(SharedString::from(format!("chat-resume-toast-{pid}")))
                         .debug_selector(|| "chat-resume-toast".into())
                         .w_full()
+                        .min_w_0()
                         .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
                         .rounded(ui::RADIUS_MD)
                         .border_1()
@@ -8789,6 +8801,8 @@ impl Shell {
                             div()
                                 .id(SharedString::from(format!("chat-resume-toast-btn-{pid}")))
                                 .debug_selector(|| "chat-resume-toast-btn".into())
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .role(gpui::Role::Button)
                                 .aria_label(ctext::RESUME_TOAST_BTN.get())
                                 .tab_index(0)
@@ -8813,6 +8827,7 @@ impl Shell {
                                 "chat-resume-toast-dismiss-{pid}"
                             )))
                             .debug_selector(|| "chat-resume-toast-dismiss".into())
+                            .flex_none()
                             .icon(IconName::Close)
                             .tooltip(ctext::DISMISS_ERROR.get())
                             .accessibility_label(ctext::DISMISS_ERROR.get())

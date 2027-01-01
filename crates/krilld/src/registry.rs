@@ -5371,13 +5371,21 @@ impl Registry {
         self.status.subagent_hook(id, e, !is_subagent_or_foreign);
         let allow_status_hook = !is_subagent_or_foreign
             || crate::agent::control::Control::is_explicit_subagent_hook(&e.payload);
+        let is_rate_limited_event =
+            status::stop_failure_rate_limited(&e.payload) || status::agy_rate_limited(&e.payload);
+        let is_clean_turn_stop = !is_subagent_or_foreign
+            && !is_rate_limited_event
+            && status::is_turn_stop(&e.payload)
+            && !status::is_agy_stop_failed(&e.payload);
         if allow_status_hook && self.status.hook(&[(id, e)])? > 0 {
             let status = self.status.get(id);
             if status.state != control::AgentState::Done {
                 lock(&self.orch_mail_notified_done).retain(|(sid, _, _), _| *sid != id.0);
                 lock(&self.orch_mail_held_sessions).remove(&id);
             }
-            if status.state == control::AgentState::Working {
+            if (status.state == control::AgentState::Working && !is_rate_limited_event)
+                || is_clean_turn_stop
+            {
                 self.agents.clear_rate_limited(id);
             }
             if status.state == control::AgentState::Done
@@ -5388,7 +5396,7 @@ impl Registry {
         }
         // 한도 도달이면 실행 당시 계정(OWE-698 기록)을 RateLimited로 기록해
         // UI 한도 배지·만료 시각·채팅 한도 배너에 반영한다.
-        if status::stop_failure_rate_limited(&e.payload) || status::agy_rate_limited(&e.payload) {
+        if is_rate_limited_event {
             if !is_subagent_or_foreign {
                 self.agents.mark_rate_limited(id);
             }
@@ -7385,6 +7393,10 @@ impl Registry {
         }
         self.acknowledge_retained_handoff(session);
         if submit && let Ok(text) = std::str::from_utf8(bytes) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('/') {
+                self.agents.clear_rate_limited(session);
+            }
             self.voice().observe_prompt(
                 krill_proto::voice::VoiceTargetKind::Session,
                 &session.0.to_string(),
@@ -8613,9 +8625,19 @@ impl Registry {
                 let agent = self.status.get(id).agent;
                 (!agent.is_empty()).then(|| krill_proto::agent::canonical_id(&agent).to_owned())
             });
-        prompt_delivery::deliver_and_confirm_submit(&tap, canonical.as_deref(), bytes, &|| {
-            self.status.get(id).state == control::AgentState::Working
-        })
+        let sent =
+            prompt_delivery::deliver_and_confirm_submit(&tap, canonical.as_deref(), bytes, &|| {
+                self.status.get(id).state == control::AgentState::Working
+            });
+        if sent.is_ok()
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('/') {
+                self.agents.clear_rate_limited(id);
+            }
+        }
+        sent
     }
 
     /// Captures the trailing non-empty plain-text lines from a session's PTY screen (reply fallback),

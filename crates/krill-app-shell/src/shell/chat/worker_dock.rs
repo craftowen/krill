@@ -941,6 +941,7 @@ impl Shell {
                         pane.get()
                     )))
                     .debug_selector(|| "chat-worker-keep-open".into())
+                    .flex_none()
                     .label(ctext::WORKER_KEEP_OPEN.get())
                     .outline()
                     .xsmall()

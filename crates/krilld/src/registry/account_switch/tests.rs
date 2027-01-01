@@ -3844,6 +3844,87 @@ fn rate_limit_hook_marks_session_and_account_without_auto_switching() {
 }
 
 #[test]
+fn agy_mid_turn_rate_limit_clears_on_clean_stop_working_and_prompt_submit() {
+    use krill_proto::hook::{EventId, HookEvent, Input};
+    let root =
+        std::env::temp_dir().join(format!("kas-agy-rate-limit-clear-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let state = root.join("state");
+    let home = root.join("home");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let (reg, processes) = kept_sessions_fixture(&state, &[SessionId(202)]);
+    let sid = SessionId(202);
+    let mut seq = 10u64;
+    let mut hook = |payload: &[u8]| {
+        seq += 10;
+        let event = HookEvent {
+            id: EventId {
+                pid: 100,
+                unix_ns: seq,
+            },
+            ppid: 100,
+            agent: "agy".into(),
+            input: Input::Complete,
+            payload: payload.to_vec(),
+        };
+        assert!(
+            reg.apply_agent_hook_in(&home, sid, &event, None, None)
+                .unwrap()
+        );
+    };
+
+    // 1. Mid-turn PostInvocation rate_limit sets flag, then clean Stop clears it.
+    hook(br#"{"hook_event_name":"PostInvocation","error":"rate_limit"}"#);
+    assert!(reg.agents.is_rate_limited(sid));
+    hook(br#"{"hook_event_name":"Stop","fullyIdle":true}"#);
+    assert!(
+        !reg.agents.is_rate_limited(sid),
+        "clean Stop after transient PostInvocation rate_limit must clear flag"
+    );
+
+    // 2. Subsequent Working hook (PreInvocation) clears rate_limited.
+    hook(br#"{"hook_event_name":"PostInvocation","error":"rate_limit"}"#);
+    assert!(reg.agents.is_rate_limited(sid));
+    hook(br#"{"hook_event_name":"PreInvocation"}"#);
+    assert!(
+        !reg.agents.is_rate_limited(sid),
+        "subsequent Working hook must clear rate_limited"
+    );
+
+    // 3. Actual rate_limit Stop preserves rate_limited flag for continue/switch.
+    hook(br#"{"hook_event_name":"Stop","error":"rate_limit","fullyIdle":true}"#);
+    assert!(
+        reg.agents.is_rate_limited(sid),
+        "actual rate_limit Stop must preserve flag"
+    );
+
+    // 4. Non-clean error Stop keeps rate_limited preserved because is_agy_stop_failed is true.
+    hook(br#"{"hook_event_name":"Stop","terminationReason":"ERROR","fullyIdle":true}"#);
+    assert!(reg.agents.is_rate_limited(sid));
+
+    // 5. User prompt submission (send_input submit=true, non-slash) clears stale rate_limited,
+    //    while slash commands preserve it.
+    let peer = Peer {
+        pid: None,
+        scope: crate::scope::Scope::Full,
+    };
+    reg.send_input(&peer, sid, b"/status", true, false).unwrap();
+    assert!(
+        reg.agents.is_rate_limited(sid),
+        "local slash command must not clear rate_limited"
+    );
+    reg.send_input(&peer, sid, b"continue please", true, false)
+        .unwrap();
+    assert!(
+        !reg.agents.is_rate_limited(sid),
+        "manual non-slash prompt submit must clear rate_limited"
+    );
+
+    teardown_kept(reg, processes, &root);
+}
+
+#[test]
 fn deferred_session_not_before_is_not_dispatched_early_by_provider_scope() {
     let root = std::env::temp_dir().join(format!("kas-not-before-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();

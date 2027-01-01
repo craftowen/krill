@@ -11746,6 +11746,14 @@ impl Shell {
         if self.send_to_session(&dispatch.key, &dispatch.bytes, cx) {
             self.chat.prompt_failed.remove(&dispatch.key);
             self.chat.prompt_error_messages.remove(&dispatch.key);
+            if !dispatch.local_slash
+                && !dispatch.opens_terminal
+                && let Some(log) = self.chat.logs.get_mut(&dispatch.key)
+            {
+                log.meta.rate_limited = false;
+                log.rate_limited_account = None;
+                log.rate_limit_account_switched = false;
+            }
             if dispatch.opens_terminal || dispatch.local_slash {
                 let origin = prompt::Origin {
                     pane: dispatch.pane,

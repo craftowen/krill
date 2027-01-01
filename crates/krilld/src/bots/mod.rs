@@ -1951,6 +1951,9 @@ impl BotsManager {
             .send_prompt(session_id, &submission_id, &wire_prompt, steer);
         match send_res {
             Ok(structured::StructuredSendOutcome::Accepted { .. }) => {
+                if !trimmed.starts_with('/') {
+                    registry.agent_control().clear_rate_limited(session_id);
+                }
                 // The turn now ends under the new message, so nothing else closes the older one.
                 if let Some(joined) = rollback.joined_submission() {
                     self.journal.mark_completed(joined, now_ms()).ok();
@@ -1980,6 +1983,9 @@ impl BotsManager {
                         steer,
                     ) {
                         Ok(structured::StructuredSendOutcome::Accepted { .. }) => {
+                            if !trimmed.starts_with('/') {
+                                registry.agent_control().clear_rate_limited(session_id);
+                            }
                             if attached_handoff {
                                 self.journal
                                     .clear_handoff_required(session_id, now_ms())

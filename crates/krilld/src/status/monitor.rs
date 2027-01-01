@@ -299,7 +299,15 @@ fn tick(
         );
         if let Some((osc_seq, osc_status)) = snap.osc_status {
             t.osc_status_seq = osc_seq;
-            reg.with_status(id, |s| s.apply_osc_status(id, osc_status, super::now_ns()));
+            let osc_working = osc_status
+                .as_ref()
+                .is_some_and(|o| o.state == krill_proto::control::AgentState::Working);
+            if reg.with_status(id, |s| s.apply_osc_status(id, osc_status, super::now_ns()))
+                == Some(true)
+                && osc_working
+            {
+                reg.agent_control().clear_rate_limited(id);
+            }
         }
         if let Some((resume_seq, osc_resume)) = snap.osc_resume {
             t.osc_resume_seq = resume_seq;
@@ -390,10 +398,25 @@ fn tick(
         {
             reg.agent_exited(id);
         }
-        if let Some(e) = evidence
-            && reg.with_status(id, |s| s.inferred(id, e, super::now_ns())) == Some(true)
-        {
-            reg.on_inferred_turn_done(id);
+        if let Some(e) = evidence {
+            let inferred_working = e.state == krill_proto::control::AgentState::Working;
+            let inferred_source = e.source;
+            let finished = reg.with_status(id, |s| s.inferred(id, e, super::now_ns()));
+            if inferred_working
+                && finished.is_some()
+                && reg
+                    .with_status(id, |s| {
+                        let st = s.get(id);
+                        st.state == krill_proto::control::AgentState::Working
+                            && st.source == Some(inferred_source)
+                    })
+                    .unwrap_or(false)
+            {
+                reg.agent_control().clear_rate_limited(id);
+            }
+            if finished == Some(true) {
+                reg.on_inferred_turn_done(id);
+            }
         }
     }
     true

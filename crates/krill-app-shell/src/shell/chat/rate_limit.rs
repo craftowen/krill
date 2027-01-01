@@ -849,6 +849,14 @@ impl Shell {
     pub(super) fn sync_auto_continue(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
         self.ensure_rate_limit_ledger_loaded(cx);
         let hk = host_key(&key.0);
+        let is_working = self.effective_chat_agent_state(key, cx) == AgentState::Working
+            || self.bot_prompt_in_flight(key);
+        if is_working {
+            if self.chat.auto_continue.remove(key).is_some() {
+                cx.notify();
+            }
+            return;
+        }
         let rate_limited = self
             .chat
             .logs
