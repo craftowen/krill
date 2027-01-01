@@ -8843,6 +8843,7 @@ impl Shell {
         let translucent = krill_app_core::settings::chrome_translucent(cx);
         let is_dark = krill_app_core::ui::is_dark_palette(p);
         let current = self.sidebar_scope;
+        let bots_attention = self.sidebar_bots_attention_total(cx);
         let items = [
             (
                 SidebarScope::All,
@@ -8881,6 +8882,15 @@ impl Shell {
             .gap(px(2.))
             .children(items.into_iter().map(|(scope, id, label)| {
                 let active = current == scope;
+                let badge = (scope == SidebarScope::Tools && bots_attention > 0).then(|| {
+                    bot_section::render_attention_badge(
+                        "sidebar-scope-tools-attention-badge".to_owned(),
+                        "sidebar-scope-tools-attention-badge".to_owned(),
+                        bots_attention,
+                        true,
+                        p,
+                    )
+                });
                 div()
                     .id(id)
                     .debug_selector(move || id.into())
@@ -8895,6 +8905,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap_1()
                     .cursor_pointer()
                     .text_size(krill_app_core::ui::TEXT_XS)
                     .font_weight(if active {
@@ -8930,7 +8941,8 @@ impl Shell {
                             cx.notify();
                         }
                     }))
-                    .child(div().truncate().child(label))
+                    .child(div().min_w_0().truncate().child(label))
+                    .children(badge)
             }))
     }
 

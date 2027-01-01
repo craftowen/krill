@@ -20,6 +20,66 @@ use super::{Shell, ShellAction, now_secs};
 
 pub(super) const AVATAR: f32 = 32.;
 
+/// Formats an attention badge count, capping values above 99 as `"99+"`.
+pub(super) fn format_attention_count(count: usize) -> String {
+    if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    }
+}
+
+/// Localized accessible label/tooltip for a needs-you attention badge.
+pub(super) fn attention_label(count: usize) -> SharedString {
+    if count == 1 {
+        text::SB_NEEDS_YOU_ONE.format(&[("n", "1")]).into()
+    } else {
+        text::SB_NEEDS_YOU_MANY
+            .format(&[("n", &count.to_string())])
+            .into()
+    }
+}
+
+/// High-visibility orange pill badge for bots, groups, folders, section header, and scope tab.
+/// Uses `p.agent_question` + `p.warning_foreground` so it is immediately distinct from working
+/// spinners (`p.warning`), filter count badges (`p.primary`), and suggestion pills.
+pub(in crate::shell) fn render_attention_badge(
+    elem_id: String,
+    dbg_sel: String,
+    count: usize,
+    compact: bool,
+    p: &ui::Palette,
+) -> gpui::Stateful<gpui::Div> {
+    let label = format_attention_count(count);
+    let tip = attention_label(count);
+    let tip_tt = tip.clone();
+    let height = if compact { px(14.) } else { px(16.) };
+    let text_size = if compact { ui::TEXT_3XS } else { ui::TEXT_2XS };
+    div()
+        .id(SharedString::from(elem_id))
+        .debug_selector(move || dbg_sel.clone())
+        .role(gpui::Role::Status)
+        .aria_label(tip)
+        .flex_none()
+        .min_w(height)
+        .h(height)
+        .px_1()
+        .rounded_full()
+        .bg(p.agent_question)
+        .text_color(p.warning_foreground)
+        .text_size(text_size)
+        .line_height(gpui::relative(1.))
+        .font_family(ui::FONT_MONO)
+        .font_weight(FontWeight::SEMIBOLD)
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(tip_tt.clone()).build(window, cx)
+        })
+        .child(label)
+}
+
 /// Compact remote host pill matching the Projects sidebar's remote host badge
 /// (`sidebar/view.rs`: `px-1 rounded-xs bg-worktree-sidebar-accent text-2xs text-muted-foreground`)
 /// with a server glyph and `"Runs on {host}"` tooltip.
@@ -196,6 +256,7 @@ pub(super) struct BotFacts {
     pub line: Option<RowLine>,
     pub limit: Option<UsageStop>,
     pub needs_you: bool,
+    pub attention_count: usize,
     pub activity_ms: u64,
     pub active: bool,
 }
@@ -434,11 +495,31 @@ impl Shell {
         });
         sort_and_dedup_workers(&mut stray);
         let workers = chats.iter().flat_map(|c| &c.workers).chain(&stray);
-        let waiting_workers = workers.clone().filter(|w| w.waiting()).count();
+        let waiting_chat_sessions: std::collections::HashSet<SessionId> = chats
+            .iter()
+            .filter(|c| c.needs_you)
+            .map(|c| c.session)
+            .collect();
+        let waiting_chats = waiting_chat_sessions.len();
+        let mut seen_waiting_workers = std::collections::HashSet::new();
+        let waiting_workers = workers
+            .clone()
+            .filter(|w| w.waiting())
+            .filter(|w| match w.session {
+                Some(sid) => {
+                    !waiting_chat_sessions.contains(&sid) && seen_waiting_workers.insert(sid)
+                }
+                None => true,
+            })
+            .count();
         let working_workers = workers
             .clone()
             .filter(|w| w.live && !w.waiting() && w.state == AgentState::Working)
             .count();
+        let attention_count = bot
+            .attention
+            .saturating_add(waiting_workers)
+            .saturating_add(waiting_chats);
         let line_chats: Vec<LineChat> = chats
             .iter()
             .map(|c| LineChat {
@@ -452,7 +533,7 @@ impl Shell {
         let line = view::select_line(
             bot.paused,
             &line_chats,
-            bot.attention + waiting_workers,
+            bot.attention.saturating_add(waiting_workers),
             working_workers,
         );
         let busy =
@@ -482,6 +563,8 @@ impl Shell {
             RowStatus::Working
         } else if bot.paused {
             RowStatus::Inactive
+        } else if waiting_workers > 0 || bot.attention > 0 {
+            RowStatus::Permission
         } else {
             RowStatus::Active
         };
@@ -495,9 +578,8 @@ impl Shell {
         BotFacts {
             unread: chats.iter().any(|c| c.unread),
             active: chats.iter().any(|c| c.active),
-            needs_you: chats.iter().any(|c| c.needs_you)
-                || waiting_workers > 0
-                || bot.attention > 0,
+            needs_you: attention_count > 0,
+            attention_count,
             status,
             line,
             limit,
@@ -505,6 +587,23 @@ impl Shell {
             chats,
             stray,
         }
+    }
+
+    /// Total needs-you count across all sidebar bots (including live waiting workers and chats),
+    /// memoized via `compute_bots_section_cached`. Never adds group counts on top of bot counts so
+    /// group-bound waiting sessions are never double-counted.
+    pub(in crate::shell) fn sidebar_bots_attention_total(&self, cx: &gpui::App) -> usize {
+        if self.sidebar_bots.is_empty() {
+            return self.bots_attention_count;
+        }
+        let focused = self.focused_session();
+        let view_opts = self.bot_view(cx);
+        let computed = self.compute_bots_section_cached(focused.as_ref(), &view_opts, cx);
+        let total = computed
+            .facts
+            .iter()
+            .fold(0usize, |acc, f| acc.saturating_add(f.attention_count));
+        total.max(self.bots_attention_count)
     }
 
     fn bots_section_fingerprint(
@@ -570,6 +669,15 @@ impl Shell {
                 s.last_message.hash(&mut h);
                 s.staged_agent_id.hash(&mut h);
                 std::mem::discriminant(&s.lifecycle).hash(&mut h);
+                if !self.chat.bot_chat_states.is_empty()
+                    && let Some(st) = self
+                        .chat
+                        .bot_chat_states
+                        .get(&(b.host.clone(), s.session_id))
+                {
+                    st.working.hash(&mut h);
+                    st.pending_prompt.is_some().hash(&mut h);
+                }
                 sidebar.is_unread_on(&b.host, s.session_id).hash(&mut h);
                 if let Some(sb_sess) = sidebar.session_on(&b.host, s.session_id) {
                     std::mem::discriminant(&sb_sess.status.state).hash(&mut h);
@@ -631,7 +739,7 @@ impl Shell {
         h.finish()
     }
 
-    fn compute_bots_section_cached(
+    pub(super) fn compute_bots_section_cached(
         &self,
         focused: Option<&(krill_app_core::hosts::HostId, SessionId)>,
         view_opts: &view::BotSidebarView,
@@ -701,11 +809,35 @@ impl Shell {
             .zip(&arrange_bots)
             .map(|((b, f), &af)| view::FolderArrangeItem {
                 facts: af,
-                attention: b.attention,
+                attention: f.attention_count,
                 working: b.working(),
                 unread: f.unread,
             })
             .collect();
+        // Avoid double-counting a group's waiting session in a folder badge when its owning bot
+        // is already visible inside the same folder.
+        let mut visible_folder_bots: std::collections::HashMap<
+            (&krill_app_core::hosts::HostId, &str),
+            std::collections::HashSet<&BotId>,
+        > = std::collections::HashMap::new();
+        for sf in &self.sidebar_folders {
+            let folder_key = (&sf.host, sf.folder.id.as_str());
+            let mut bots_in_folder = std::collections::HashSet::new();
+            for bid in &sf.folder.bot_ids {
+                if let Some((b_idx, b)) = self
+                    .sidebar_bots
+                    .iter()
+                    .enumerate()
+                    .find(|(_, b)| b.host == sf.host && &b.id == bid)
+                {
+                    let af = arrange_bots[b_idx];
+                    if !(af.excluded || view_opts.hide_paused && af.paused) {
+                        bots_in_folder.insert(&b.id);
+                    }
+                }
+            }
+            visible_folder_bots.insert(folder_key, bots_in_folder);
+        }
         let folder_group_items: Vec<view::FolderArrangeItem<'_>> = self
             .sidebar_groups
             .iter()
@@ -713,7 +845,7 @@ impl Shell {
             .zip(&arrange_groups)
             .map(|((g, f), &af)| view::FolderArrangeItem {
                 facts: af,
-                attention: usize::from(f.status == RowStatus::Permission),
+                attention: f.attention_count,
                 working: usize::from(f.status == RowStatus::Working),
                 unread: f.status == RowStatus::Permission
                     || (!f.active && self.group_is_unread(&g.host, &g.group.id, &g.summary)),
@@ -756,13 +888,33 @@ impl Shell {
                     .collect(),
             })
             .collect();
-        let arranged = view::arrange_with_folders_for_query(
+        let mut arranged = view::arrange_with_folders_for_query(
             &folder_bot_items,
             &folder_group_items,
             &arrange_folders,
             view_opts,
             &self.bot_ui.query,
         );
+        // Subtract group waiting sessions whose owning bot is already visible in the same folder
+        // so the folder badge never double-counts them while preserving Smart sort order.
+        for af in &mut arranged.folders {
+            let sf = &self.sidebar_folders[af.index];
+            let Some(bots_in_folder) = visible_folder_bots.get(&(&sf.host, sf.folder.id.as_str()))
+            else {
+                continue;
+            };
+            let overlap: usize = af
+                .entries
+                .iter()
+                .filter_map(|e| match *e {
+                    view::SidebarEntry::Group(g_idx) => Some(&group_facts[g_idx]),
+                    view::SidebarEntry::Bot(_) => None,
+                })
+                .flat_map(|gf| &gf.attention_sessions)
+                .filter(|(bid, _)| bots_in_folder.contains(bid))
+                .count();
+            af.attention_count = af.attention_count.saturating_sub(overlap);
+        }
         let computed = std::sync::Arc::new(BotsSectionComputed {
             facts,
             group_facts,
@@ -1141,7 +1293,11 @@ impl Shell {
                     .into_any_element()
             }
             None => div()
-                .min_w(px(bot_name_min_width(&bot.name)))
+                .min_w(if facts.attention_count > 0 {
+                    px(0.)
+                } else {
+                    px(bot_name_min_width(&bot.name))
+                })
                 .flex_shrink_1()
                 .truncate()
                 .text_size(ui::TEXT_MD)
@@ -1159,6 +1315,19 @@ impl Shell {
         let trailing: Option<AnyElement> = bot_working.then(|| {
             self.render_row_working_mark(&bot.host, bot.id.as_str(), cx)
                 .into_any_element()
+        });
+        let attention_badge = (facts.attention_count > 0).then(|| {
+            let sel = format!("bot-row-attention-{}", bot.id.as_str());
+            let elem_id = if bot.host.is_local() {
+                sel.clone()
+            } else {
+                format!(
+                    "bot-row-attention-{}-{}",
+                    bot.host.as_key(),
+                    bot.id.as_str()
+                )
+            };
+            render_attention_badge(elem_id, sel, facts.attention_count, false, p)
         });
         let hover = self.bot_hover_card(bot, facts, cx.weak_entity(), cx);
         let badge_bg = if facts.active {
@@ -1258,17 +1427,18 @@ impl Shell {
                                         div()
                                             .flex_1()
                                             .min_w_0()
+                                            .overflow_hidden()
                                             .flex()
                                             .items_center()
                                             .gap_1()
                                             .child(name),
                                     )
+                                    .children(attention_badge)
                                     .when_some(age, |d, age| {
                                         let age_sel = format!("bot-row-age-{}", bot.id.as_str());
                                         d.child(
                                             div()
                                                 .debug_selector(move || age_sel.clone())
-                                                .ml_auto()
                                                 .flex_none()
                                                 .text_size(ui::TEXT_3XS)
                                                 .line_height(gpui::relative(1.))
@@ -1374,6 +1544,14 @@ impl Shell {
                 )
                 .child(up_next.to_string())
         });
+        let is_needs_you_line = !bot.paused
+            && (matches!(facts.line, Some(RowLine::NeedYouElsewhere(_)))
+                || facts.chats.iter().any(|c| c.needs_you));
+        let line_color = if is_needs_you_line {
+            p.agent_question
+        } else {
+            p.muted_foreground
+        };
         let text_el: gpui::Div = if let Some(place) = place {
             div()
                 .flex_1()
@@ -1382,7 +1560,9 @@ impl Shell {
                 .flex()
                 .items_center()
                 .whitespace_nowrap()
-                .when(facts.unread, |d| d.text_color(p.foreground))
+                .when(facts.unread && !is_needs_you_line, |d| {
+                    d.text_color(p.foreground)
+                })
                 // DESK-1: a long chat title takes at most about half the line, so what the bot
                 // is doing stays readable with an ellipsis on both.
                 .child(
@@ -1402,7 +1582,9 @@ impl Shell {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .when(facts.unread, |d| d.text_color(p.foreground))
+                .when(facts.unread && !is_needs_you_line, |d| {
+                    d.text_color(p.foreground)
+                })
                 .child(words)
         };
         Some(
@@ -1414,7 +1596,8 @@ impl Shell {
                 .gap_1p5()
                 .text_size(ui::TEXT_SM)
                 .line_height(px(16.))
-                .text_color(p.muted_foreground)
+                .when(is_needs_you_line, |d| d.font_weight(FontWeight::MEDIUM))
+                .text_color(line_color)
                 .child(text_el)
                 .children(up_next_el),
         )
