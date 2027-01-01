@@ -1788,11 +1788,8 @@ pub(crate) fn ensure_agy_hooks_installed_in(
         _ => None,
     };
     if let Some(text) = orig_str
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
-        && let Some(krill_bundle) = val.as_object().and_then(|o| o.get("krill"))
-        && krill_bundle
-            .to_string()
-            .contains(krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER)
+        && serde_json::from_str::<serde_json::Value>(text).is_ok()
+        && !krill_proto::agent::hooks::agy_hooks_need_upgrade(text)
     {
         return Ok(false);
     }
