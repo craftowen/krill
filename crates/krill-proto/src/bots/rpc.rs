@@ -1134,6 +1134,13 @@ pub enum BotRpcRequest {
         #[serde(default)]
         request_id: Option<String>,
     },
+    /// Cancels a single queued follow-up prompt waiting behind the active turn on a bot session
+    /// (tag 125, owner-only). Matches `prompt.trim()` and removes at most one queued entry.
+    CancelQueuedBotPrompt {
+        bot_id: BotId,
+        session_id: SessionId,
+        prompt: String,
+    },
 }
 
 impl BotRpcRequest {
@@ -1991,6 +1998,16 @@ impl fmt::Debug for BotRpcRequest {
                 .field("mode", mode)
                 .field("target_item_id", target_item_id)
                 .field("request_id", request_id)
+                .finish(),
+            Self::CancelQueuedBotPrompt {
+                bot_id,
+                session_id,
+                prompt,
+            } => f
+                .debug_struct("CancelQueuedBotPrompt")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .field("prompt_bytes", &prompt.len())
                 .finish(),
         }
     }

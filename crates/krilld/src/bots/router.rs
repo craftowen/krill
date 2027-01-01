@@ -664,4 +664,112 @@ mod tests {
         );
         assert!(judge_prompt(&req).contains("0. 그러면 QB2로"));
     }
+
+    #[test]
+    fn read_only_questions_about_implementation_do_not_serialize_behind_a_writer() {
+        let busy_writer = || vec![work(None, 0, "로그인 버그 고쳐줘")];
+
+        for question in [
+            "프라이어 아직 구현 안 된 거 뭐 있을까?",
+            "아직 작성 안 된 문서 뭐 있어?",
+            "구현 안 된 기능 목록 알려줘",
+            "리팩터링 안 된 파일 뭐 있어?",
+            "구현 현황 알려줘",
+            "구현 여부 확인해줘",
+            "구현 상태가 어때?",
+            "구현 목록 알려줘",
+            "구현할 거 뭐 있어?",
+            "작성자 누구야?",
+            "구현 자료 찾아줘",
+            "구현 부서 어디야?",
+            "구현 시점 언제야?",
+            "구현 주제 뭐야?",
+            "작성 까다로워?",
+            "what's not implemented yet?",
+            "what is not implemented yet?",
+            "which fixes are left?",
+            "is build broken?",
+            "is the build failing?",
+            "what is left to implement?",
+            "how do I fix this?",
+            "can you check the build?",
+        ] {
+            let said = Wording::new(question);
+            assert!(
+                !said.writes(),
+                "read-only query misclassified as write: {question}"
+            );
+            assert!(
+                !may_write(question),
+                "may_write must be false for read-only query: {question}"
+            );
+            let (_, _, write_intent) = spawned(rule(question, busy_writer()));
+            assert!(
+                !write_intent,
+                "SpawnParallel write_intent must be false for: {question}"
+            );
+        }
+
+        for write_request in [
+            "로그인 기능 구현해줘",
+            "프라이어 로그인 구현해 줄 수 있어?",
+            "문서 작성해줘",
+            "라우터 리팩터링해줘",
+            "라우터 리팩터해줘",
+            "구현되게 수정해줘",
+            "구현하자",
+            "구현 부탁해",
+            "로그인 구현 진행해줘",
+            "코드 작성 부탁해",
+            "구현 시작해줘",
+            "구현 주세요",
+            "구현 주라",
+            "구현 진행해",
+            "구현 진행 부탁해",
+            "implement X",
+            "fix Y",
+            "can you fix Z?",
+            "could you please implement login?",
+            "create a file",
+            "build the guide",
+        ] {
+            let said = Wording::new(write_request);
+            assert!(
+                said.writes(),
+                "write request missed by writes(): {write_request}"
+            );
+            assert!(
+                may_write(write_request),
+                "may_write must be true for write request: {write_request}"
+            );
+            assert_eq!(
+                rule(write_request, busy_writer()),
+                after(None),
+                "same-folder write should wait behind busy writer: {write_request}"
+            );
+        }
+
+        // Progress-style queries about an unrelated noun must stay non-write as well.
+        for status_query in ["구현 진행 상황 알려줘", "구현 진행하는 중이야?"] {
+            let said = Wording::new(status_query);
+            assert!(
+                !said.writes(),
+                "status query misclassified as write: {status_query}"
+            );
+            assert!(
+                !may_write(status_query),
+                "may_write must be false for status query: {status_query}"
+            );
+            assert_ne!(rule(status_query, busy_writer()), after(None));
+        }
+
+        // CliRouter must also not force write_intent=true on read-only queries.
+        let req = request("프라이어 아직 구현 안 된 거 뭐 있을까?", busy_writer());
+        let parsed = parse_verdict(
+            "{\"route\":\"parallel\",\"title\":\"미구현 항목\",\"writes\":false}",
+            &req,
+        );
+        let (_, _, write_intent) = spawned(parsed);
+        assert!(!write_intent);
+    }
 }

@@ -5336,6 +5336,44 @@ fn reroute_bot_item_wire_layout_is_fixed_and_optional_json_fields_default() {
     }
 }
 
+#[test]
+fn cancel_queued_bot_prompt_wire_layout_is_fixed_and_redacts_debug() {
+    let bot_id = BotId::new("bot-cancel-1").unwrap();
+    let req = BotRpcRequest::CancelQueuedBotPrompt {
+        bot_id: bot_id.clone(),
+        session_id: crate::SessionId(42),
+        prompt: "private queued follow-up".to_owned(),
+    };
+    assert!(!req.is_read_only());
+    let dbg = format!("{req:?}");
+    assert!(dbg.contains("CancelQueuedBotPrompt"));
+    assert!(!dbg.contains("private queued follow-up"));
+
+    let body = req.encode_wire_body().unwrap();
+    assert_eq!(body.first().copied(), Some(125));
+    let frame = req.encode().unwrap();
+    let (kind, decoded_body) = crate::ipc::read_frame(&mut frame.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(kind, BOT_REQ);
+    assert_eq!(BotRpcRequest::decode(kind, &decoded_body).unwrap(), req);
+
+    let json = serde_json::to_string(&req).unwrap();
+    assert_eq!(serde_json::from_str::<BotRpcRequest>(&json).unwrap(), req);
+
+    // Earlier variant tags remain untouched (N-1 postcard compatibility).
+    let prev = BotRpcRequest::RerouteBotItem {
+        item_id: "i1".to_owned(),
+        mode: BotItemRerouteMode::SplitParallel,
+        target_item_id: None,
+        request_id: Some("r".to_owned()),
+    };
+    assert_eq!(
+        prev.encode_wire_body().unwrap(),
+        [124, 2, b'i', b'1', 1, 0, 1, 1, b'r']
+    );
+}
+
 /// Workroom fields added after v0.6.0 must not move a single byte an N-1 decoder reads, and JSON
 /// written by a v0.6.0 daemon must still parse.
 #[test]

@@ -2552,6 +2552,14 @@ fn screenshot_p0_raw_image_path_preamble_sending_reset_rebind_and_later_turn_evi
             }],
         );
         shell.chat.pending_epochs.insert((key.clone(), 104), epoch);
+        shell
+            .chat
+            .cancelling_pending_prompts
+            .insert((key.clone(), 104));
+        shell
+            .chat
+            .cancelling_pending_prompts
+            .insert((key.clone(), 999));
         shell.rebind_chat_session(
             &krill_app_core::hosts::HostId::Local,
             SESSION,
@@ -2567,6 +2575,31 @@ fn screenshot_p0_raw_image_path_preamble_sending_reset_rebind_and_later_turn_evi
         assert_eq!(
             shell.chat.pending_epochs.get(&(next_key.clone(), 104)),
             Some(&shell.chat.logs[&next_key].epoch)
+        );
+        assert!(
+            !shell
+                .chat
+                .cancelling_pending_prompts
+                .contains(&(key.clone(), 104)),
+            "old cancelling key must be removed on rebind"
+        );
+        assert!(
+            shell
+                .chat
+                .cancelling_pending_prompts
+                .contains(&(next_key.clone(), 104)),
+            "active cancelling key must migrate to new_key on rebind"
+        );
+        assert!(
+            !shell
+                .chat
+                .cancelling_pending_prompts
+                .contains(&(key.clone(), 999))
+                && !shell
+                    .chat
+                    .cancelling_pending_prompts
+                    .contains(&(next_key.clone(), 999)),
+            "orphaned cancelling key must be dropped on rebind"
         );
     });
 }
