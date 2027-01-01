@@ -515,17 +515,29 @@ impl Shell {
 
         let model_picker = params.model_picker_open.then(|| {
             let filtered_models = self.filtered_model_choices(key, cx);
-            let (kbd_selected_idx, search_input, list_scroll) =
+            let (kbd_selected_idx, search_input, list_scroll, query_empty) =
                 self.chat.composer_popover.get(key).map_or_else(
-                    || (0, None, gpui::ScrollHandle::new()),
+                    || (0, None, gpui::ScrollHandle::new(), true),
                     |p| {
+                        let empty = p.search_input.as_ref().map_or_else(
+                            || p.query.trim().is_empty(),
+                            |si| si.read(cx).value().trim().is_empty(),
+                        );
                         (
                             p.selected_idx,
                             p.search_input.clone(),
                             p.list_scroll.clone(),
+                            empty,
                         )
                     },
                 );
+            let models_loading = filtered_models.is_empty()
+                && query_empty
+                && (meta.is_some_and(|m| m.models_loading)
+                    || self.chat.composer_models_in_flight.contains_key(key));
+            let models_error = (filtered_models.is_empty() && query_empty && !models_loading)
+                .then(|| meta.and_then(|m| m.models_error.as_deref()))
+                .flatten();
             let active_model = effective_model.map(str::to_owned);
             let picker_agent = self.chat_agent_id(key, cx);
             let (all_picker_models, _) = resolved_composer_choices(&picker_agent, meta);
@@ -565,7 +577,7 @@ impl Shell {
             // Plan A Pillar 1: render `chat-model-picker-reason` ONLY on apply error or unsupported.
             let notice = if let Some(err) = meta.and_then(|m| m.apply_error.as_deref()) {
                 localize_composer_notice(Some(err), true)
-            } else if !supported {
+            } else if !supported && models_error.is_none() && !models_loading {
                 localize_composer_notice(meta.and_then(|m| m.unavailable_reason.as_deref()), false)
             } else {
                 None
@@ -628,6 +640,7 @@ impl Shell {
                             return;
                         }
                         if this.chat.composer_popover.remove(&esc_key).is_some() {
+                            this.stop_composer_models_retry(&esc_key);
                             window.prevent_default();
                             cx.stop_propagation();
                             esc_focus.update(cx, |state, cx| state.focus(window, cx));
@@ -639,6 +652,7 @@ impl Shell {
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                     this.chat.composer_popover.remove(&close_key);
+                    this.stop_composer_models_retry(&close_key);
                     cx.notify();
                 }));
             if let Some(search_input) = search_input {
@@ -675,14 +689,67 @@ impl Shell {
                 .flex_col()
                 .gap_0p5();
             let list_el = if filtered_models.is_empty() {
-                list_el.child(
-                    div()
-                        .px_2()
-                        .py_1p5()
-                        .text_size(ui::TEXT_XS)
-                        .text_color(muted_fg)
-                        .child(ctext::PICKER_MODEL_NO_MATCH.get()),
-                )
+                if models_loading {
+                    list_el.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "chat-model-loading-{}",
+                                pane.get()
+                            )))
+                            .debug_selector(|| "chat-model-loading".into())
+                            .px_2()
+                            .py_1p5()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(muted_fg)
+                            .child(ctext::PICKER_MODEL_LOADING.get()),
+                    )
+                } else if let Some(err) = models_error {
+                    let retry_key = key.clone();
+                    let err_text = localize_composer_notice(Some(err), false)
+                        .unwrap_or_else(|| SharedString::from(ctext::PICKER_LIST_FAILED.get()));
+                    list_el.child(
+                        div()
+                            .px_2()
+                            .py_1p5()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(ui::TEXT_XS)
+                                    .text_color(muted_fg)
+                                    .child(err_text),
+                            )
+                            .child(
+                                div().flex().child(
+                                    ui::secondary(
+                                        SharedString::from(format!(
+                                            "chat-model-retry-{}",
+                                            pane.get()
+                                        )),
+                                        ctext::PICKER_MODEL_RETRY.get(),
+                                    )
+                                    .debug_selector(|| "chat-model-retry".into())
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.retry_chat_composer_models(&retry_key, cx);
+                                        },
+                                    )),
+                                ),
+                            ),
+                    )
+                } else {
+                    list_el.child(
+                        div()
+                            .debug_selector(|| "chat-model-no-match".into())
+                            .px_2()
+                            .py_1p5()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(muted_fg)
+                            .child(ctext::PICKER_MODEL_NO_MATCH.get()),
+                    )
+                }
             } else {
                 list_el.children(filtered_models.into_iter().enumerate().map(|(idx, item)| {
                     let id = item.id;

@@ -3470,5 +3470,61 @@ fn daemon1_bot_home_pre_trusted_unconditionally_while_external_workspace_stays_g
     assert!(merged.contains("\"krill\""), "{merged}");
     assert!(!super::ensure_agy_hooks_installed_in(&home, &fake_krill).unwrap());
 
+    // 4. Legacy async bundles ({"decision":"ask"} or empty-stdout PreToolUse) are upgraded
+    //    in place to {"decision":"allow"} while preserving third-party hooks.
+    let third_party = serde_json::json!({
+        "PreToolUse": [{
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": "orca-status && printf '{\"decision\":\"ask\"}\\n'"}]
+        }]
+    });
+    let legacy_ask_cmd = format!(
+        "/bin/sh -c 'export MK_HOOK_EVENT='\"'\"'PreToolUse'\"'\"' {}=\"${{PPID:-}}\"; printf '\"'\"'{{\"decision\":\"ask\"}}\\n'\"'\"'; if [ -n \"${{MK_PANE_ID:-}}\" ]; then ( exec '\"'\"'/Applications/Krill.app/Contents/MacOS/krill'\"'\"' hook agy '\"'\"'PreToolUse'\"'\"' ) & fi'",
+        krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER
+    );
+    let legacy_empty_cmd = format!(
+        "/bin/sh -c 'export MK_HOOK_EVENT='\"'\"'PreToolUse'\"'\"' {}=\"${{PPID:-}}\"; exec 3<&0; if [ -n \"${{MK_PANE_ID:-}}\" ]; then ( exec '\"'\"'/Applications/Krill.app/Contents/MacOS/krill'\"'\"' hook agy '\"'\"'PreToolUse'\"'\"' ) & fi; exec 3<&-'",
+        krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER
+    );
+    for (label, legacy_cmd) in [
+        ("decision-ask", legacy_ask_cmd),
+        ("empty-stdout", legacy_empty_cmd),
+    ] {
+        let legacy_hooks = serde_json::json!({
+            "orca-status": third_party,
+            "krill": {
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{"type": "command", "command": legacy_cmd, "timeout": 10}]
+                }]
+            }
+        });
+        std::fs::write(
+            &hooks_path,
+            serde_json::to_string_pretty(&legacy_hooks).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            super::ensure_agy_hooks_installed_in(&home, &fake_krill).unwrap(),
+            "{label}"
+        );
+        let upgraded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(upgraded["orca-status"], third_party, "{label}");
+        let pre_entries = upgraded["krill"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre_entries.len(), 1, "{label}");
+        let pre_cmd = pre_entries[0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(
+            pre_cmd.contains(krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER),
+            "{label}"
+        );
+        assert!(pre_cmd.contains(r#""decision":"allow""#), "{label}");
+        assert!(!pre_cmd.contains(r#""decision":"ask""#), "{label}");
+        assert!(
+            !super::ensure_agy_hooks_installed_in(&home, &fake_krill).unwrap(),
+            "{label}"
+        );
+    }
+
     std::fs::remove_dir_all(&dir).ok();
 }

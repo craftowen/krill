@@ -195,7 +195,90 @@ fn legacy_synchronous_agy_receipt_is_treated_as_needing_reinstall() {
     let updated = std::fs::read_to_string(&config).unwrap();
     assert!(updated.contains(krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER));
     assert!(!updated.contains("then exec "));
+    let updated_json: serde_json::Value = serde_json::from_str(&updated).unwrap();
+    let pre_cmd = updated_json["krill"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(pre_cmd.contains(r#""decision":"allow""#));
+    assert!(!pre_cmd.contains(r#""decision":"ask""#));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_async_decision_ask_agy_receipt_is_treated_as_needing_reinstall() {
+    let third_party = serde_json::json!({
+        "PreToolUse": [{
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": "orca-status && printf '{\"decision\":\"ask\"}\\n'"}]
+        }]
+    });
+    let legacy_ask_cmd = format!(
+        "/bin/sh -c 'export MK_HOOK_EVENT='\"'\"'PreToolUse'\"'\"' {}=\"${{PPID:-}}\"; printf '\"'\"'{{\"decision\":\"ask\"}}\\n'\"'\"'; if [ -n \"${{MK_PANE_ID:-}}\" ]; then ( exec '\"'\"'/Applications/Krill.app/Contents/MacOS/krill'\"'\"' hook agy '\"'\"'PreToolUse'\"'\"' ) & fi'",
+        krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER
+    );
+    let legacy_empty_cmd = format!(
+        "/bin/sh -c 'export MK_HOOK_EVENT='\"'\"'PreToolUse'\"'\"' {}=\"${{PPID:-}}\"; exec 3<&0; if [ -n \"${{MK_PANE_ID:-}}\" ]; then ( exec '\"'\"'/Applications/Krill.app/Contents/MacOS/krill'\"'\"' hook agy '\"'\"'PreToolUse'\"'\"' ) & fi; exec 3<&-'",
+        krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER
+    );
+    for (label, legacy_cmd) in [
+        ("decision-ask", legacy_ask_cmd),
+        ("empty-stdout", legacy_empty_cmd),
+    ] {
+        let (root, env) = fixture(&format!("agy-legacy-prompt-upgrade-{label}"));
+        let config = env.home.join(".gemini/config/hooks.json");
+        let receipt_path = env.state.join("hooks/agy.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+        let legacy_after = serde_json::json!({
+            "orca-status": third_party,
+            "krill": {
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{"type": "command", "command": legacy_cmd, "timeout": 10}]
+                }]
+            }
+        })
+        .to_string();
+        std::fs::write(&config, &legacy_after).unwrap();
+        let legacy_receipt = krill_proto::hook_install::Receipt {
+            agent: "agy".to_owned(),
+            complete: true,
+            changes: vec![krill_proto::hook_install::Change {
+                path: config.clone(),
+                before: Some(serde_json::json!({ "orca-status": third_party }).to_string()),
+                after: legacy_after,
+            }],
+            codex: None,
+        };
+        std::fs::write(
+            &receipt_path,
+            serde_json::to_string_pretty(&legacy_receipt).unwrap(),
+        )
+        .unwrap();
+        assert!(!hook_installed(&env.state, "agy"), "{label}");
+
+        let Prepared::Review { review, .. } = SystemExecutor
+            .prepare(FixAction::Hook(TargetAgent::Other(Agent::Agy)), &env)
+            .unwrap()
+        else {
+            panic!("{label}: expected upgrade review for legacy async agy hook");
+        };
+        SystemExecutor.apply(review).unwrap();
+        assert!(hook_installed(&env.state, "agy"), "{label}");
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(updated["orca-status"], third_party, "{label}");
+        let pre_cmd = updated["krill"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            pre_cmd.contains(krill_proto::agent::hooks::AGY_ASYNC_HOOK_MARKER),
+            "{label}"
+        );
+        assert!(pre_cmd.contains(r#""decision":"allow""#), "{label}");
+        assert!(!pre_cmd.contains(r#""decision":"ask""#), "{label}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[derive(Clone, Default)]

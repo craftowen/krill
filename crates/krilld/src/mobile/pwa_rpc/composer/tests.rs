@@ -410,3 +410,49 @@ fn catalog_contains_effort_validates_efforts_and_rejects_injection() {
     assert!(!catalog_contains_effort(&catalog, "high\n/model"));
     assert!(!catalog_contains_effort(&catalog, ""));
 }
+
+#[test]
+fn is_host_default_provider_home_matches_all_canonical_defaults() {
+    let home = Path::new("/Users/owen");
+    assert!(is_host_default_provider_home("claude", home, None));
+    assert!(is_host_default_provider_home(
+        "claude",
+        home,
+        Some(Path::new("/Users/owen/.claude"))
+    ));
+    assert!(is_host_default_provider_home(
+        "codex",
+        home,
+        Some(Path::new("/Users/owen/.codex"))
+    ));
+    assert!(is_host_default_provider_home(
+        "agy",
+        home,
+        Some(Path::new("/Users/owen/.gemini/antigravity-cli"))
+    ));
+    assert!(is_host_default_provider_home(
+        "agy",
+        home,
+        Some(Path::new("/Users/owen/.gemini"))
+    ));
+    assert!(is_host_default_provider_home(
+        "opencode",
+        home,
+        Some(Path::new("/Users/owen/.config/opencode"))
+    ));
+    assert!(is_host_default_provider_home(
+        "pi",
+        home,
+        Some(Path::new("/Users/owen/.pi/agent"))
+    ));
+    assert!(!is_host_default_provider_home(
+        "agy",
+        home,
+        Some(Path::new("/tmp/isolated-agy"))
+    ));
+    assert!(!is_host_default_provider_home(
+        "claude",
+        home,
+        Some(Path::new("/tmp/isolated-claude"))
+    ));
+}

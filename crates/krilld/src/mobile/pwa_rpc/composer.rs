@@ -97,7 +97,7 @@ fn adapter(agent: &str) -> Option<&'static dyn Adapter> {
     }
 }
 
-struct Live<'a> {
+pub(super) struct Live<'a> {
     registry: &'a Weak<Registry>,
     dir: Option<&'a Path>,
     session: SessionId,
@@ -315,7 +315,7 @@ impl Backend {
         self.composer_catalog_with_live(context, session, &live)
     }
 
-    fn composer_catalog_with_live(
+    pub(super) fn composer_catalog_with_live(
         &self,
         context: &Context,
         session: u64,
@@ -324,7 +324,23 @@ impl Backend {
         let mut models = context.models();
         if let Some((_, mgr, _, rec)) = self.structured_bot_session(session) {
             let account_home = rec.account_home.as_deref().map(Path::new);
-            if let Some(cached) = mgr.structured().cached_models(&rec.provider, account_home)
+            let cached_live = mgr
+                .structured()
+                .cached_models(&rec.provider, account_home)
+                .or_else(|| {
+                    account_home
+                        .is_some()
+                        .then(|| mgr.structured().cached_models(&rec.provider, None))
+                        .flatten()
+                        .filter(|_| {
+                            is_host_default_provider_home(
+                                &rec.provider,
+                                &context.home,
+                                account_home,
+                            )
+                        })
+                });
+            if let Some(cached) = cached_live
                 && !cached.is_empty()
             {
                 let mut seen: HashSet<String> = models
@@ -360,8 +376,28 @@ impl Backend {
                     }
                 }
             }
+            let has_items = models
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty());
             set(&mut models, "supported", true.into());
-            remove(&mut models, "reason");
+            if has_items {
+                remove(&mut models, "reason");
+                remove(&mut models, "loading");
+            } else {
+                let is_loading = models
+                    .get("loading")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| {
+                        models
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .is_some_and(|r| r.to_ascii_lowercase().contains("still loading"))
+                    });
+                if is_loading {
+                    set(&mut models, "loading", true.into());
+                }
+            }
             let active_model = rec
                 .staged_switch
                 .as_ref()
@@ -1225,7 +1261,7 @@ impl Backend {
         }))
     }
 
-    fn live(&self, session: u64) -> Live<'_> {
+    pub(super) fn live(&self, session: u64) -> Live<'_> {
         Live {
             registry: &self.registry,
             dir: self.dir.as_deref(),
@@ -1239,7 +1275,7 @@ impl Backend {
             match context.agent.as_str() {
                 "agy" => agy::prewarm(&context),
                 "codex" => native::prewarm_codex(&context),
-                "pi" => pi::prewarm(&context),
+                "pi" | "omp" => pi::prewarm(&context),
                 "opencode" | "opencode2" => opencode::prewarm(&context),
                 _ => {}
             }
@@ -1504,6 +1540,45 @@ fn run_pending_model_worker(
 
 pub(crate) fn prewarm_agy_launch(home: &Path, config: Option<PathBuf>) {
     agy::prewarm_path(home, config);
+}
+
+fn is_host_default_provider_home(provider: &str, home: &Path, account_home: Option<&Path>) -> bool {
+    let Some(path) = account_home.filter(|p| !p.as_os_str().is_empty()) else {
+        return true;
+    };
+    match krill_proto::agent::canonical_id(provider) {
+        "claude" => path == home.join(".claude"),
+        "codex" => path == home.join(".codex"),
+        "agy" => {
+            path == home
+                || path == home.join(".gemini")
+                || path == home.join(".gemini/antigravity-cli")
+        }
+        "opencode" | "opencode2" => path == home.join(".config/opencode"),
+        "pi" | "omp" => path == home.join(".pi/agent"),
+        _ => false,
+    }
+}
+
+pub(crate) fn prewarm_provider_models(home: &Path, provider: &str, account_home: Option<PathBuf>) {
+    let canon = krill_proto::agent::canonical_id(provider);
+    let config = account_home.filter(|p| {
+        !p.as_os_str().is_empty() && !is_host_default_provider_home(canon, home, Some(p.as_path()))
+    });
+    let ctx = Context {
+        home: home.to_path_buf(),
+        cwd: home.to_path_buf(),
+        agent: canon.to_owned(),
+        config,
+        env: BTreeMap::new(),
+    };
+    match canon {
+        "agy" => agy::prewarm(&ctx),
+        "codex" => native::prewarm_codex(&ctx),
+        "pi" | "omp" => pi::prewarm(&ctx),
+        "opencode" | "opencode2" => opencode::prewarm(&ctx),
+        _ => {}
+    }
 }
 
 pub(crate) fn evict_agy_cache() {

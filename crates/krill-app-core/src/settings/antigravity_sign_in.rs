@@ -70,7 +70,7 @@ pub(super) fn fire_and_forget_cancel_thread(target: krill_hosts::HostTarget, flo
 
 impl SettingsView {
     /// Start an in-app `agy acp --login` flow on the selected execution host (local or remote).
-    pub(super) fn start_antigravity_sign_in(
+    pub(in crate::settings) fn start_antigravity_sign_in(
         &mut self,
         intent: AntigravitySignInIntent,
         cx: &mut Context<Self>,

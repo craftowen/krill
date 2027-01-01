@@ -19838,4 +19838,158 @@ value = "{}"
         drop(registry);
         fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn structured_composer_catalog_preserves_reason_on_empty_and_reuses_host_default_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-composer-structured-reason-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        registry.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "composer-reason-test".into(),
+                instance_id: 1,
+            },
+        );
+        let mgr = registry.bots().unwrap();
+        let bot = mgr
+            .store()
+            .create_bot(
+                krill_proto::bots::CreateBotParams {
+                    name: "Reason Bot".into(),
+                    description: "structured catalog reason".into(),
+                    emoji: None,
+                    avatar: None,
+                    agent_id: "claude".into(),
+                    model: Some("claude-sonnet-4-6".into()),
+                    effort: Some("medium".into()),
+                    permission_mode: Some(krill_proto::agent::Permission::Yolo),
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                unix_ms(),
+            )
+            .unwrap();
+        let opened: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.chat.open",
+                    "bot_id": bot.id.as_str(),
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        let sid = opened["data"]["session_id"].as_u64().unwrap();
+
+        // Switch Claude -> Antigravity (AtRest, Yolo).
+        let switched = mgr.handle_rpc(
+            &registry,
+            krill_proto::bots::BotRpcRequest::SwitchBotSessionAgent {
+                bot_id: bot.id.clone(),
+                session_id: SessionId(sid),
+                target_agent_id: "agy".to_owned(),
+                model: None,
+                effort: None,
+                permission_mode: Some(krill_proto::agent::Permission::Yolo),
+            },
+        );
+        assert!(
+            matches!(switched, krill_proto::bots::BotRpcResponse::BotChatState(_)),
+            "switch to agy failed: {switched:?}"
+        );
+
+        let home = krill_proto::os::home_dir().unwrap_or_else(std::env::temp_dir);
+        let host_agy = home.join(".gemini/antigravity-cli");
+        mgr.journal()
+            .update_session_options(
+                SessionId(sid),
+                krill_proto::bots::FieldPatch::Unchanged,
+                krill_proto::bots::FieldPatch::Unchanged,
+                None,
+                krill_proto::bots::FieldPatch::Set(host_agy.to_string_lossy().into_owned()),
+                unix_ms(),
+            )
+            .unwrap();
+
+        // 1. With empty cached models and an isolated provider that reports empty items + reason,
+        //    `composer_catalog_with_live` MUST preserve `reason` instead of wiping it.
+        let empty_ctx = composer::Context::test_context(home.clone(), dir.clone(), "unknown-prov");
+        let live = backend.live(sid);
+        let empty_catalog = backend.composer_catalog_with_live(&empty_ctx, sid, &live);
+        assert_eq!(empty_catalog["supported"], true);
+        assert!(
+            empty_catalog["items"].as_array().unwrap().is_empty(),
+            "{empty_catalog}"
+        );
+        assert!(
+            empty_catalog
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "reason must be preserved when items are empty: {empty_catalog}"
+        );
+
+        // 2. Live driver cache populated under `account_home = None` (host default) must be reused
+        //    by a structured session whose `rec.account_home` is `<home>/.gemini/antigravity-cli`.
+        let sink = mgr
+            .structured()
+            .session_event_sink(SessionId(sid), "agy".to_owned(), None);
+        sink(
+            crate::bots::structured::StructuredEvent::SessionInitialized {
+                session_id: SessionId(sid),
+                provider: "agy".to_owned(),
+                native_id: "agy-native-1".to_owned(),
+                account_home: None,
+                models: vec![crate::bots::structured::StructuredModelOption {
+                    id: "gemini-4-argon".to_owned(),
+                    display_name: "Gemini 4 Argon".to_owned(),
+                    resolved_model: None,
+                    supports_effort: true,
+                    supported_effort_levels: vec!["low".to_owned(), "high".to_owned()],
+                    supports_fast_mode: false,
+                    supports_auto_mode: false,
+                    disabled: false,
+                }],
+                capabilities: Vec::new(),
+            },
+        );
+        let cached = mgr
+            .structured()
+            .cached_models("agy", Some(host_agy.as_path()));
+        assert!(
+            cached
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|m| m.id == "gemini-4-argon")),
+            "host default agy account_home must hit None cache key: {cached:?}"
+        );
+
+        let filled_catalog = backend.composer_catalog_with_live(&empty_ctx, sid, &live);
+        assert_eq!(filled_catalog["supported"], true);
+        assert!(filled_catalog.get("reason").is_none());
+        assert!(filled_catalog.get("loading").is_none());
+        assert!(
+            filled_catalog["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "gemini-4-argon"),
+            "{filled_catalog}"
+        );
+
+        drop(registry);
+        fs::remove_dir_all(&dir).ok();
+    }
 }

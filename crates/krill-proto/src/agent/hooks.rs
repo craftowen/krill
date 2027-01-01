@@ -165,6 +165,90 @@ pub fn codex_session_event(key: &str) -> Option<&str> {
 /// blocked all fail-closed `PreToolUse` tool calls.
 pub const AGY_ASYNC_HOOK_MARKER: &str = "MK_HOOK_PPID";
 
+/// Pass-through stdout payload emitted by current Krill `agy` `PreToolUse` hooks.
+const AGY_PRE_TOOL_USE_ALLOW_DECISION: &str = r#""decision":"allow""#;
+
+/// Legacy stdout payload emitted by older Krill `agy` `PreToolUse` hooks.
+/// Antigravity 1.6.7+ honors `{"decision":"ask"}` even under
+/// `--dangerously-skip-permissions`, causing spurious permission prompts.
+const AGY_LEGACY_PRE_TOOL_USE_DECISION: &str = r#""decision":"ask""#;
+
+/// Returns whether a Krill `agy` command string still uses a superseded wrapper:
+/// missing `MK_HOOK_PPID`, emitting the legacy `{"decision":"ask"}` payload, or
+/// (for `PreToolUse`) missing the `{"decision":"allow"}` pass-through payload
+/// such as intermediate builds that emitted empty stdout.
+fn agy_command_needs_upgrade(event: Option<&str>, command: &str) -> bool {
+    if !command.contains("hook agy") {
+        return false;
+    }
+    if !command.contains(AGY_ASYNC_HOOK_MARKER)
+        || command.contains(AGY_LEGACY_PRE_TOOL_USE_DECISION)
+    {
+        return true;
+    }
+    let is_pre_tool_use = event == Some("PreToolUse") || command.contains("PreToolUse");
+    is_pre_tool_use && !command.contains(AGY_PRE_TOOL_USE_ALLOW_DECISION)
+}
+
+/// Returns whether an Antigravity `hooks.json` document is missing Krill's hook
+/// bundle or still contains a superseded Krill `agy` command (`hook agy` without
+/// `MK_HOOK_PPID`, with the legacy `{"decision":"ask"}` payload, or a `PreToolUse`
+/// command missing the `{"decision":"allow"}` pass-through payload).
+///
+/// Only commands inside the top-level `"krill"` object that invoke `hook agy`
+/// are inspected, so third-party hooks (such as `"orca-status"`) that emit
+/// `{"decision":"ask"}` intentionally never trigger an upgrade.
+#[must_use]
+pub fn agy_hooks_need_upgrade(content: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(content) else {
+        return false;
+    };
+    let Some(krill_bundle) = val.as_object().and_then(|o| o.get("krill")) else {
+        return true;
+    };
+    let Some(bundle_obj) = krill_bundle.as_object() else {
+        return false;
+    };
+    let mut saw_krill_command = false;
+    let mut needs_upgrade = false;
+    for (event, value) in bundle_obj {
+        visit_json_commands_value(value, &mut |cmd| {
+            if cmd.contains("hook agy") {
+                saw_krill_command = true;
+                if agy_command_needs_upgrade(Some(event.as_str()), cmd) {
+                    needs_upgrade = true;
+                }
+            }
+        });
+    }
+    !saw_krill_command || needs_upgrade
+}
+
+fn visit_json_commands_value(value: &serde_json::Value, f: &mut impl FnMut(&str)) {
+    if let Some(obj) = value.as_object() {
+        for (key, child) in obj {
+            if key == "command"
+                && let Some(cmd) = child.as_str()
+            {
+                f(cmd);
+            } else {
+                visit_json_commands_value(child, f);
+            }
+        }
+    } else if let Some(arr) = value.as_array() {
+        for item in arr {
+            visit_json_commands_value(item, f);
+        }
+    }
+}
+
+fn is_legacy_krill_agy_hook_entry(event: &str, entry: &serde_json::Value) -> bool {
+    entry
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|cmd| agy_command_needs_upgrade(Some(event), cmd))
+}
+
 /// Wrap an Antigravity (`agy`) hook command in `/bin/sh -c` with immediate fail-open
 /// output (`{"decision":"allow"}` pass-through on `PreToolUse`, `{"decision":""}` on `Stop`,
 /// `{}` otherwise), platform-binary stdin draining, and asynchronous background delivery to
@@ -1664,6 +1748,20 @@ pub fn install_agent_json(before: Option<&str>, agent: Agent, command: &str) -> 
             } else {
                 json!({"type": "command", "command": ev_cmd, "timeout": 10})
             };
+            // Replace superseded Krill `hook agy` entries in place while preserving
+            // unrelated user or third-party handlers.
+            entries.retain_mut(|existing| {
+                if let Some(hooks_arr) = existing
+                    .get_mut("hooks")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    let before_len = hooks_arr.len();
+                    hooks_arr.retain(|h| !is_legacy_krill_agy_hook_entry(event, h));
+                    !(before_len > 0 && hooks_arr.is_empty())
+                } else {
+                    !is_legacy_krill_agy_hook_entry(event, existing)
+                }
+            });
             if !entries.contains(&entry) {
                 entries.push(entry);
             }
@@ -1894,6 +1992,109 @@ mod tests {
                 !cmd.contains("then exec "),
                 "{event} must not synchronously exec krill in the foreground: {cmd}"
             );
+            #[cfg(unix)]
+            {
+                let out = std::process::Command::new("/bin/sh")
+                    .args(["-c", &cmd])
+                    .env_remove("MK_PANE_ID")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{event}: {out:?}");
+                assert_eq!(
+                    out.stdout,
+                    format!("{expected_response}\n").into_bytes(),
+                    "{event}: unexpected stdout"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agy_hooks_need_upgrade_and_in_place_replacement_preserve_user_hooks() {
+        let base = command(
+            Path::new("/Applications/Krill.app/Contents/MacOS/krill"),
+            Agent::Agy,
+        )
+        .unwrap();
+        let legacy_sync_cmd = "/bin/sh -c 'export MK_HOOK_EVENT='\"'\"'PreToolUse'\"'\"'; if [ -n \"${MK_PANE_ID:-}\" ]; then exec '\"'\"'/Applications/Krill.app/Contents/MacOS/krill'\"'\"' hook agy '\"'\"'PreToolUse'\"'\"'; else printf '\"'\"'{\"decision\":\"ask\"}\\n'\"'\"'; fi'";
+        let legacy_async_ask_cmd = format!(
+            "/bin/sh -c 'export MK_HOOK_EVENT='\"'\"'PreToolUse'\"'\"' {AGY_ASYNC_HOOK_MARKER}=\"${{PPID:-}}\"; printf '\"'\"'{{\"decision\":\"ask\"}}\\n'\"'\"'; if [ -n \"${{MK_PANE_ID:-}}\" ]; then ( exec '\"'\"'/Applications/Krill.app/Contents/MacOS/krill'\"'\"' hook agy '\"'\"'PreToolUse'\"'\"' ) & fi'"
+        );
+        let legacy_empty_stdout_cmd = format!(
+            "/bin/sh -c 'export MK_HOOK_EVENT='\"'\"'PreToolUse'\"'\"' {AGY_ASYNC_HOOK_MARKER}=\"${{PPID:-}}\"; exec 3<&0; if [ -n \"${{MK_PANE_ID:-}}\" ]; then ( exec '\"'\"'/Applications/Krill.app/Contents/MacOS/krill'\"'\"' hook agy '\"'\"'PreToolUse'\"'\"' ) & fi; exec 3<&-'"
+        );
+        let third_party = json!({
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": "orca-hook && printf '{\"decision\":\"ask\"}\\n'"}]
+            }]
+        });
+        let user_custom_handler = json!({
+            "type": "command",
+            "command": "my-custom-guard && printf '{\"decision\":\"ask\"}\\n'",
+            "timeout": 5
+        });
+
+        // Missing `krill` bundle needs install/upgrade; non-object `krill` is left alone.
+        assert!(agy_hooks_need_upgrade(
+            &json!({"orca-status": third_party}).to_string()
+        ));
+        assert!(!agy_hooks_need_upgrade(
+            &json!({"krill": "user-string"}).to_string()
+        ));
+        assert!(!agy_hooks_need_upgrade("{invalid json"));
+
+        // Legacy sync, legacy async (`"decision":"ask"`), and intermediate empty-stdout
+        // PreToolUse hooks all need upgrade to `{"decision":"allow"}`.
+        for (label, cmd) in [
+            ("sync", legacy_sync_cmd),
+            ("async-ask", legacy_async_ask_cmd.as_str()),
+            ("empty-stdout", legacy_empty_stdout_cmd.as_str()),
+        ] {
+            let legacy_json = json!({
+                "orca-status": third_party,
+                "krill": {
+                    "PreToolUse": [{
+                        "matcher": "*",
+                        "hooks": [
+                            {"type": "command", "command": cmd, "timeout": 10},
+                            user_custom_handler
+                        ]
+                    }]
+                }
+            });
+            assert!(
+                agy_hooks_need_upgrade(&legacy_json.to_string()),
+                "{label} should trigger upgrade"
+            );
+
+            // Upgrading replaces only Krill's legacy handler and preserves third-party and user hooks.
+            let upgraded =
+                install_agent_json(Some(&legacy_json.to_string()), Agent::Agy, &base).unwrap();
+            assert!(
+                !agy_hooks_need_upgrade(&upgraded),
+                "{label} should be up to date after upgrade"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&upgraded).unwrap();
+            assert_eq!(parsed["orca-status"], third_party, "{label}");
+            let pre_entries = parsed["krill"]["PreToolUse"].as_array().unwrap();
+            assert_eq!(pre_entries.len(), 2, "{label}");
+            assert_eq!(pre_entries[0]["hooks"], json!([user_custom_handler]));
+            let new_krill_cmd = pre_entries[1]["hooks"][0]["command"].as_str().unwrap();
+            assert!(new_krill_cmd.contains(AGY_ASYNC_HOOK_MARKER), "{label}");
+            assert!(
+                new_krill_cmd.contains(AGY_PRE_TOOL_USE_ALLOW_DECISION),
+                "{label}: {new_krill_cmd}"
+            );
+            assert!(
+                !new_krill_cmd.contains(AGY_LEGACY_PRE_TOOL_USE_DECISION),
+                "{label}: {new_krill_cmd}"
+            );
+
+            // Idempotent on second install, and unaffected by third-party `"decision":"ask"`.
+            let again = install_agent_json(Some(&upgraded), Agent::Agy, &base).unwrap();
+            assert_eq!(again, upgraded, "{label}");
         }
     }
 }

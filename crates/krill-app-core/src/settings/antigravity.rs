@@ -10,7 +10,6 @@ use gpui::{
     Context, InteractiveElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _};
 use krill_proto::usage::{
     AntigravityAccountOp, AntigravityAccountState, AntigravitySignInIntent, AntigravitySignInPhase,
@@ -18,9 +17,8 @@ use krill_proto::usage::{
 };
 
 use super::{
-    SettingsView, accept_account_mutation_reply, agent_install_command, is_daemon_state_dir,
-    layout, notify_external_change, provider_connection_badge, queue_terminal_command_on,
-    set_status_provider_visible, state_dir, status_provider_visible, text,
+    SettingsView, accept_account_mutation_reply, is_daemon_state_dir, layout,
+    notify_external_change, state_dir, text,
 };
 
 #[path = "antigravity_sign_in.rs"]
@@ -139,6 +137,84 @@ impl AntigravityPanelState {
         self.code_input = None;
         self.code_input_focused_for = None;
     }
+}
+
+pub(super) fn is_windows_host(is_remote: bool, state: Option<&AntigravityAccountState>) -> bool {
+    (cfg!(windows) && !is_remote)
+        || state.is_some_and(|s| s.sign_in_supported && !s.restores_selection_at_launch)
+}
+
+pub(super) fn provider_subtitle(
+    is_remote: bool,
+    state: Option<&AntigravityAccountState>,
+) -> &'static str {
+    if is_windows_host(is_remote, state) {
+        text::AGY_TERMINAL_DESC_WINDOWS.get()
+    } else {
+        text::PROVIDER_AGY_DESC.get()
+    }
+}
+
+pub(super) fn summary_connection_and_active_label(
+    provider_installed: bool,
+    state: Option<&AntigravityAccountState>,
+    has_error: bool,
+    fallback_active: Option<&krill_proto::usage::AccountInfo>,
+) -> (Option<krill_proto::usage::ConnectionStatus>, String, bool) {
+    use krill_proto::usage::ConnectionStatus;
+
+    let active_conn = if !provider_installed {
+        None
+    } else if state.and_then(|s| s.current_account.as_ref()).is_some() {
+        Some(ConnectionStatus::Connected)
+    } else if state.is_some() {
+        Some(ConnectionStatus::NeedsLogin)
+    } else if has_error {
+        Some(ConnectionStatus::CheckFailed)
+    } else {
+        Some(ConnectionStatus::Checking)
+    };
+
+    let (active_label, active_muted) = if let Some(s) = state {
+        if let Some(active_acc) = s
+            .active_account_id
+            .as_deref()
+            .and_then(|id| s.accounts.iter().find(|a| a.id == id))
+        {
+            (
+                active_acc
+                    .email
+                    .clone()
+                    .unwrap_or_else(|| text::AGY_SAVED_ACCOUNT.get().to_owned()),
+                false,
+            )
+        } else if let Some(curr) = s.current_account.as_ref() {
+            (
+                curr.email
+                    .clone()
+                    .unwrap_or_else(|| text::AGY_CURRENT_LOGIN.get().to_owned()),
+                false,
+            )
+        } else {
+            (text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
+        }
+    } else if let Some(acc) = fallback_active {
+        let label = acc
+            .email
+            .as_deref()
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or(acc.label.as_str())
+            .to_owned();
+        (label, false)
+    } else if !provider_installed {
+        (text::ACCOUNTS_NOT_SIGNED_IN.get().to_owned(), true)
+    } else if has_error {
+        (text::AGY_LOAD_FAILED.get().to_owned(), true)
+    } else {
+        (text::AGY_LOADING.get().to_owned(), true)
+    };
+
+    (active_conn, active_label, active_muted)
 }
 
 pub(super) fn format_usage_reading(usage: &AntigravityStoredUsage) -> String {
@@ -406,168 +482,7 @@ impl SettingsView {
         .detach();
     }
 
-    /// Renders the Antigravity (`agy`) provider section 1:1 with Orca's
-    /// `AntigravityAccountsSection.tsx` + `AntigravityAgyAccountRows.tsx`.
-    pub(super) fn render_antigravity_section(
-        &mut self,
-        provider_installed: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let p = crate::ui::palette(cx);
-        let provider = ProviderKind::Antigravity;
-        let state = self.antigravity.state.as_ref();
-        let busy = self.antigravity.busy;
-        let refresh_disabled =
-            busy || self.antigravity.sign_in_busy || self.antigravity.has_own_running_sign_in();
-        let show_in_bar = status_provider_visible(provider, cx);
-        let is_windows_host = (cfg!(windows) && !self.account_host.is_remote())
-            || state.is_some_and(|s| s.sign_in_supported && !s.restores_selection_at_launch);
-        let subtitle = if is_windows_host {
-            text::AGY_TERMINAL_DESC_WINDOWS.get()
-        } else {
-            text::PROVIDER_AGY_DESC.get()
-        };
-
-        let active_conn = if !provider_installed {
-            None
-        } else if state.and_then(|s| s.current_account.as_ref()).is_some() {
-            Some(krill_proto::usage::ConnectionStatus::Connected)
-        } else if state.is_some() {
-            Some(krill_proto::usage::ConnectionStatus::NeedsLogin)
-        } else {
-            Some(krill_proto::usage::ConnectionStatus::Checking)
-        };
-        let (status_tone, status_label) = if provider_installed {
-            provider_connection_badge(active_conn)
-        } else {
-            (
-                crate::ui::BadgeTone::Muted,
-                text::CONNECTION_NOT_INSTALLED.get(),
-            )
-        };
-
-        // Section header: icon + title + status badge + status-bar toggle + Refresh accounts button
-        // (`+ Add account` lives inside the card footer row, matching Orca `AntigravityAgyAccountRows.tsx`).
-        let mut header = div()
-            .id("admin-accounts-subheader-agy")
-            .debug_selector(|| "admin-accounts-subheader-agy".into())
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1p5()
-            .child(
-                div()
-                    .id("admin-provider-title-agy")
-                    .tooltip(move |window, cx| {
-                        crate::ui::tooltip_view("admin-provider-title-agy", subtitle, window, cx)
-                    })
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(crate::ui::icons::provider_icon(
-                        provider,
-                        crate::ui::ICON_MD,
-                        p.foreground,
-                    ))
-                    .child(
-                        div()
-                            .text_size(crate::ui::TEXT_SM)
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(provider.display_name()),
-                    )
-                    .child(
-                        crate::ui::badge(p, status_tone, status_label)
-                            .id("admin-provider-status-agy")
-                            .debug_selector(|| "admin-provider-status-agy".into()),
-                    ),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(crate::ui::TEXT_XS)
-                    .text_color(p.muted_foreground)
-                    .child(text::PROVIDER_SHOW_IN_STATUS_BAR.get()),
-            )
-            .child(
-                layout::switch(
-                    p,
-                    "admin-provider-status-bar-agy",
-                    show_in_bar,
-                    false,
-                    move |on, _, cx| {
-                        set_status_provider_visible(provider, on, cx);
-                    },
-                )
-                .aria_label(format!(
-                    "{} · {}",
-                    provider.display_name(),
-                    text::PROVIDER_SHOW_IN_STATUS_BAR.get()
-                )),
-            );
-
-        if !provider_installed && let Some(install_cmd) = agent_install_command(provider.as_str()) {
-            let install_host = self.account_host.clone();
-            header = header.child(
-                layout::secondary(
-                    "admin-install-provider-agy",
-                    text::INSTALL_IN_TERMINAL.get(),
-                )
-                .xsmall()
-                .icon(IconName::SquareTerminal)
-                .debug_selector(|| "admin-install-provider-agy".into())
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(install_cmd.clone()));
-                    queue_terminal_command_on(install_host.clone(), install_cmd.clone(), cx);
-                }),
-            );
-        }
-
-        header = header.child(
-            Button::new("admin-agy-refresh-accounts")
-                .xsmall()
-                .ghost()
-                .icon(if busy {
-                    IconName::LoaderCircle
-                } else {
-                    IconName::RefreshCw
-                })
-                .tooltip(text::AGY_REFRESH_ACCOUNTS.get())
-                .accessibility_label(text::AGY_REFRESH_ACCOUNTS.get())
-                .disabled(refresh_disabled)
-                .debug_selector(|| "admin-agy-refresh-accounts".into())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.run_antigravity_action(AntigravityAction::List, cx);
-                })),
-        );
-
-        let desc_line = div()
-            .id("admin-agy-description")
-            .debug_selector(|| "admin-agy-description".into())
-            .text_size(crate::ui::TEXT_XS)
-            .text_color(p.muted_foreground)
-            .child(subtitle);
-
-        let rows = self.render_antigravity_rows(provider_installed, window, cx);
-
-        div().child(
-            div()
-                .id("admin-accounts-section-agy")
-                .debug_selector(|| "admin-accounts-section-agy".into())
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(header)
-                .child(desc_line)
-                .child(crate::ui::group(p, rows)),
-        )
-    }
-
-    fn render_antigravity_rows(
+    pub(super) fn render_antigravity_rows(
         &mut self,
         provider_installed: bool,
         window: &mut Window,
@@ -607,8 +522,7 @@ impl SettingsView {
         let launches_use = state
             .and_then(AntigravityAccountState::launches_use_account)
             .map(str::to_owned);
-        let is_windows_host = (cfg!(windows) && !self.account_host.is_remote())
-            || state.is_some_and(|s| s.sign_in_supported && !s.restores_selection_at_launch);
+        let is_windows_host = is_windows_host(self.account_host.is_remote(), state);
         let changed_text = if is_windows_host {
             text::AGY_WINDOWS_CHANGED.get()
         } else {

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -317,6 +317,14 @@ pub fn commit_in_place_session_switch(
             &outcome.session.provider,
             outcome.session.engine_mode,
             outcome.session.lifecycle,
+        );
+    }
+
+    if let Some(home) = krill_proto::os::home_dir() {
+        crate::mobile::prewarm_provider_models(
+            &home,
+            &outcome.session.provider,
+            outcome.session.account_home.as_deref().map(PathBuf::from),
         );
     }
 

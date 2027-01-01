@@ -370,6 +370,8 @@ fn legacy_agy_receipt_upgrades_in_place_preserving_later_user_edits() {
         .unwrap();
     assert!(pre_cmd.contains(hooks::AGY_ASYNC_HOOK_MARKER));
     assert!(!pre_cmd.contains("then exec "));
+    assert!(pre_cmd.contains(r#""decision":"allow""#));
+    assert!(!pre_cmd.contains(r#""decision":"ask""#));
 
     // Subsequent install is a no-op.
     assert!(
@@ -402,6 +404,95 @@ fn legacy_agy_receipt_upgrades_in_place_preserving_later_user_edits() {
         after_uninstall["orca-status"]["PreToolUse"][0]["hooks"][0]["command"],
         "orca-v2"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_async_agy_receipts_upgrade_to_allow_preserving_third_party_hooks() {
+    let third_party = serde_json::json!({
+        "PreToolUse": [{
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": "orca-v2 && printf '{\"decision\":\"ask\"}\\n'"}]
+        }]
+    });
+    let legacy_ask_cmd = format!(
+        "/bin/sh -c 'export MK_HOOK_EVENT='\"'\"'PreToolUse'\"'\"' {}=\"${{PPID:-}}\"; printf '\"'\"'{{\"decision\":\"ask\"}}\\n'\"'\"'; if [ -n \"${{MK_PANE_ID:-}}\" ]; then ( exec '\"'\"'/Applications/Krill.app/Contents/MacOS/krill'\"'\"' hook agy '\"'\"'PreToolUse'\"'\"' ) & fi'",
+        hooks::AGY_ASYNC_HOOK_MARKER
+    );
+    let legacy_empty_cmd = format!(
+        "/bin/sh -c 'export MK_HOOK_EVENT='\"'\"'PreToolUse'\"'\"' {}=\"${{PPID:-}}\"; exec 3<&0; if [ -n \"${{MK_PANE_ID:-}}\" ]; then ( exec '\"'\"'/Applications/Krill.app/Contents/MacOS/krill'\"'\"' hook agy '\"'\"'PreToolUse'\"'\"' ) & fi; exec 3<&-'",
+        hooks::AGY_ASYNC_HOOK_MARKER
+    );
+
+    for (label, legacy_cmd) in [
+        ("decision-ask", legacy_ask_cmd),
+        ("empty-stdout", legacy_empty_cmd),
+    ] {
+        let home = Home::new();
+        let hooks_path = home.0.join(".gemini/config/hooks.json");
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        let receipt_path = hooks::receipt(&home.state(), Agent::Agy);
+        let legacy_before = serde_json::json!({ "orca-status": third_party }).to_string();
+        let legacy_after = serde_json::to_string_pretty(&serde_json::json!({
+            "orca-status": third_party,
+            "krill": {
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{"type": "command", "command": legacy_cmd, "timeout": 10}]
+                }]
+            }
+        }))
+        .unwrap()
+            + "\n";
+        fs::write(&hooks_path, &legacy_after).unwrap();
+        store::directory(receipt_path.parent().unwrap()).unwrap();
+        let legacy_receipt = Receipt {
+            agent: "agy".to_owned(),
+            complete: true,
+            changes: vec![Change {
+                path: hooks_path.clone(),
+                before: Some(legacy_before),
+                after: legacy_after,
+            }],
+            codex: None,
+        };
+        assert!(legacy_receipt.needs_upgrade(), "{label}");
+        fs::write(
+            &receipt_path,
+            serde_json::to_string_pretty(&legacy_receipt).unwrap() + "\n",
+        )
+        .unwrap();
+
+        let upgraded = install_hooks(
+            TargetAgent::Other(Agent::Agy),
+            &hooks_path,
+            &home.state(),
+            Path::new("/Applications/Krill.app/Contents/MacOS/krill"),
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("{label}: legacy async agy receipt should be upgraded"));
+        assert!(!upgraded.needs_upgrade(), "{label}");
+        let installed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(installed["orca-status"], third_party, "{label}");
+        let pre_entries = installed["krill"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre_entries.len(), 1, "{label}");
+        let pre_cmd = pre_entries[0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(pre_cmd.contains(hooks::AGY_ASYNC_HOOK_MARKER), "{label}");
+        assert!(pre_cmd.contains(r#""decision":"allow""#), "{label}");
+        assert!(!pre_cmd.contains(r#""decision":"ask""#), "{label}");
+        assert!(
+            install_hooks(
+                TargetAgent::Other(Agent::Agy),
+                &hooks_path,
+                &home.state(),
+                Path::new("/Applications/Krill.app/Contents/MacOS/krill"),
+            )
+            .unwrap()
+            .is_none(),
+            "{label}"
+        );
+    }
 }
 
 #[test]

@@ -18,6 +18,11 @@ const TTL: Duration = Duration::from_mins(10);
 const LIST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 15 });
 const RETRY: Duration = LIST_TIMEOUT.saturating_add(Duration::from_secs(10));
 const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 10 });
+const SETTLE_RETRY_MIN: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(2)
+};
 const CONFIRM: Duration = Duration::from_secs(3);
 const FOOTER_SYNC_WAIT: Duration = Duration::from_millis(600);
 const MAX_BYTES: u64 = 256 * 1024;
@@ -71,8 +76,14 @@ pub(super) fn prewarm(context: &Context) {
 fn config_root(context: &Context) -> PathBuf {
     context
         .config
-        .clone()
-        .unwrap_or_else(|| context.home.join(".pi/agent"))
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| context.home.join(".pi/agent"), Path::to_path_buf)
+}
+
+fn cache_key(context: &Context) -> Option<PathBuf> {
+    let root = config_root(context);
+    (root != context.home.join(".pi/agent")).then_some(root)
 }
 
 fn cached(context: &Context) -> (Option<Models>, Option<&'static str>) {
@@ -80,7 +91,7 @@ fn cached(context: &Context) -> (Option<Models>, Option<&'static str>) {
 }
 
 fn ensure_cached(context: &Context) -> (Option<Models>, Option<&'static str>) {
-    let key = context.config.clone();
+    let key = cache_key(context);
     let mut cache = lock(&CACHE);
     if cache.len() >= 16 && !cache.contains_key(&key) {
         cache.pop_first();
@@ -138,13 +149,13 @@ fn run_pi_list_models_with_timeout(
 ) -> Option<String> {
     let mut cmd = krill_proto::os::background_command(exe);
     cmd.arg("--list-models")
-        .env("PI_CODING_AGENT_DIR", root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     for (k, v) in env {
         cmd.env(k, v);
     }
+    cmd.env("PI_CODING_AGENT_DIR", root);
     let mut child = crate::child::spawn(crate::child::own_group(&mut cmd)).ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -187,13 +198,19 @@ fn fetch(root: &Path, env: &BTreeMap<String, String>) -> Result<Vec<PiModel>, &'
             Ok(fallback)
         };
     };
-    let parsed = parse_list_models(&output);
-    if !parsed.is_empty() {
-        Ok(parsed)
-    } else if !fallback.is_empty() {
-        Ok(fallback)
-    } else {
+    let mut merged = parse_list_models(&output);
+    for item in fallback {
+        if merged.len() >= MAX_ITEMS {
+            break;
+        }
+        if !merged.iter().any(|m| m.id == item.id) {
+            merged.push(item);
+        }
+    }
+    if merged.is_empty() {
         Err(LIST_FAILED)
+    } else {
+        Ok(merged)
     }
 }
 
@@ -624,19 +641,24 @@ impl Pi {
 impl Adapter for Pi {
     fn catalog(&self, context: &Context) -> Value {
         let (models, failure) = cached(context);
+        let loading = models.is_none() && failure.is_none();
         let reason = failure.unwrap_or(if models.is_some() { WAIT } else { LOADING });
         let items: Vec<Value> = models
             .iter()
             .flat_map(|list| list.iter().map(PiModel::item))
             .collect();
-        json!({
+        let mut out = json!({
             "agent": "pi",
             "supported": false,
             "current": null,
             "items": items,
             "truncated": items.len() >= MAX_ITEMS,
             "reason": reason,
-        })
+        });
+        if loading {
+            set(&mut out, "loading", true.into());
+        }
+        out
     }
 
     fn control(&self, context: &Context, live: &Live<'_>, catalog: &mut Value) {
@@ -929,6 +951,20 @@ impl Adapter for Pi {
     }
 
     fn settle(&self, context: &Context) {
+        let key = cache_key(context);
+        {
+            let mut cache = lock(&CACHE);
+            if let Some(slot) = cache.get_mut(&key)
+                && slot.models.is_none()
+                && slot.failure.is_some()
+                && slot
+                    .attempted
+                    .is_none_or(|at| at.elapsed() >= SETTLE_RETRY_MIN)
+            {
+                slot.failure = None;
+                slot.attempted = None;
+            }
+        }
         let started = Instant::now();
         while started.elapsed() < SETTLE {
             let (models, failure) = cached(context);
@@ -1059,5 +1095,69 @@ cloudflare-workers-ai  @cf/meta/llama-3.3-70b-instruct-fp8-fast      24K      24
             "grandchild pid {gpid_raw} must be killed on pi --list-models timeout"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cache_key_normalizes_host_default_and_settle_retries_failure() {
+        let root =
+            std::env::temp_dir().join(format!("krill-pi-settle-retry-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let home = root.join("home");
+        let host_pi = home.join(".pi/agent");
+        let iso = root.join("iso-pi");
+        std::fs::create_dir_all(&iso).unwrap();
+
+        let ctx_none = Context {
+            home: home.clone(),
+            cwd: root.clone(),
+            agent: "pi".into(),
+            config: None,
+            env: BTreeMap::new(),
+        };
+        let ctx_host = Context {
+            config: Some(host_pi),
+            ..ctx_none.clone()
+        };
+        assert_eq!(cache_key(&ctx_none), None);
+        assert_eq!(cache_key(&ctx_host), None);
+
+        let ctx_iso = Context {
+            home,
+            cwd: root.clone(),
+            agent: "pi".into(),
+            config: Some(iso.clone()),
+            env: BTreeMap::new(),
+        };
+        let key = cache_key(&ctx_iso);
+        assert_eq!(key, Some(iso.clone()));
+        {
+            let mut cache = lock(&CACHE);
+            cache.insert(
+                key.clone(),
+                Slot {
+                    models: None,
+                    failure: Some(LIST_FAILED),
+                    loaded: None,
+                    attempted: Some(Instant::now()),
+                },
+            );
+        }
+        std::fs::write(
+            iso.join("settings.json"),
+            r#"{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5"}"#,
+        )
+        .unwrap();
+        Pi.settle(&ctx_iso);
+        let (models, failure) = cached(&ctx_iso);
+        assert!(models.is_some(), "settle must retry cold failure slot");
+        assert_eq!(failure, None);
+        assert!(
+            models
+                .unwrap()
+                .iter()
+                .any(|m| m.id == "anthropic/claude-sonnet-4-5")
+        );
+        lock(&CACHE).remove(&key);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -735,7 +735,7 @@ fn stops_waiting_listing_server_before_launch_gate_changes_account() {
     let cfg_opt = Some(cfg.clone());
     lock(&CACHE).remove(&cfg_opt);
     direct::agy::run_account_op(|| {
-        refresh(cfg_opt.clone(), &home);
+        refresh(cfg_opt.as_deref(), &home);
     });
     {
         let cache = lock(&CACHE);
@@ -1017,7 +1017,7 @@ fn model_5_has_native_ui_accepts_banner_and_refresh_preserves_cache_and_settle_r
     let exe = root.join("home/.local/bin/agy");
     fs::write(&exe, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-    refresh(context.config.clone(), &context.home);
+    refresh(context.config.as_deref(), &context.home);
     let after_transient = cached(&context);
     assert!(
         after_transient.0.is_some(),
@@ -1183,4 +1183,119 @@ fn narrow_mobile_wrapped_model_command_and_truncated_menu_label_match() {
         (2, 31),
     );
     assert!(!echoed(&wrong_cmd, cmd, orch_neon));
+}
+
+#[test]
+fn normalize_agy_target_prevents_double_nesting_and_unifies_host_default() {
+    let home = Path::new("/Users/u");
+
+    // Host default paths always normalize to native keyring (ssh=false, cache_key=None).
+    for cfg in [
+        None,
+        Some(Path::new("")),
+        Some(Path::new("/Users/u")),
+        Some(Path::new("/Users/u/")),
+        Some(Path::new("/Users/u/.gemini")),
+        Some(Path::new("/Users/u/.gemini/")),
+        Some(Path::new("/Users/u/.gemini/antigravity-cli")),
+        Some(Path::new("/Users/u/.gemini/antigravity-cli/")),
+    ] {
+        let target = normalize_agy_target(home, cfg);
+        assert_eq!(target.cache_key, None, "host config={cfg:?}");
+        assert_eq!(
+            target.gemini_dir,
+            Some(PathBuf::from("/Users/u/.gemini")),
+            "host config={cfg:?}"
+        );
+        assert!(!target.ssh, "host config={cfg:?} must use native keyring");
+    }
+
+    // Isolated profile paths keep ssh=true, share one cache key, and never double-nest `.gemini`.
+    let expected_isolated = PathBuf::from("/tmp/prof/.gemini");
+    for cfg in [
+        Path::new("/tmp/prof"),
+        Path::new("/tmp/prof/.gemini"),
+        Path::new("/tmp/prof/.gemini/antigravity-cli"),
+        Path::new("/tmp/prof/.gemini/antigravity-cli/"),
+    ] {
+        let target = normalize_agy_target(home, Some(cfg));
+        assert_eq!(
+            target.cache_key.as_ref(),
+            Some(&expected_isolated),
+            "isolated config={cfg:?}"
+        );
+        assert_eq!(
+            target.gemini_dir.as_ref(),
+            Some(&expected_isolated),
+            "isolated config={cfg:?}"
+        );
+        assert!(
+            target.ssh,
+            "isolated config={cfg:?} must force file storage"
+        );
+    }
+}
+
+#[test]
+fn fetch_with_host_account_home_uses_native_keyring_without_double_gemini_dir() {
+    let root = std::env::temp_dir().join(format!(
+        "krill-agy-host-default-normalize-{}",
+        std::process::id()
+    ));
+    fs::remove_dir_all(&root).ok();
+    let home = root.join("home");
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("agy");
+    let expected_gemini = home.join(".gemini");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = --version ]; then echo 1.5.17; exit 0; fi\n\
+         test -z \"$SSH_CONNECTION\" && test -z \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" || exit 2\n\
+         test \"$1\" = \"--gemini_dir={}\" && test \"$2\" = models || exit 3\n\
+         cat <<'ROWS'\n{MODELS}ROWS\n",
+        expected_gemini.display()
+    );
+    fs::write(&exe, script).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for cfg in [
+        home.join(".gemini/antigravity-cli"),
+        home.join(".gemini"),
+        home.clone(),
+    ] {
+        let families =
+            fetch(Some(&cfg), &home).unwrap_or_else(|e| panic!("host config {cfg:?} failed: {e}"));
+        assert_eq!(families.len(), 7);
+        assert!(
+            !home.join(".gemini/antigravity-cli/.gemini").exists(),
+            "must never create nested .gemini under antigravity-cli"
+        );
+    }
+
+    // Isolated profile `<prof>/.gemini/antigravity-cli` must pass `--gemini_dir=<prof>/.gemini` with ssh=true.
+    let prof = root.join("prof");
+    let prof_gemini = prof.join(".gemini");
+    let script_iso = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = --version ]; then echo 1.5.17; exit 0; fi\n\
+         test \"$SSH_CONNECTION\" = krill && test \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" = 1 || exit 2\n\
+         test \"$1\" = \"--gemini_dir={}\" && test \"$2\" = models || exit 3\n\
+         cat <<'ROWS'\n{MODELS}ROWS\n",
+        prof_gemini.display()
+    );
+    fs::write(&exe, script_iso).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    for cfg in [
+        prof.clone(),
+        prof.join(".gemini"),
+        prof.join(".gemini/antigravity-cli"),
+    ] {
+        let families = fetch(Some(&cfg), &home)
+            .unwrap_or_else(|e| panic!("isolated config {cfg:?} failed: {e}"));
+        assert_eq!(families.len(), 7);
+        assert!(!prof.join(".gemini/antigravity-cli/.gemini").exists());
+        assert!(!prof.join(".gemini/.gemini").exists());
+    }
+    fs::remove_dir_all(&root).ok();
 }
