@@ -2800,6 +2800,9 @@ impl BotRuntime {
             let seq = meta_map.get(&session_id).and_then(|m| m.active_turn_seq);
             (binding, seq)
         };
+        if !is_error {
+            registry.agent_control().clear_rate_limited(session_id);
+        }
 
         // 1. Instant MEMORY.md silent-deletion heal + 14-day Re-add Guard.
         if let Ok(current_mem) = store.get_memory(&binding.bot_id) {
@@ -4520,6 +4523,9 @@ impl BotRuntime {
             return Err(BotStartError::Other(msg));
         }
 
+        if !trimmed.starts_with('/') {
+            registry.agent_control().clear_rate_limited(session_id);
+        }
         if let Some(ctx) = pending_recent_ctx {
             self.inner.record_recent_chats_key(session_id, ctx.key);
         }
@@ -5760,6 +5766,12 @@ impl BotRuntime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            if submitted_prompt
+                .as_deref()
+                .is_none_or(|p| !p.starts_with('/'))
+            {
+                registry.agent_control().clear_rate_limited(session_id);
+            }
             let mut changed = false;
             {
                 // Canonical lock order: sessions -> turn_meta (MB-01).
@@ -6271,6 +6283,7 @@ impl BotRuntime {
         if !turn_still_current {
             return;
         }
+        registry.agent_control().clear_rate_limited(session_id);
 
         // Auto-title secondary `Chat` sessions if no earlier submit hook already titled them.
         if binding.kind == BotSessionKind::Chat && binding.link_id.is_none() {

@@ -8053,6 +8053,10 @@ impl Backend {
                     &|| reg.agent_working(sid),
                 );
             }
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('/') {
+                reg.agent_control().clear_rate_limited(sid);
+            }
             return Ok(());
         }
         let delay = if bracketed {
@@ -8096,7 +8100,13 @@ impl Backend {
             && let Some(obj) = value.as_object_mut()
         {
             let id = SessionId(session);
-            let rate_limited = registry.agent_control().is_rate_limited(id);
+            let is_working = registry
+                .mobile_session_status_nonblocking(id)
+                .is_some_and(|status| status.state == control::AgentState::Working)
+                || registry
+                    .bots_if_configured()
+                    .is_some_and(|bots| bots.is_session_busy_for_control(&registry, id));
+            let rate_limited = !is_working && registry.agent_control().is_rate_limited(id);
             obj.insert("rate_limited".into(), Value::Bool(rate_limited));
             let live_prompt = registry
                 .mobile_session_status_nonblocking(id)
@@ -13373,6 +13383,27 @@ mod revision_tests {
         assert_eq!(composer["data"]["rate_limited"], true);
         assert_eq!(composer["data"]["live_prompt"]["kind"], "numbered_menu");
         assert_eq!(composer["data"]["live_prompt"]["options"][1]["label"], "No");
+
+        // While actively Working, chat_composer must report rate_limited=false without
+        // destroying the underlying flag if the session halts before another hook arrives.
+        registry.set_agent_state_for_test(SessionId(session_id), control::AgentState::Working);
+        let working_composer: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"chat_composer","session":session_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(working_composer["ok"], true, "{working_composer}");
+        assert_eq!(working_composer["data"]["rate_limited"], false);
+        assert!(
+            registry
+                .agent_control()
+                .is_rate_limited(SessionId(session_id))
+        );
+        registry.set_agent_state_for_test(SessionId(session_id), control::AgentState::Waiting);
+        let waiting_composer: Value = serde_json::from_str(
+            &backend.request(&json!({"action":"chat_composer","session":session_id}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(waiting_composer["data"]["rate_limited"], true);
 
         // Sending a chat prompt while Waiting/Blocked must fail closed.
         let blocked: Value = serde_json::from_str(&backend.request(
