@@ -5490,9 +5490,16 @@ impl Shell {
                 .chat
                 .cancelling_pending_prompts
                 .contains(&(key.clone(), pending_id));
+        let is_promoting = waits_below
+            && self
+                .chat
+                .promoting_pending_prompts
+                .contains(&(key.clone(), pending_id));
+        let is_queued_action_busy = is_cancelling || is_promoting;
         let retry_key = key.clone();
         let dismiss_key = key.clone();
         let cancel_key = key.clone();
+        let promote_key = key.clone();
         let copy_key = key;
         let copy_text = pending.display_text.clone();
         let status_row: Option<gpui::Div> = if is_review {
@@ -5583,6 +5590,31 @@ impl Shell {
                         .child(
                             div().flex_none().child(
                                 Button::new(SharedString::from(format!(
+                                    "chat-pending-promote-queued-{pending_id}-{}",
+                                    pane.get()
+                                )))
+                                .debug_selector(|| "chat-pending-promote-queued".into())
+                                .icon(IconName::GitFork)
+                                .label(ctext::PENDING_PROMOTE_PARALLEL.get())
+                                .tooltip(ctext::PENDING_PROMOTE_PARALLEL.get())
+                                .accessibility_label(ctext::PENDING_PROMOTE_PARALLEL.get())
+                                .xsmall()
+                                .outline()
+                                .disabled(is_queued_action_busy)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.promote_queued_bot_prompt(
+                                            &promote_key,
+                                            pending_id,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                        )
+                        .child(
+                            div().flex_none().child(
+                                Button::new(SharedString::from(format!(
                                     "chat-pending-cancel-queued-{pending_id}-{}",
                                     pane.get()
                                 )))
@@ -5592,7 +5624,7 @@ impl Shell {
                                 .accessibility_label(ctext::PENDING_CANCEL_QUEUED.get())
                                 .xsmall()
                                 .ghost()
-                                .disabled(is_cancelling)
+                                .disabled(is_queued_action_busy)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.cancel_queued_bot_prompt(&cancel_key, pending_id, cx);

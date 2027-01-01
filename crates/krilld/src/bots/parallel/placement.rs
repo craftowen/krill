@@ -48,7 +48,7 @@ impl BotsManager {
 
         let mut unclear = None;
         if routed {
-            let request = self.route_request(session, message);
+            let request = self.route_request(bot, session, message);
             let route = router::RuleRouter.route(&request);
             unclear = route.is_none().then_some(request);
             if route.is_some_and(|route| self.follow_route(registry, bot, session, message, route))
@@ -126,7 +126,12 @@ impl BotsManager {
             .any(|state| self.has_work(state.session_id))
     }
 
-    fn route_request(&self, home: &JournalSessionRecord, message: &str) -> RouteRequest {
+    fn route_request(
+        &self,
+        bot: &BotConfig,
+        home: &JournalSessionRecord,
+        message: &str,
+    ) -> RouteRequest {
         let sid = home.session_id;
         let starting = lock(&self.starting_turns)
             .get(&sid)
@@ -172,6 +177,10 @@ impl BotsManager {
         RouteRequest {
             message: message.to_owned(),
             cwd: home.cwd.clone(),
+            has_workspace: bot
+                .workspace
+                .as_deref()
+                .is_some_and(|w| !w.trim().is_empty()),
             active,
             recent,
         }
@@ -200,7 +209,7 @@ impl BotsManager {
     ) -> bool {
         // One at a time, against what runs right now: two writers must not both find the folder free.
         let _order = lock(&self.route_order);
-        let route = router::serialize_writes(route, &self.route_request(home, message));
+        let route = router::serialize_writes(route, &self.route_request(bot, home, message));
         let sid = home.session_id;
         let show = |path: &str, item_uid: &str| {
             self.journal
@@ -321,6 +330,107 @@ impl BotsManager {
         }
         Arc::new(router::CliRouter {
             agent_id: provider.to_owned(),
+        })
+    }
+
+    /// Promotes a single queued follow-up prompt matching `prompt.trim()` straight into its own
+    /// parallel work, bypassing `serialize_writes`. Restores the queued turn verbatim if
+    /// `open_lane` fails so no message is ever lost.
+    pub(crate) fn promote_queued_prompt(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        prompt: &str,
+    ) -> krill_proto::bots::BotRpcResponse {
+        use krill_proto::bots::{BotQueuedPromptPromoted, BotRpcResponse};
+
+        let belongs = self.runtime.session_belongs_to_bot(session_id, bot_id)
+            || self
+                .journal
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| &s.bot_id == bot_id);
+        if !belongs {
+            return BotRpcResponse::Error(format!(
+                "session {} is not bound to bot {}",
+                session_id.0,
+                bot_id.as_str()
+            ));
+        }
+        let target = prompt.trim();
+        if target.is_empty() {
+            return BotRpcResponse::Error("queued prompt is empty".to_owned());
+        }
+        let bot = match self.store.get_bot(bot_id) {
+            Ok(Some(bot)) => bot,
+            Ok(None) => {
+                return BotRpcResponse::Error(format!("bot not found: {}", bot_id.as_str()));
+            }
+            Err(err) => return BotRpcResponse::Error(err.to_string()),
+        };
+        if bot.paused {
+            return BotRpcResponse::Error("bot is paused".to_owned());
+        }
+        let home = match self.journal.get_session(session_id) {
+            Ok(Some(rec))
+                if rec.engine_mode == BotEngineMode::Structured
+                    && rec.kind == BotSessionKind::Home =>
+            {
+                rec
+            }
+            Ok(_) => {
+                return BotRpcResponse::Error(
+                    "the bot's Home chat does not support parallel works".to_owned(),
+                );
+            }
+            Err(err) => return BotRpcResponse::Error(err.to_string()),
+        };
+
+        // Canonical lock order: route_order -> lane_order -> starting_turns -> runtime locks.
+        let order = lock(&self.route_order);
+        let Some((idx, turn)) = self
+            .runtime
+            .take_first_queued_turn_with_index(session_id, |_, queued| queued.trim() == target)
+        else {
+            return BotRpcResponse::BotQueuedPromptPromoted(BotQueuedPromptPromoted {
+                promoted: false,
+                already_started: true,
+                item_id: None,
+            });
+        };
+
+        let conversation = RouteRequest {
+            recent: self.recent_home_messages(&home),
+            ..RouteRequest::default()
+        };
+        let (title, brief) = router::resolve_brief(&turn.prompt, conversation.topic().as_deref());
+        let work = NewWork {
+            message: &turn.prompt,
+            title: &title,
+            brief: &brief,
+            writes: router::write_intent(&turn.prompt),
+        };
+        let item = match self.open_lane(registry, &bot, &home, None, &work) {
+            Ok(item) => item,
+            Err(err) => {
+                self.runtime.restore_queued_turn(session_id, idx, turn);
+                drop(order);
+                self.resume_queue(session_id);
+                return BotRpcResponse::Error(err.message());
+            }
+        };
+        self.journal
+            .set_last_owner_message_at_ms(session_id, now_ms())
+            .ok();
+        self.show_owner_message(session_id, "parallel", &item.uid, &turn.prompt);
+        self.start_waiting_lanes(registry, &bot.id);
+        crate::mobile::pwa_rpc::notify_chat_session(session_id.0);
+        BotRpcResponse::BotQueuedPromptPromoted(BotQueuedPromptPromoted {
+            promoted: true,
+            already_started: false,
+            item_id: Some(item.uid),
         })
     }
 

@@ -11,8 +11,8 @@ use krill_app_core::settings;
 use krill_bots_ui::bots::SidebarBot;
 use krill_proto::bots::{
     BotChatStateSnapshot, BotConfig, BotEngineMode, BotItem, BotItemRerouteMode,
-    BotItemRerouteResult, BotItemStatus, BotRpcRequest, BotRpcResponse, BotSessionKind,
-    BotSessionLifecycle,
+    BotItemRerouteResult, BotItemStatus, BotQueuedPromptPromoted, BotRpcRequest, BotRpcResponse,
+    BotSessionKind, BotSessionLifecycle,
 };
 use krill_proto::control::AgentState;
 
@@ -34,6 +34,8 @@ struct Daemon {
     sent: Mutex<Vec<String>>,
     cancelled: Mutex<Vec<String>>,
     cancel_response: Mutex<Option<Result<(), &'static str>>>,
+    promoted: Mutex<Vec<String>>,
+    promote_response: Mutex<Option<Result<BotQueuedPromptPromoted, &'static str>>>,
     fails: AtomicBool,
     moves: Mutex<Vec<(String, BotItemRerouteMode)>>,
     /// Why it leaves a message where it is (`Ok`), or the error of a krilld that knows no moves.
@@ -64,6 +66,20 @@ impl Daemon {
                 match *self.cancel_response.lock().unwrap() {
                     Some(Err(err)) => Err(err.into()),
                     _ => Ok(BotRpcResponse::Ok),
+                }
+            }
+            BotRpcRequest::PromoteQueuedBotPrompt { prompt, .. } => {
+                self.promoted.lock().unwrap().push(prompt.clone());
+                match self.promote_response.lock().unwrap().clone() {
+                    Some(Err(err)) => Err(err.into()),
+                    Some(Ok(res)) => Ok(BotRpcResponse::BotQueuedPromptPromoted(res)),
+                    None => Ok(BotRpcResponse::BotQueuedPromptPromoted(
+                        BotQueuedPromptPromoted {
+                            promoted: true,
+                            already_started: false,
+                            item_id: Some("item-promoted".into()),
+                        },
+                    )),
                 }
             }
             BotRpcRequest::ClearBotChat { .. } => {
@@ -706,4 +722,112 @@ fn cancelling_queued_prompt_on_outdated_daemon_shows_notice_safely(cx: &mut Test
     });
     assert_eq!(bubbles(&shell, cx), submitted(&["Waiting message"]));
     assert!(cx.debug_bounds("chat-pending-cancel-queued").is_some());
+}
+
+/// An idle Home keeps the clean optimistic bubble without a promote-to-parallel button.
+#[gpui::test]
+fn idle_home_submitted_bubble_has_no_promote_button(cx: &mut TestAppContext) {
+    let (shell, daemon, cx) = home(cx, "home-idle-no-promote", vec![], vec![]);
+    turn(&shell, &daemon, cx, false);
+    say(&shell, cx, "Hello idle Home");
+
+    assert_eq!(bubbles(&shell, cx), submitted(&["Hello idle Home"]));
+    assert!(cx.debug_bounds("chat-pending-promote-queued").is_none());
+}
+
+/// A follow-up waiting behind a busy Home turn renders the one-tap parallel button alongside
+/// cancel, invokes `PromoteQueuedBotPrompt`, prevents duplicate clicks while in flight, and
+/// removes only the promoted bubble.
+#[gpui::test]
+fn busy_home_queued_bubble_promotes_only_selected_entry_and_guards_double_click(
+    cx: &mut TestAppContext,
+) {
+    let transcript = vec![said(ChatItemKind::User, "Long task", NOW - MINUTE)];
+    let (shell, daemon, cx) = home(cx, "home-busy-promote-queued", transcript, vec![]);
+    turn(&shell, &daemon, cx, true);
+
+    say(&shell, cx, "First follow-up");
+    say(&shell, cx, "Second follow-up");
+    assert_eq!(
+        bubbles(&shell, cx),
+        submitted(&["First follow-up", "Second follow-up"])
+    );
+    assert!(cx.debug_bounds("chat-pending-promote-queued").is_some());
+    assert!(cx.debug_bounds("chat-pending-cancel-queued").is_some());
+
+    // Simulate an in-flight promote RPC: duplicate promote or cancel calls must be ignored.
+    let key = local_key(SESSION);
+    let second_id = shell.read_with(cx, |s, _| s.chat.pending_prompts[&key][1].id);
+    shell.update(cx, |s, cx| {
+        s.chat
+            .promoting_pending_prompts
+            .insert((key.clone(), second_id));
+        s.promote_queued_bot_prompt(&key, second_id, cx);
+        s.cancel_queued_bot_prompt(&key, second_id, cx);
+    });
+    cx.run_until_parked();
+    assert!(daemon.promoted.lock().unwrap().is_empty());
+    assert!(daemon.cancelled.lock().unwrap().is_empty());
+    shell.update(cx, |s, _| {
+        s.chat
+            .promoting_pending_prompts
+            .remove(&(key.clone(), second_id));
+    });
+
+    // Real click promotes only the last waiting bubble (`Second follow-up`).
+    click(cx, "chat-pending-promote-queued");
+    assert_eq!(
+        daemon.promoted.lock().unwrap().as_slice(),
+        ["Second follow-up"]
+    );
+    assert_eq!(bubbles(&shell, cx), submitted(&["First follow-up"]));
+    assert!(cx.debug_bounds("chat-pending-promote-queued").is_some());
+}
+
+/// When the daemon replies `already_started`, the UI notifies clearly and polls the transcript
+/// before dropping the bubble.
+#[gpui::test]
+fn promoting_already_started_queued_prompt_notifies_and_polls(cx: &mut TestAppContext) {
+    let mut transcript = vec![said(ChatItemKind::User, "Long task", NOW - MINUTE)];
+    let (shell, daemon, cx) = home(cx, "home-busy-promote-started", transcript.clone(), vec![]);
+    turn(&shell, &daemon, cx, true);
+    say(&shell, cx, "Already started");
+
+    *daemon.promote_response.lock().unwrap() = Some(Ok(BotQueuedPromptPromoted {
+        promoted: false,
+        already_started: true,
+        item_id: None,
+    }));
+    click(cx, "chat-pending-promote-queued");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(ctext::PENDING_PROMOTE_ALREADY_STARTED.get())
+        );
+    });
+    assert_eq!(bubbles(&shell, cx), submitted(&["Already started"]));
+    transcript.push(said(ChatItemKind::User, "Already started", NOW + 1));
+    poll_items(&shell, cx, SESSION, &transcript);
+    assert!(bubbles(&shell, cx).is_empty());
+}
+
+/// An older daemon that does not recognize `PromoteQueuedBotPrompt` falls back safely with a
+/// clear notice and preserves the waiting bubble.
+#[gpui::test]
+fn promoting_queued_prompt_on_outdated_daemon_shows_notice_safely(cx: &mut TestAppContext) {
+    let transcript = vec![said(ChatItemKind::User, "Long task", NOW - MINUTE)];
+    let (shell, daemon, cx) = home(cx, "home-busy-promote-outdated", transcript, vec![]);
+    turn(&shell, &daemon, cx, true);
+    say(&shell, cx, "Waiting message");
+
+    *daemon.promote_response.lock().unwrap() = Some(Err("Bad request"));
+    click(cx, "chat-pending-promote-queued");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(ctext::PENDING_PROMOTE_DAEMON_OUTDATED.get())
+        );
+    });
+    assert_eq!(bubbles(&shell, cx), submitted(&["Waiting message"]));
+    assert!(cx.debug_bounds("chat-pending-promote-queued").is_some());
 }

@@ -6218,6 +6218,11 @@ impl BotsManager {
                 session_id,
                 prompt,
             } => self.handle_cancel_queued_bot_prompt(&bot_id, session_id, &prompt),
+            BotRpcRequest::PromoteQueuedBotPrompt {
+                bot_id,
+                session_id,
+                prompt,
+            } => self.promote_queued_prompt(registry, &bot_id, session_id, &prompt),
             BotRpcRequest::StopBotSession { bot_id, session_id } => {
                 let owned = self.runtime.session_belongs_to_bot(session_id, &bot_id);
                 if owned {
@@ -9563,6 +9568,7 @@ fn authorize_bot_session_rpc(
         | BotRpcRequest::RespondBotStructuredPrompt { .. }
         | BotRpcRequest::InterruptBotTurn { .. }
         | BotRpcRequest::CancelQueuedBotPrompt { .. }
+        | BotRpcRequest::PromoteQueuedBotPrompt { .. }
         | BotRpcRequest::FollowUpBotItem { .. }
         | BotRpcRequest::StopBotItemWorker { .. }
         | BotRpcRequest::RerouteBotItem { .. }
@@ -9841,6 +9847,7 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::RespondBotStructuredPrompt { .. } => "RespondBotStructuredPrompt",
         BotRpcRequest::InterruptBotTurn { .. } => "InterruptBotTurn",
         BotRpcRequest::CancelQueuedBotPrompt { .. } => "CancelQueuedBotPrompt",
+        BotRpcRequest::PromoteQueuedBotPrompt { .. } => "PromoteQueuedBotPrompt",
         BotRpcRequest::GetBotItemWorkroom { .. } => "GetBotItemWorkroom",
         BotRpcRequest::FollowUpBotItem { .. } => "FollowUpBotItem",
         BotRpcRequest::StopBotItemWorker { .. } => "StopBotItemWorker",
@@ -22078,6 +22085,167 @@ for raw in sys.stdin:
             matches!(missing, BotRpcResponse::Error(ref e) if e.contains("already running")),
             "{missing:?}"
         );
+
+        mgr.shutdown();
+        drop(reg);
+        fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn promote_queued_bot_prompt_opens_lane_handles_already_started_owner_and_rollback() {
+        let state = temp_state("promote-queued-rpc");
+        let reg = Arc::new(Registry::new(None, Some(&state)));
+        let mgr = BotsManager::new(state.clone(), Arc::downgrade(&reg));
+        let bot_a = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "Bot A".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let bot_b = mgr
+            .store()
+            .create_bot(
+                CreateBotParams {
+                    name: "Bot B".to_owned(),
+                    agent_id: "claude".to_owned(),
+                    description: String::new(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: None,
+                    template_id: None,
+                    initial_soul: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let home_sid = mgr
+            .create_at_rest_bot_session(&reg, &bot_a, None, BotSessionKind::Home, None, None, 1_000)
+            .unwrap();
+
+        // Owner-only RPC guard denies bot sessions.
+        let req_sample = BotRpcRequest::PromoteQueuedBotPrompt {
+            bot_id: bot_a.id.clone(),
+            session_id: home_sid,
+            prompt: "dup".to_owned(),
+        };
+        assert!(
+            authorize_bot_session_rpc(mgr.store(), mgr.items(), &bot_a.id, false, &req_sample)
+                .is_err(),
+            "bot sessions must not call PromoteQueuedBotPrompt"
+        );
+
+        mgr.runtime()
+            .enqueue_structured_turn(home_sid, "first".to_owned(), None, None, 0);
+        mgr.runtime()
+            .enqueue_structured_turn(home_sid, "promote me".to_owned(), None, None, 0);
+        mgr.runtime()
+            .enqueue_structured_turn(home_sid, "promote me".to_owned(), None, None, 0);
+
+        // Wrong bot owner is rejected and leaves the queue untouched.
+        let wrong_owner = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::PromoteQueuedBotPrompt {
+                bot_id: bot_b.id.clone(),
+                session_id: home_sid,
+                prompt: "promote me".to_owned(),
+            },
+        );
+        assert!(matches!(wrong_owner, BotRpcResponse::Error(_)));
+        assert_eq!(
+            mgr.runtime().queued_prompts_for_test(home_sid),
+            vec!["first", "promote me", "promote me"]
+        );
+
+        // Successful promote removes exactly one matching entry, creates a parallel item & lane,
+        // and records a `parallel` row on Home.
+        let promoted = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::PromoteQueuedBotPrompt {
+                bot_id: bot_a.id.clone(),
+                session_id: home_sid,
+                prompt: "  promote me \n".to_owned(),
+            },
+        );
+        let BotRpcResponse::BotQueuedPromptPromoted(res) = promoted else {
+            panic!("expected BotQueuedPromptPromoted, got {promoted:?}");
+        };
+        assert!(res.promoted);
+        assert!(!res.already_started);
+        let item_uid = res.item_id.expect("promoted item_id must be present");
+        assert_eq!(
+            mgr.runtime().queued_prompts_for_test(home_sid),
+            vec!["first", "promote me"]
+        );
+        let item = mgr.items().get_item(&item_uid).unwrap().unwrap();
+        assert!(mgr.lane_for_item(&item).is_some());
+        let rows = mgr
+            .journal()
+            .latest_items_page(home_sid, None)
+            .unwrap()
+            .unwrap()
+            .0
+            .items;
+        assert!(rows.iter().any(|r| {
+            r.tool_name == format!("{}parallel", krill_proto::bots::CHAT_ITEM_ROW_PREFIX)
+                && r.tool_id == item_uid
+                && r.text == "promote me"
+        }));
+
+        // Promoting a prompt that is no longer queued returns already_started=true.
+        let missing = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::PromoteQueuedBotPrompt {
+                bot_id: bot_a.id.clone(),
+                session_id: home_sid,
+                prompt: "not in queue".to_owned(),
+            },
+        );
+        let BotRpcResponse::BotQueuedPromptPromoted(missing_res) = missing else {
+            panic!("expected BotQueuedPromptPromoted, got {missing:?}");
+        };
+        assert!(!missing_res.promoted);
+        assert!(missing_res.already_started);
+        assert!(missing_res.item_id.is_none());
+
+        // When open_lane fails, the queued turn is restored verbatim at its original position.
+        // Force init_bot_home failure by temporarily replacing the bot home dir with a file.
+        let bot_home = mgr.store().root().join(bot_a.slug.as_str());
+        let backup_home = state.join("bot-home-backup");
+        fs::rename(&bot_home, &backup_home).unwrap();
+        fs::write(&bot_home, "block-dir").unwrap();
+        let failed = mgr.handle_rpc(
+            &reg,
+            BotRpcRequest::PromoteQueuedBotPrompt {
+                bot_id: bot_a.id.clone(),
+                session_id: home_sid,
+                prompt: "first".to_owned(),
+            },
+        );
+        assert!(matches!(failed, BotRpcResponse::Error(_)), "{failed:?}");
+        assert_eq!(
+            mgr.runtime().queued_prompts_for_test(home_sid),
+            vec!["first", "promote me"],
+            "open_lane failure must restore the queued turn at its original index"
+        );
+        fs::remove_file(&bot_home).unwrap();
+        fs::rename(&backup_home, &bot_home).unwrap();
 
         mgr.shutdown();
         drop(reg);

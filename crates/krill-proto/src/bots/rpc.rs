@@ -24,11 +24,11 @@ use super::types::{
     BotItemLink, BotItemRerouteMode, BotItemRerouteResult, BotItemStatus, BotItemWorkerStopped,
     BotItemWorkroom, BotItemsPage, BotItemsStale, BotLookAroundConfig, BotMcpOAuthState,
     BotMcpToolConfig, BotMember, BotMemoryHistoryEntry, BotMemoryTidyConfig, BotMemoryTidyStatus,
-    BotMemoryTopicInfo, BotNotifications, BotOffer, BotParallelTurn, BotRecentChat,
-    BotScheduleConfig, BotSessionKind, BotSessionLifecycle, BotSessionSummary, BotSettingsExtras,
-    BotSlug, BotSuggestion, BotToolRelayStatus, BotToolServerStatus, BotWorkroomDetails,
-    ComposioConnectionInfo, DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp,
-    ExternalSource, LookAroundEvery, TidyEvery,
+    BotMemoryTopicInfo, BotNotifications, BotOffer, BotParallelTurn, BotQueuedPromptPromoted,
+    BotRecentChat, BotScheduleConfig, BotSessionKind, BotSessionLifecycle, BotSessionSummary,
+    BotSettingsExtras, BotSlug, BotSuggestion, BotToolRelayStatus, BotToolServerStatus,
+    BotWorkroomDetails, ComposioConnectionInfo, DefaultTrackerBots, ExternalBotCandidate,
+    ExternalBotSourceApp, ExternalSource, LookAroundEvery, TidyEvery,
 };
 
 /// Dedicated client-to-daemon frame kind for Krill Bots RPC.
@@ -1141,6 +1141,14 @@ pub enum BotRpcRequest {
         session_id: SessionId,
         prompt: String,
     },
+    /// Promotes a single queued follow-up prompt waiting behind the active turn on a bot session
+    /// into its own parallel work immediately, bypassing same-folder write serialization
+    /// (tag 126, owner-only). Matches `prompt.trim()` and removes at most one queued entry.
+    PromoteQueuedBotPrompt {
+        bot_id: BotId,
+        session_id: SessionId,
+        prompt: String,
+    },
 }
 
 impl BotRpcRequest {
@@ -2009,6 +2017,16 @@ impl fmt::Debug for BotRpcRequest {
                 .field("session_id", session_id)
                 .field("prompt_bytes", &prompt.len())
                 .finish(),
+            Self::PromoteQueuedBotPrompt {
+                bot_id,
+                session_id,
+                prompt,
+            } => f
+                .debug_struct("PromoteQueuedBotPrompt")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .field("prompt_bytes", &prompt.len())
+                .finish(),
         }
     }
 }
@@ -2191,6 +2209,8 @@ pub enum BotRpcResponse {
     BotItemWorkerStopped(Box<BotItemWorkerStopped>),
     /// Reroute outcome returned by [`BotRpcRequest::RerouteBotItem`] (tag 57).
     BotItemRerouted(Box<BotItemRerouteResult>),
+    /// Promotion outcome returned by [`BotRpcRequest::PromoteQueuedBotPrompt`] (tag 58).
+    BotQueuedPromptPromoted(BotQueuedPromptPromoted),
 }
 
 impl fmt::Debug for BotRpcResponse {
@@ -2449,6 +2469,12 @@ impl fmt::Debug for BotRpcResponse {
                 .field("rerouted", &res.rerouted)
                 .field("target_item_id", &res.target_item_id)
                 .field("reason", &res.reason)
+                .finish(),
+            Self::BotQueuedPromptPromoted(res) => f
+                .debug_struct("BotQueuedPromptPromoted")
+                .field("promoted", &res.promoted)
+                .field("already_started", &res.already_started)
+                .field("item_id", &res.item_id)
                 .finish(),
         }
     }

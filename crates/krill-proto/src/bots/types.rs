@@ -3563,6 +3563,15 @@ pub struct BotItemRerouteResult {
     pub reason: Option<String>,
 }
 
+/// Result returned by [`super::BotRpcRequest::PromoteQueuedBotPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotQueuedPromptPromoted {
+    pub promoted: bool,
+    pub already_started: bool,
+    #[serde(default)]
+    pub item_id: Option<String>,
+}
+
 /// `ChatItem.tool_name` prefix of Home chat rows that belong to a bot item. The suffix names the
 /// route (`parallel`, `steer`, `queue`) of an owner message, or `result` for a task's answer;
 /// `ChatItem.tool_id` carries the item uid.

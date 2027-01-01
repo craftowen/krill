@@ -60,6 +60,9 @@ pub(crate) struct RouteRequest {
     pub message: String,
     /// Folder a new parallel session would work in.
     pub cwd: String,
+    /// `true` when the bot has a configured code workspace; `false` when it only shares its
+    /// bot home directory (`bots/bot-N`).
+    pub has_workspace: bool,
     /// Home first when it is running, then parallel works, oldest first.
     pub active: Vec<ActiveWork>,
     /// Recent Home messages, oldest first. `true` marks the owner's.
@@ -106,6 +109,11 @@ pub(crate) fn orders_write(message: &str) -> bool {
     said.writes() || said.orders_follow_on()
 }
 
+/// `true` when the message asks to modify local workspace files/code.
+pub(crate) fn write_intent(message: &str) -> bool {
+    Wording::new(message).writes()
+}
+
 /// Two folders share files when one contains the other.
 fn shares_folder(a: &str, b: &str) -> bool {
     let (a, b) = (Path::new(a), Path::new(b));
@@ -113,6 +121,8 @@ fn shares_folder(a: &str, b: &str) -> bool {
 }
 
 /// Keeps two works from writing the same folder at once: the later one waits.
+/// Non-code bots only share their bot home directory (`bots/bot-N`), so independent requests run
+/// in parallel unless the message explicitly edits bot-home config/memory files.
 pub(crate) fn serialize_writes(route: TurnRoute, req: &RouteRequest) -> TurnRoute {
     if let TurnRoute::SpawnParallel {
         write_intent: true, ..
@@ -123,6 +133,9 @@ pub(crate) fn serialize_writes(route: TurnRoute, req: &RouteRequest) -> TurnRout
             .rev()
             .find(|w| w.writes && shares_folder(&w.cwd, &req.cwd))
     {
+        if !req.has_workspace && !Wording::new(&req.message).edits_bot_home_files() {
+            return route;
+        }
         return TurnRoute::QueueAfter {
             item_id: writer.item_id.clone(),
         };
@@ -184,6 +197,7 @@ impl TurnRouter for RuleRouter {
             return likely.and_then(|work| steer(work, false));
         }
         let (asks, writes) = (said.asks(), said.writes());
+        let external_action = said.requests_external_action();
         if said.corrects() {
             // "누진세 빼고 계산해줘" corrects the electricity work but asks nothing of the others.
             if let Some(work) = if asks { fits } else { likely } {
@@ -210,7 +224,8 @@ impl TurnRouter for RuleRouter {
         if let Some(work) = named {
             return steer(work, false);
         }
-        if (asks || writes) && !said.names_nothing() && !said.picks_from_a_list() {
+        if (asks || writes || external_action) && !said.names_nothing() && !said.picks_from_a_list()
+        {
             let topic = req.topic();
             if points_back && topic.is_none() {
                 return None;
@@ -322,7 +337,7 @@ Decide where the message goes and answer with one JSON object, nothing else:\n\
 - steer: it corrects, extends or stops running work number `work`.\n\
 - queue: it needs the result of running work number `work`, or edits the same files.\n\
 - parallel: it stands on its own. `brief` is the message rewritten so it makes sense alone, in the \
-person's language. `title` is at most 40 characters. `writes` is true when it changes files.\n\
+person's language. `title` is at most 40 characters. `writes` is true only when it modifies local files or code in the workspace (false for external actions like cloud accounts, servers, email, calendar, browser, or media).\n\
 - home: anything else, or when unsure.\n\n\
 Running work:\n{}\n\nRecent chat:\n{}\n\nNew message:\n{}\n\n\
 This is a routing decision only. Do not answer the message, use tools or run commands.",
@@ -386,6 +401,7 @@ mod tests {
         RouteRequest {
             message: message.to_owned(),
             cwd: "/repo".to_owned(),
+            has_workspace: true,
             active,
             recent: vec![
                 (true, "로컬 모델 돌릴 장비 추천해줘".to_owned()),
@@ -768,6 +784,140 @@ mod tests {
         let parsed = parse_verdict(
             "{\"route\":\"parallel\",\"title\":\"미구현 항목\",\"writes\":false}",
             &req,
+        );
+        let (_, _, write_intent) = spawned(parsed);
+        assert!(!write_intent);
+    }
+
+    #[test]
+    fn non_code_bot_and_external_actions_spawn_parallel_while_code_edits_serialize() {
+        const CHUNCHEON: &str =
+            "그러면 춘천 24GB로 바꿔보자. 유료 과금 되는지. 만들어서 이전해보자";
+        const WIFE_Q: &str = "와이프 계정도 만들어주려고 하거든? 새로 가입하는 거 해보자 aside u1프로필에 family1@example.com 이거 있거든? 이거 와이프 계정으로 서버 생성해봐.";
+        const WIFE_NO_Q: &str = "와이프 계정도 만들어주려고 하거든 새로 가입하는 거 해보자 aside u1프로필에 family1@example.com 이거 있거든 이거 와이프 계정으로 서버 생성해봐.";
+
+        // (1) Non-code bot external account/server creation case (with and without `?`) must spawn parallel.
+        for msg in [WIFE_Q, WIFE_NO_Q] {
+            let req = RouteRequest {
+                message: msg.to_owned(),
+                cwd: "/bots/bot-14".to_owned(),
+                has_workspace: false,
+                active: vec![ActiveWork {
+                    item_id: None,
+                    number: 0,
+                    about: CHUNCHEON.to_owned(),
+                    writes: may_write(CHUNCHEON),
+                    cwd: "/bots/bot-14".to_owned(),
+                }],
+                recent: vec![(true, CHUNCHEON.to_owned())],
+            };
+            let route = RuleRouter.route(&req).map(|r| serialize_writes(r, &req));
+            let (_, _, write_intent) = spawned(route);
+            assert!(
+                !write_intent,
+                "external action must not set write_intent: {msg}"
+            );
+        }
+
+        // (2) Non-code bot must not serialize two unrelated tasks solely because they share
+        // `bots/bot-N`, but must still serialize explicit bot-home file edits.
+        let non_code_writer = vec![ActiveWork {
+            item_id: None,
+            number: 0,
+            about: "로컬 스크립트 만들어줘".to_owned(),
+            writes: true,
+            cwd: "/bots/bot-14".to_owned(),
+        }];
+        let req_unrelated = RouteRequest {
+            message: "새 보고서 파일 만들어줘".to_owned(),
+            cwd: "/bots/bot-14".to_owned(),
+            has_workspace: false,
+            active: non_code_writer.clone(),
+            recent: vec![],
+        };
+        let (_, _, wi) = spawned(
+            RuleRouter
+                .route(&req_unrelated)
+                .map(|r| serialize_writes(r, &req_unrelated)),
+        );
+        assert!(wi, "write_intent stays true for local file creation");
+
+        for home_edit in [
+            "SOUL.md 수정해줘",
+            "MEMORY.md 업데이트해줘",
+            "소울 수정해줘",
+        ] {
+            let req_home = RouteRequest {
+                message: home_edit.to_owned(),
+                cwd: "/bots/bot-14".to_owned(),
+                has_workspace: false,
+                active: non_code_writer.clone(),
+                recent: vec![],
+            };
+            let route = RuleRouter
+                .route(&req_home)
+                .map(|r| serialize_writes(r, &req_home));
+            assert_eq!(
+                route,
+                after(None),
+                "bot home file edit must serialize: {home_edit}"
+            );
+        }
+
+        // (3) Code workspace bot: real code/file edits MUST still serialize behind a writer.
+        let code_writer = || vec![work(None, 0, "로그인 API 만들어줘")];
+        for code_edit in [
+            "로그인 API 만들어줘",
+            "버그 고쳐줘",
+            "config.rs 수정해줘",
+            "테스트 추가해줘",
+            "패키지 설치해줘",
+            "이메일 검증 로직 수정해줘",
+            "서버 설정 파일 config.toml 수정해줘",
+            "이미지 업로드 컴포넌트 만들어줘",
+            "계정 생성 API 만들어줘",
+        ] {
+            let said = Wording::new(code_edit);
+            assert!(
+                said.writes() || may_write(code_edit),
+                "code edit missed: {code_edit}"
+            );
+            if code_edit != "테스트 추가해줘" {
+                assert!(said.writes(), "code edit must set writes=true: {code_edit}");
+            }
+            assert_eq!(
+                rule(code_edit, code_writer()),
+                after(None),
+                "code edit must wait behind active writer: {code_edit}"
+            );
+        }
+
+        // (4) Code workspace bot: pure external actions spawn parallel with write_intent=false.
+        for external in [
+            WIFE_Q,
+            WIFE_NO_Q,
+            "오라클 서버 하나 만들어줘",
+            "gmail에서 메일 삭제해줘",
+            "구글 캘린더 일정 삭제해줘",
+            "영상 만들어줘",
+            "Create an Oracle cloud instance",
+        ] {
+            assert!(
+                !Wording::new(external).writes(),
+                "pure external action misclassified as local write: {external}"
+            );
+            let (_, _, write_intent) = spawned(rule(external, code_writer()));
+            assert!(
+                !write_intent,
+                "pure external action must have write_intent=false: {external}"
+            );
+        }
+
+        // (5) CliRouter returning writes=false must NOT be overridden to true for external actions.
+        let ext_req = request(WIFE_NO_Q, code_writer());
+        let parsed = parse_verdict(
+            "{\"route\":\"parallel\",\"title\":\"와이프 계정 서버 생성\",\"writes\":false}",
+            &ext_req,
         );
         let (_, _, write_intent) = spawned(parsed);
         assert!(!write_intent);
