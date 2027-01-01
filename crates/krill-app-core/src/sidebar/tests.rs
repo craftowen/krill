@@ -1483,7 +1483,10 @@ fn sidebar_reuses_uds_connection_and_hub_refcounts_sidebar_and_diff_watches() {
     assert_eq!(accepts_with_diff, 2);
 
     // 3. 왼쪽 사이드바를 접어 `set_visible(false)`를 보내도 새 UDS를 열지 않고,
-    // 오른쪽 diff 패널의 감시는 살아 있어 새 파일 추가가 diff에 감지되어야 한다.
+    // 오른쪽 diff 패널의 활성 감시는 유지되어 `since = 0` 요청이 재스캔 없이 즉시 캐시 스냅샷을 돌려줘야 한다.
+    // (`Unchanged { pending }`은 지연된 초기 FSEvents에서도 `pending: true`가 될 수 있어
+    // 활성 유지와 `was_hidden == true` 리셋을 구분하지 못한다. 구독자 참조 카운팅과 파일 변경 감지는
+    // `krilld::git::watch::tests`가 검증한다.)
     sidebar_sock.set_visible(false);
     sidebar_sock.settle();
     assert_eq!(
@@ -1491,11 +1494,24 @@ fn sidebar_reuses_uds_connection_and_hub_refcounts_sidebar_and_diff_watches() {
         2,
         "sidebar set_visible(false) must reuse existing UDS connection"
     );
-    assert_eq!(
-        diff_watch(true, generation),
-        krill_proto::git::GitWatchReply::Unchanged { pending: false },
-        "collapsing sidebar must not reset or force-recreate diff panel's active watch"
-    );
+    match diff_watch(true, 0) {
+        krill_proto::git::GitWatchReply::Changed {
+            generation: after_gen,
+            changes: after_changes,
+        } => {
+            assert!(
+                after_gen >= generation,
+                "active watch generation must not regress after collapsing sidebar (before={generation}, after={after_gen})"
+            );
+            assert_eq!(
+                after_changes, changes,
+                "collapsing sidebar must preserve diff panel's cached snapshot"
+            );
+        }
+        other => panic!(
+            "collapsing sidebar must not reset or force-recreate diff panel's active watch: {other:?}"
+        ),
+    }
     // 사이드바를 다시 열어 감시 요청으로 연결을 확실히 만든다. 빈 레지스트리의 스냅샷은 캐시에서
     // 돌아올 수 있으므로 poll_snapshot 자체가 새 연결을 열 것이라고 가정하면 실행 환경·TTL에 의존한다.
     sidebar_sock.set_visible(true);
