@@ -2369,6 +2369,21 @@ modelSelect.value = baseFamily;
 }
 });
 let pickedColor = "";
+let canOrchestrate = false;
+const orchWrap = el("label", undefined, "bots-row bot-orch-toggle-row");
+const orchMain = el("div", undefined, "bots-row-main");
+orchMain.append(
+el("strong", t("Orchestrator bot")),
+el("small", t("Allow delegating tasks to other bots and reading their chats."), "muted"),
+);
+const orchChk = el("input", undefined, "ios-switch");
+orchChk.type = "checkbox";
+orchChk.checked = false;
+orchChk.setAttribute("aria-label", t("Orchestrator bot"));
+orchChk.addEventListener("change", () => {
+canOrchestrate = Boolean(orchChk.checked);
+});
+orchWrap.append(orchMain, orchChk);
 const colorSwatches = ["", "#2563eb", "#7c3aed", "#059669", "#d97706", "#dc2626", "#db2777"];
 const colorRow = el("div", undefined, "bot-decision-options bot-color-swatches");
 const syncColorSwatches = () => {
@@ -2439,6 +2454,7 @@ description: descInput.value.trim(),
 ...(pickedEffort ? { effort: pickedEffort } : {}),
 ...(tplSelect.value ? { template_id: tplSelect.value } : {}),
 ...(projectSelect.value ? { workspace: projectSelect.value } : {}),
+...(canOrchestrate ? { can_orchestrate_bots: true } : {}),
 });
 if (typeof opts.onCreated === "function") {
 await opts.onCreated(createdRes?.bot || null, pickedHostId);
@@ -2480,6 +2496,7 @@ el("label", t("Emoji"), "sheet-field-label"),
 emojiInput,
 el("label", t("Avatar color"), "sheet-field-label"),
 colorRow,
+orchWrap,
 createBtn,
 );
 const quickRow = el("div", undefined, "bot-create-quick");
@@ -6106,6 +6123,40 @@ if (!target) return true;
 return !target.link_id && (!target.kind || target.kind === "home");
 },
 getBotItems: () => items,
+getBot: () => bot,
+getBots: () => allBots,
+onOpenTargetBot: (toBotId, targetSessionId) => {
+if (!toBotId) return;
+const tid = String(toBotId);
+const targetBot = allBots.find((b) => String(b?.id || "") === tid);
+if (!targetBot) {
+ctx.toast?.(t("Target bot not found"));
+return;
+}
+const rawSid = Number(targetSessionId);
+const hasValidSid = Number.isSafeInteger(rawSid) && rawSid > 0;
+const ownsSession = hasValidSid && allBotSessions.some(
+(s) => Number(s?.session_id) === rawSid && String(s?.bot_id || "") === tid,
+);
+if (tid === String(botId)) {
+if (ownsSession) {
+activeSessionId = rawSid;
+chatRefusal = null;
+const bucket = botsCacheBucket(ctx, activeHostId());
+bucket.activeSessions.set(botId, rawSid);
+saveBotsSeed(bucket);
+draw();
+load(true).catch(() => {});
+}
+return;
+}
+if (ownsSession) {
+const bucket = botsCacheBucket(ctx, activeHostId());
+bucket.activeSessions.set(tid, rawSid);
+saveBotsSeed(bucket);
+}
+openBotDetail(ctx, tid, activeHostId(), "chat");
+},
 askCards,
 onOpenBotItem: openFromChat,
 onRerouteBotItem: rerouteItem,
@@ -9691,6 +9742,41 @@ permChips.append(pChip);
 }
 permBlock.append(permChips);
 heroCard.append(permBlock);
+// 4. Orchestrator bot delegation toggle
+let orchestrateBusy = false;
+const orchRow = el("div", undefined, "bots-row");
+const orchMain = el("div", undefined, "bots-row-main");
+orchMain.append(
+el("strong", t("Orchestrator bot")),
+el("small", t("Allow delegating tasks to other bots and reading their chats."), "muted"),
+);
+const orchSw = makeSwitch(
+Boolean(bot.can_orchestrate_bots),
+t("Orchestrator bot"),
+async () => {
+if (orchestrateBusy || !ready()) return;
+orchestrateBusy = true;
+orchSw.disabled = true;
+try {
+const nextOrch = !bot.can_orchestrate_bots;
+if (nextOrch === Boolean(bot.can_orchestrate_bots)) return;
+const res = await ctx.rpc({ action: "bots.update", bot_id: botId, can_orchestrate_bots: nextOrch });
+if (res?.bot) bot = res.bot;
+ctx.toast?.(t("Orchestrator permission updated"));
+await refreshHost(ctx, null).catch(() => {});
+await load(true);
+} finally {
+orchestrateBusy = false;
+if (!ctx.signal.aborted) {
+orchSw.disabled = !ready();
+if (panelOpen) renderBotPanel();
+}
+}
+},
+!ready() || orchestrateBusy,
+);
+orchRow.append(orchMain, orchSw);
+heroCard.append(orchRow);
 cfgSec.append(heroCard);
 // Profile & Linked project 1-line rows
 const metaGroup = el("div", undefined, "inset-group");

@@ -821,15 +821,59 @@ impl View {
                 }))
         })
         .collect();
-        Self::settings_screen("bot-settings-permissions-page").child(Self::render_inset_group(
-            None,
-            None,
-            rows,
-            Some(text::SV_PERMISSIONS_FOOT.get().into()),
-            false,
+        let orchestrate_bot_id = bot.id.clone();
+        let orchestrate_on = bot.can_orchestrate_bots;
+        let view = cx.weak_entity();
+        let orchestrate_row = Row::new(
+            "bot-settings-orchestrate-bots",
+            Some(ui::icons::BOT_SVG),
+            text::SV_ORCHESTRATE_BOTS.get(),
+        )
+        .detail(text::SV_ORCHESTRATE_BOTS_DESC.get())
+        .wrap_detail()
+        .end(row_switch(
             p,
-            cx,
-        ))
+            "bot-settings-orchestrate-bots-switch",
+            text::SV_ORCHESTRATE_BOTS.get(),
+            orchestrate_on,
+            false,
+            move |checked, _, cx| {
+                let bot_id = orchestrate_bot_id.clone();
+                view.update(cx, |this, cx| {
+                    if let Some(params) = this
+                        .bots
+                        .iter()
+                        .find(|b| b.id == bot_id && b.can_orchestrate_bots != checked)
+                        .map(|current| UpdateBotParams {
+                            can_orchestrate_bots: Some(checked),
+                            ..patch(current)
+                        })
+                    {
+                        this.patch_bot(params, cx);
+                    }
+                })
+                .ok();
+            },
+        ));
+        Self::settings_screen("bot-settings-permissions-page")
+            .child(Self::render_inset_group(
+                None,
+                None,
+                rows,
+                Some(text::SV_PERMISSIONS_FOOT.get().into()),
+                false,
+                p,
+                cx,
+            ))
+            .child(Self::render_inset_group(
+                None,
+                None,
+                vec![orchestrate_row],
+                Some(text::SV_ORCHESTRATE_BOTS_FOOT.get().into()),
+                false,
+                p,
+                cx,
+            ))
     }
 
     /// The bot's folder: its custom workspace, else its home under the bots folder.

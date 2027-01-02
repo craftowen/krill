@@ -60,6 +60,7 @@ pub(crate) enum AutocompleteSource {
     Command,
     Skill,
     File,
+    Bot { paused: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -477,6 +478,67 @@ pub(super) fn scan_workspace_files(cwd: &Path, query: &str) -> Vec<AutocompleteC
             detail: String::new(),
             source: AutocompleteSource::File,
         })
+        .collect()
+}
+
+/// Builds `@botname` mention candidates for an orchestrator bot chat, excluding `self_bot_id`.
+/// Matches case-insensitively on `name` or `slug`, ranking exact/prefix hits ahead of substrings
+/// and active bots ahead of paused bots within the same rank.
+pub(super) fn build_bot_mention_candidates(
+    query: &str,
+    self_bot_id: Option<&krill_proto::bots::BotId>,
+    bots: &[krill_bots_ui::bots::SidebarBot],
+) -> Vec<AutocompleteCandidate> {
+    let query_clean = strip_control_chars(query);
+    if query_clean.contains("..") {
+        return Vec::new();
+    }
+    let q = krill_app_core::jump::normalize_search_str(&query_clean);
+    let paused_word = krill_app_core::i18n::catalog::chat::AUTOCOMPLETE_PAUSED_BADGE.get();
+    let mut ranked: Vec<(u8, u8, String, AutocompleteCandidate)> = Vec::new();
+    for bot in bots {
+        if self_bot_id.is_some_and(|me| me == &bot.id) {
+            continue;
+        }
+        let name_norm = krill_app_core::jump::normalize_search_str(&bot.name);
+        let slug_norm = krill_app_core::jump::normalize_search_str(&bot.slug);
+        let rank = if q.is_empty() || name_norm == q || slug_norm == q {
+            0
+        } else if name_norm.starts_with(&q) || slug_norm.starts_with(&q) {
+            1
+        } else if name_norm.contains(&q) || slug_norm.contains(&q) {
+            2
+        } else {
+            continue;
+        };
+        let detail = if bot.paused {
+            format!("@{} · {paused_word}", bot.slug)
+        } else {
+            format!("@{}", bot.slug)
+        };
+        let clean_name = strip_control_chars(&bot.name);
+        let insert_name = if clean_name.is_empty() {
+            bot.slug.clone()
+        } else {
+            clean_name
+        };
+        ranked.push((
+            rank,
+            u8::from(bot.paused),
+            name_norm,
+            AutocompleteCandidate {
+                label: bot.name.clone(),
+                detail,
+                insert_text: format!("@{insert_name} "),
+                source: AutocompleteSource::Bot { paused: bot.paused },
+            },
+        ));
+    }
+    ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    ranked
+        .into_iter()
+        .take(MAX_AUTOCOMPLETE_ITEMS)
+        .map(|(_, _, _, cand)| cand)
         .collect()
 }
 
@@ -1299,7 +1361,7 @@ pub(super) fn scan_slash_catalog_with_context(
                 AutocompleteSource::Builtin => 0,
                 AutocompleteSource::Command => 1,
                 AutocompleteSource::Skill => 2,
-                AutocompleteSource::File => 3,
+                AutocompleteSource::File | AutocompleteSource::Bot { .. } => 3,
             }
         } else if key_lower == query_lower
             || cmd_trim_lower == query_lower
@@ -1333,7 +1395,9 @@ pub(super) fn scan_slash_catalog_with_context(
 
 fn format_slash_command(family: &str, slug: &str, source: AutocompleteSource) -> String {
     match source {
-        AutocompleteSource::Builtin | AutocompleteSource::File => format!("/{slug}"),
+        AutocompleteSource::Builtin | AutocompleteSource::File | AutocompleteSource::Bot { .. } => {
+            format!("/{slug}")
+        }
         AutocompleteSource::Command => match family {
             "codex" => format!("/prompts:{slug}"),
             _ => format!("/{slug}"),
@@ -1594,7 +1658,7 @@ fn filter_and_rank_slash_entries(
                     AutocompleteSource::Builtin => 0,
                     AutocompleteSource::Command => 1,
                     AutocompleteSource::Skill => 2,
-                    AutocompleteSource::File => 3,
+                    AutocompleteSource::File | AutocompleteSource::Bot { .. } => 3,
                 }
             } else if slug_norm == query_norm || label_norm == query_norm {
                 0
@@ -2539,5 +2603,45 @@ mod tests {
         }
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn bot_mention_candidates_filter_exclude_self_and_rank_active_first() {
+        let mk = |id: &str, name: &str, slug: &str, paused: bool| {
+            let mut cfg = krill_proto::bots::BotConfig::new(
+                krill_proto::bots::BotId::new(id).unwrap(),
+                name,
+                "claude",
+                1,
+            )
+            .unwrap();
+            cfg.slug = krill_proto::bots::BotSlug::new(slug).unwrap();
+            cfg.paused = paused;
+            cfg.can_orchestrate_bots = id == "b-orch";
+            krill_bots_ui::bots::rpc::sidebar_snapshot(&[cfg], &[], &[], &[])
+                .bots
+                .remove(0)
+        };
+        let orch = mk("b-orch", "Orchestrator", "orch", false);
+        let alpha_paused = mk("b-a-p", "Alpha Archive", "alpha-archive", true);
+        let alpha_live = mk("b-a", "Alpha", "alpha", false);
+        let beta = mk("b-b", "Beta Helper", "dev-beta", false);
+        let bots = vec![orch.clone(), alpha_paused, alpha_live, beta];
+
+        let all = build_bot_mention_candidates("", Some(&orch.id), &bots);
+        assert_eq!(all.len(), 3, "self must be excluded: {all:?}");
+        assert!(all.iter().all(|c| c.label != "Orchestrator"));
+        assert_eq!(all[0].label, "Alpha");
+        assert_eq!(all[0].insert_text, "@Alpha ");
+        assert_eq!(all[0].source, AutocompleteSource::Bot { paused: false });
+        assert_eq!(all[2].label, "Alpha Archive");
+        assert_eq!(all[2].source, AutocompleteSource::Bot { paused: true });
+
+        let by_slug = build_bot_mention_candidates("dev-b", Some(&orch.id), &bots);
+        assert_eq!(by_slug.len(), 1);
+        assert_eq!(by_slug[0].label, "Beta Helper");
+        assert_eq!(by_slug[0].insert_text, "@Beta Helper ");
+
+        assert!(build_bot_mention_candidates("../x", Some(&orch.id), &bots).is_empty());
     }
 }

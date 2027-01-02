@@ -229,6 +229,8 @@ function fixture(options = {}) {
     isHomeSession: options.isHomeSession,
     parallelTurnsEnabled: options.parallelTurnsEnabled,
     getBotItems: options.getBotItems,
+    getBot: options.getBot,
+    getBots: options.getBots,
     askCards: options.askCards,
     onOpenBotItem: options.onOpenBotItem,
     onRerouteBotItem: options.onRerouteBotItem,
@@ -4980,6 +4982,7 @@ async function main() {
   await botChatCards();
   await botParallelSends();
   await botWorkRows();
+  await delegationAndMentionRegressions();
   await chatStorageHydrateAndDeltaSync();
   await chatCacheSafetyRegressions();
 }
@@ -13881,6 +13884,222 @@ async function botWorkRows() {
   assert.equal(opened.at(-1), "i5");
   old.dispose();
   console.log("PASS bot work rows: owner bubbles, status and answer cards, merge and split on the right rows only");
+}
+async function delegationAndMentionRegressions() {
+  // 1. Missing/failing delegation ID backs off without infinite RPC loops; active polls every 3s;
+  //    terminal stops polling; new incoming delegation row resets cooldown.
+  {
+    let now = 1_700_000_000_000;
+    class FakeClock extends Date {
+      constructor(...a) {
+        if (a.length) super(...a);
+        else super(now);
+      }
+      static now() {
+        return now;
+      }
+    }
+    let listCalls = 0;
+    let getCalls = 0;
+    let failGet = true;
+    let delegationStatus = "running";
+    let listReturnsRecord = false;
+    const f = fixture({
+      botSession: true,
+      botId: "b-orch",
+      getBot: () => ({ id: "b-orch", name: "Orch", can_orchestrate_bots: true }),
+      getBots: () => [
+        { id: "b-orch", name: "Orch", can_orchestrate_bots: true },
+        { id: "b-qa", name: "QABot" },
+      ],
+      Date: FakeClock,
+      capabilities: { chat_tail: true, chat_composer: true, bots_workroom: true },
+      handler: async (req) => {
+        if (req.action === "chat_poll") {
+          return {
+            generation: "g-del",
+            agent: "claude",
+            bound: true,
+            page_start: 0,
+            next_offset: 1,
+            items: [
+              {
+                id: "d1-created",
+                kind: "assistant",
+                tool_name: "krill:delegation:created",
+                tool_id: "del-1",
+                title: "Check build",
+                text: "Delegation created: QABot",
+              },
+            ],
+          };
+        }
+        if (req.action === "bots.delegations.list") {
+          listCalls++;
+          if (!listReturnsRecord) return { delegations: [] };
+          return {
+            delegations: [
+              {
+                delegation_id: "del-1",
+                to_bot_id: "b-qa",
+                title: "Check build",
+                status: delegationStatus,
+                updated_at_ms: now,
+              },
+            ],
+          };
+        }
+        if (req.action === "bots.delegation.get") {
+          getCalls++;
+          if (failGet) throw Error("not found");
+          return {
+            delegation: {
+              delegation_id: "del-1",
+              to_bot_id: "b-qa",
+              title: "Check build",
+              status: delegationStatus,
+              updated_at_ms: now,
+            },
+          };
+        }
+        return {};
+      },
+    });
+    const runDueTimers = () => {
+      for (const [tid, fn] of [...f.timers.entries()]) {
+        if (fn.ms >= 3000) {
+          f.timers.delete(tid);
+          fn();
+        }
+      }
+    };
+    await flush();
+    assert.equal(listCalls, 1, "initial render fetches delegations list once");
+    assert.equal(getCalls, 1, "missing delegation falls back to get once");
+
+    // Repeated re-render within backoff window must NOT loop RPCs.
+    f.update();
+    await flush();
+    now += 2000;
+    runDueTimers();
+    await flush();
+    assert.equal(listCalls, 1, "missing ID must not re-loop list RPC within backoff");
+    assert.equal(getCalls, 1, "failed get must back off instead of retrying every render");
+
+    // Push of a new krill:delegation:* row resets cooldown immediately and reads the active record.
+    failGet = false;
+    listReturnsRecord = true;
+    f.M.chat.onPush({
+      push: "chat_delta",
+      session: 7,
+      data: {
+        generation: "g-del",
+        bound: true,
+        page_start: 1,
+        next_offset: 2,
+        items: [
+          {
+            id: "d1-update",
+            kind: "assistant",
+            tool_name: "krill:delegation:running",
+            tool_id: "del-1",
+            title: "Check build",
+            text: "Delegation running: QABot",
+          },
+        ],
+      },
+    });
+    await flush();
+    assert.equal(listCalls, 2, "new delegation row resets list cooldown");
+
+    // Active delegation refreshes after 3s timer and becomes terminal -> stops polling.
+    delegationStatus = "completed";
+    now += 3100;
+    runDueTimers();
+    await flush();
+    const listAfterComplete = listCalls;
+    const getAfterComplete = getCalls;
+    assert(listAfterComplete >= 3, "active delegation refreshes after 3s TTL");
+
+    now += 60000;
+    runDueTimers();
+    await flush();
+    assert.equal(listCalls, listAfterComplete, "completed delegation stops list polling");
+    assert.equal(getCalls, getAfterComplete, "completed delegation stops get polling");
+    f.dispose();
+  }
+
+  // 2. Mention picker preserves choiceIndex across 150ms file results & avoids flicker on unsupported hosts.
+  {
+    const fileDeferred = deferred();
+    const f = fixture({
+      botSession: true,
+      botId: "b-orch",
+      getBot: () => ({ id: "b-orch", name: "Orch", can_orchestrate_bots: true }),
+      getBots: () => [
+        { id: "b-orch", name: "Orch", can_orchestrate_bots: true },
+        { id: "b-alpha", name: "Alpha", slug: "alpha" },
+        { id: "b-beta", name: "Beta", slug: "beta" },
+      ],
+      capabilities: { chat_tail: true, chat_composer: true, mention_files: true },
+      handler: async (req) => {
+        if (req.action === "chat_poll") {
+          return { generation: "g-m", agent: "claude", bound: true, page_start: 0, next_offset: 0, items: [] };
+        }
+        if (req.action === "mention_files") return fileDeferred.promise;
+        return {};
+      },
+    });
+    await flush();
+    const input = f.find("chat-input");
+    input.value = "@";
+    input.selectionStart = 1;
+    input.selectionEnd = 1;
+    input.dispatchEvent(new Event("input"));
+    await flush();
+    // Move selection from Alpha (index 0) to Beta (index 1) before 150ms file load resolves.
+    input.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key: "ArrowDown" }));
+    const beforeId = input.attrs["aria-activedescendant"] || "";
+    assert(beforeId.endsWith("-1"), `expected index 1 selected before file load, got ${beforeId}`);
+    for (const [tid, fn] of [...f.timers.entries()]) {
+      if (fn.ms === 150) {
+        f.timers.delete(tid);
+        fn();
+      }
+    }
+    fileDeferred.resolve({ items: [{ path: "src/main.rs" }] });
+    await flush();
+    const afterId = input.attrs["aria-activedescendant"] || "";
+    assert(afterId.endsWith("-1"), `expected Beta selection preserved after file load, got ${afterId}`);
+    f.dispose();
+
+    // Unsupported host with 0 bot hits must show No matches immediately without 150ms Searching timer.
+    const fNoCap = fixture({
+      botSession: true,
+      botId: "b-orch",
+      getBot: () => ({ id: "b-orch", name: "Orch", can_orchestrate_bots: true }),
+      getBots: () => [
+        { id: "b-orch", name: "Orch", can_orchestrate_bots: true },
+        { id: "b-alpha", name: "Alpha", slug: "alpha" },
+      ],
+      capabilities: { chat_tail: true, chat_composer: true, mention_files: false },
+      handler: async (req) =>
+        req.action === "chat_poll"
+          ? { generation: "g-m2", agent: "claude", bound: true, page_start: 0, next_offset: 0, items: [] }
+          : {},
+    });
+    await flush();
+    const inp2 = fNoCap.find("chat-input");
+    inp2.value = "@zzzz_missing";
+    inp2.selectionStart = inp2.value.length;
+    inp2.selectionEnd = inp2.value.length;
+    inp2.dispatchEvent(new Event("input"));
+    const has150 = [...fNoCap.timers.values()].some((fn) => fn.ms === 150);
+    assert.equal(has150, false, "unsupported host must not schedule 150ms mention_files flicker timer");
+    assert(fNoCap.find("chat-composer-suggestions").textContent.includes("No matches"), "unsupported host shows No matches immediately");
+    fNoCap.dispose();
+  }
+  console.log("PASS delegationAndMentionRegressions: backoff, active refresh, terminal stop, push reset, choiceIndex preservation, no unsupported flicker");
 }
 async function chatStorageHydrateAndDeltaSync() {
   const rpcCalls = [];

@@ -395,6 +395,34 @@ impl DisplayFeed {
                 },
             );
         }
+        // Collapse repeated `krill:delegation:*` rows sharing the same `delegation_id` (`tool_id`)
+        // before inserting time dividers so dropped transitions never leave orphaned dividers.
+        let mut latest_delegation: HashMap<String, usize> = HashMap::new();
+        for (idx, row) in rows.iter().enumerate() {
+            if let DisplayRow::Item { item, .. } = row
+                && super::bot_rows::is_delegation_row(item)
+                && !item.tool_id.trim().is_empty()
+            {
+                latest_delegation.insert(item.tool_id.clone(), idx);
+            }
+        }
+        let rows: Vec<DisplayRow> = if latest_delegation.is_empty() {
+            rows
+        } else {
+            rows.into_iter()
+                .enumerate()
+                .filter(|(idx, row)| match row {
+                    DisplayRow::Item { item, .. }
+                        if super::bot_rows::is_delegation_row(item)
+                            && !item.tool_id.trim().is_empty() =>
+                    {
+                        latest_delegation.get(&item.tool_id).copied() == Some(*idx)
+                    }
+                    _ => true,
+                })
+                .map(|(_, row)| row)
+                .collect()
+        };
         let (rows, said_until) = super::feed_marks::insert_time_dividers(
             rows,
             &super::feed_marks::Said {
@@ -414,7 +442,7 @@ impl DisplayFeed {
                         let words = super::selection_quote::typed_words(&item.text);
                         user_turns.push((turn_num, row_ix, format_user_turn_preview(words)));
                     }
-                    ChatItemKind::Assistant => {
+                    ChatItemKind::Assistant if !super::bot_rows::is_delegation_row(item) => {
                         latest_assistant_abs_idx = Some(*abs_idx);
                     }
                     ChatItemKind::Question
@@ -3253,12 +3281,17 @@ fn is_turn_boundary(kind: ChatItemKind) -> bool {
 
 fn is_pure_quiet_assistant(item: &ChatItem) -> bool {
     !is_divider_item(item)
+        && !super::bot_rows::is_delegation_row(item)
         && item.kind == ChatItemKind::Assistant
         && krill_proto::bots::strip_quiet_marker(&item.text) == Some("")
 }
 
 pub(super) fn is_foldable_preamble(item: &ChatItem) -> bool {
-    if item.kind != ChatItemKind::Assistant || item.is_error || is_divider_item(item) {
+    if item.kind != ChatItemKind::Assistant
+        || item.is_error
+        || is_divider_item(item)
+        || super::bot_rows::is_delegation_row(item)
+    {
         return false;
     }
     let text = krill_proto::bots::strip_quiet_marker(&item.text).unwrap_or(&item.text);
@@ -3274,7 +3307,11 @@ pub(super) fn compute_foldable_notes(items: &[Arc<ChatItem>]) -> Vec<bool> {
     let mut foldable = vec![false; items.len()];
     let mut seen_tool_ahead = false;
     for (idx, item) in items.iter().enumerate().rev() {
-        if is_turn_boundary(item.kind) || is_divider_item(item) || is_task_row(item) {
+        if is_turn_boundary(item.kind)
+            || is_divider_item(item)
+            || is_task_row(item)
+            || super::bot_rows::is_delegation_row(item)
+        {
             seen_tool_ahead = false;
             continue;
         }
@@ -3998,5 +4035,138 @@ mod preview_and_spacing_tests {
             let spoken = spoken_item(&item).expect("onboarding item must stay visible");
             assert_eq!(spoken.text, purpose);
         }
+    }
+
+    #[test]
+    fn delegation_rows_collapse_to_latest_transition_and_do_not_advance_latest_assistant() {
+        let mk = |tool_name: &str, tool_id: &str, text: &str, is_error: bool| {
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                tool_name: tool_name.to_owned(),
+                tool_id: tool_id.to_owned(),
+                title: "Audit repo".to_owned(),
+                text: text.to_owned(),
+                is_error,
+                ..Default::default()
+            })
+        };
+        let items = vec![
+            Arc::new(ChatItem {
+                kind: ChatItemKind::User,
+                text: "Please delegate".to_owned(),
+                ..Default::default()
+            }),
+            mk(
+                "krill:delegation:created",
+                "del-1",
+                "Delegation created: QABot",
+                false,
+            ),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "Real reply".to_owned(),
+                ..Default::default()
+            }),
+            mk(
+                "krill:delegation:completed",
+                "del-1",
+                "Delegation completed (QABot): passed",
+                false,
+            ),
+            mk(
+                "krill:delegation:created",
+                "del-2",
+                "Delegation created: DocsBot",
+                false,
+            ),
+        ];
+
+        let feed = DisplayFeed::project(0, &items);
+        let del_rows: Vec<(usize, String, String)> = feed
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                DisplayRow::Item { abs_idx, item }
+                    if super::super::bot_rows::is_delegation_row(item) =>
+                {
+                    Some((*abs_idx, item.tool_id.clone(), item.tool_name.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            del_rows,
+            vec![
+                (
+                    3,
+                    "del-1".to_owned(),
+                    "krill:delegation:completed".to_owned()
+                ),
+                (4, "del-2".to_owned(), "krill:delegation:created".to_owned()),
+            ]
+        );
+        assert_eq!(
+            feed.latest_assistant_abs_idx(),
+            Some(2),
+            "delegation cards must not overwrite latest assistant reply index"
+        );
+    }
+
+    #[test]
+    fn collapsed_delegation_row_does_not_leave_orphaned_time_divider() {
+        let items = vec![
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "Earlier reply".to_owned(),
+                at: "2026-12-03T10:00:00Z".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                tool_name: "krill:delegation:created".to_owned(),
+                tool_id: "del-gap".to_owned(),
+                title: "Gap task".to_owned(),
+                text: "Delegation created: QABot".to_owned(),
+                at: "2026-12-03T12:00:00Z".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                tool_name: "krill:delegation:completed".to_owned(),
+                tool_id: "del-gap".to_owned(),
+                title: "Gap task".to_owned(),
+                text: "Delegation completed (QABot): done".to_owned(),
+                at: "2026-12-03T12:05:00Z".into(),
+                ..Default::default()
+            }),
+        ];
+
+        let feed = DisplayFeed::project(0, &items);
+        let dividers: Vec<(usize, u64)> = feed
+            .rows()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| match row {
+                DisplayRow::TimeDivider { at_ms, .. } => Some((idx, *at_ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dividers.len(),
+            1,
+            "expected a single divider right before the kept completed delegation row"
+        );
+        let (div_idx, div_at_ms) = dividers[0];
+        let kept_idx = div_idx + 1;
+        assert!(matches!(
+            feed.rows().get(kept_idx),
+            Some(DisplayRow::Item { abs_idx: 2, item })
+                if item.tool_name == "krill:delegation:completed"
+        ));
+        assert_eq!(
+            div_at_ms,
+            item_epoch_ms(&items[2]).unwrap(),
+            "time divider must align with the kept row, not the dropped transition"
+        );
     }
 }

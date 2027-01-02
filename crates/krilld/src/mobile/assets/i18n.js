@@ -1437,6 +1437,18 @@ update: "업데이트",
 "Enable {0}": "{0} 켜기",
 "Pause {0}": "{0} 끄기",
 "Permission updated": "실행 권한을 변경했습니다",
+"Orchestrator bot": "총괄 봇",
+"Allow delegating tasks to other bots and reading their chats.": "다른 봇에게 작업을 위임하고 대화를 조회할 수 있게 합니다.",
+"Orchestrator permission updated": "총괄 봇 권한을 변경했습니다",
+"Bot mentions": "봇 멘션",
+"Bot": "봇",
+"Delegation": "위임",
+"Delegated to {0}": "{0}에게 위임",
+"Another bot": "다른 봇",
+"Delegation running": "진행 중",
+"Delegation failed": "실패",
+"Open target bot": "대상 봇 열기",
+"Target bot not found": "대상 봇을 찾을 수 없습니다",
 };
 function detectLanguage() {
 const nav = globalThis.navigator;

@@ -84,6 +84,10 @@ pub fn unique_name(base: &str, taken: &[String]) -> String {
         .unwrap_or_else(|| base.to_owned())
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "NewBot dialog tracks independent UI flags including can_orchestrate_bots"
+)]
 pub struct NewBot {
     focus: FocusHandle,
     setup: BotAgentSetup,
@@ -101,6 +105,7 @@ pub struct NewBot {
     prefilled_identity: Option<String>,
     origin: Option<String>,
     skills: Vec<&'static str>,
+    can_orchestrate_bots: bool,
     open_chip: Option<TemplateChip>,
     nudge: Option<BotImportNudgeInfo>,
     nudge_dismissed: bool,
@@ -300,6 +305,7 @@ impl NewBot {
             prefilled_identity,
             origin,
             skills,
+            can_orchestrate_bots: false,
             open_chip: None,
             nudge: None,
             nudge_dismissed,
@@ -795,13 +801,13 @@ impl NewBot {
                 workspace: self.selected_workspace(),
                 template_id: template.map(|t| t.id.to_owned()),
                 initial_soul,
-                can_orchestrate_bots: None,
+                can_orchestrate_bots: Some(self.can_orchestrate_bots),
             },
             slug,
             avatar_color,
             skills: self.skills.iter().map(|s| (*s).to_owned()).collect(),
             events: Vec::new(),
-            can_orchestrate_bots: None,
+            can_orchestrate_bots: Some(self.can_orchestrate_bots),
         }
     }
 
@@ -1487,6 +1493,81 @@ impl NewBot {
         )
     }
 
+    fn render_orchestrate_toggle(
+        &self,
+        p: &ui::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let view = cx.weak_entity();
+        div()
+            .id("new-bot-orchestrate-row")
+            .debug_selector(|| "new-bot-orchestrate-row".into())
+            .w_full()
+            .min_w_0()
+            .rounded(ui::RADIUS_MD)
+            .border_1()
+            .border_color(p.border)
+            .bg(p.card)
+            .px_3()
+            .py_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(ui::icons::svg_icon(
+                                ui::icons::BOT_SVG,
+                                ui::ICON_SM,
+                                p.muted_foreground,
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(ui::TEXT_SM)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.foreground)
+                                    .child(text::SV_ORCHESTRATE_BOTS.get()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui::TEXT_XS)
+                            .text_color(p.muted_foreground)
+                            .child(text::SV_ORCHESTRATE_BOTS_DESC.get()),
+                    ),
+            )
+            .child(
+                div().flex_none().child(
+                    ui::switch(
+                        p,
+                        "new-bot-orchestrate-switch",
+                        self.can_orchestrate_bots,
+                        false,
+                        move |checked, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.can_orchestrate_bots = checked;
+                                cx.notify();
+                            })
+                            .ok();
+                        },
+                    )
+                    .aria_label(text::SV_ORCHESTRATE_BOTS.get()),
+                ),
+            )
+    }
+
     fn render_footer(&self, p: &ui::Palette, cx: &mut Context<Self>) -> gpui::Div {
         let show_templates = self.form_is_empty(cx);
         let chord = if cfg!(target_os = "macos") {
@@ -1775,6 +1856,7 @@ impl Render for NewBot {
             )
             .child(runs_on)
             .children(self.render_project_picker(p, cx))
+            .child(self.render_orchestrate_toggle(p, cx))
             .when_some(self.template, |d, tpl| {
                 d.children(self.render_takes_over(p))
                     .child(self.render_template_parts(tpl, p, cx))

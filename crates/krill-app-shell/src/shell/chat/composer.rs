@@ -1202,9 +1202,30 @@ impl Shell {
                 .trigger
                 .as_ref()
                 .map_or(super::catalog::AutocompleteKind::File, |t| t.kind);
-            let heading = match kind {
-                super::catalog::AutocompleteKind::File => ctext::AUTOCOMPLETE_FILES.get(),
-                super::catalog::AutocompleteKind::Slash => ctext::AUTOCOMPLETE_COMMANDS.get(),
+            let has_bots = items
+                .iter()
+                .any(|item| matches!(item.source, super::catalog::AutocompleteSource::Bot { .. }));
+            let has_files = items
+                .iter()
+                .any(|item| matches!(item.source, super::catalog::AutocompleteSource::File));
+            let heading: SharedString = match kind {
+                super::catalog::AutocompleteKind::File => {
+                    if has_bots && has_files {
+                        format!(
+                            "{} · {}",
+                            ctext::AUTOCOMPLETE_BOTS.get(),
+                            ctext::AUTOCOMPLETE_FILES.get()
+                        )
+                        .into()
+                    } else if has_bots {
+                        ctext::AUTOCOMPLETE_BOTS.get().into()
+                    } else {
+                        ctext::AUTOCOMPLETE_FILES.get().into()
+                    }
+                }
+                super::catalog::AutocompleteKind::Slash => {
+                    ctext::AUTOCOMPLETE_COMMANDS.get().into()
+                }
             };
             let close_key = key.clone();
             let mut list_box = div()
@@ -1230,16 +1251,25 @@ impl Shell {
                     | super::catalog::AutocompleteSource::Command => {
                         gpui_kit_assets::IconName::Terminal
                     }
+                    super::catalog::AutocompleteSource::Bot { .. } => {
+                        gpui_kit_assets::IconName::Bot
+                    }
                 };
-                let badge = match item.source {
+                let (badge, badge_warning) = match item.source {
                     super::catalog::AutocompleteSource::Skill => {
-                        Some(ctext::AUTOCOMPLETE_SKILL_BADGE.get())
+                        (Some(ctext::AUTOCOMPLETE_SKILL_BADGE.get()), false)
                     }
                     super::catalog::AutocompleteSource::Command => {
-                        Some(ctext::AUTOCOMPLETE_CMD_BADGE.get())
+                        (Some(ctext::AUTOCOMPLETE_CMD_BADGE.get()), false)
+                    }
+                    super::catalog::AutocompleteSource::Bot { paused: true } => {
+                        (Some(ctext::AUTOCOMPLETE_PAUSED_BADGE.get()), true)
+                    }
+                    super::catalog::AutocompleteSource::Bot { paused: false } => {
+                        (Some(ctext::AUTOCOMPLETE_BOT_BADGE.get()), false)
                     }
                     super::catalog::AutocompleteSource::Builtin
-                    | super::catalog::AutocompleteSource::File => None,
+                    | super::catalog::AutocompleteSource::File => (None, false),
                 };
                 let mut row = popup_row(
                     palette,
@@ -1289,11 +1319,19 @@ impl Shell {
                         div()
                             .flex_none()
                             .rounded(ui::RADIUS_SM)
-                            .bg(palette.muted)
+                            .bg(if badge_warning {
+                                palette.warning.opacity(0.16)
+                            } else {
+                                palette.muted
+                            })
                             .px_1p5()
                             .py_0p5()
                             .text_size(ui::TEXT_XS)
-                            .text_color(palette.muted_foreground)
+                            .text_color(if badge_warning {
+                                palette.warning
+                            } else {
+                                palette.muted_foreground
+                            })
                             .child(badge_text)
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {

@@ -453,6 +453,9 @@ fn apply_update_bot_params(bot: &mut BotConfig, params: &UpdateBotParams) {
     if let Some(mcp_tools) = &params.mcp_tools {
         bot.mcp_tools.clone_from(mcp_tools);
     }
+    if let Some(can_orchestrate_bots) = params.can_orchestrate_bots {
+        bot.can_orchestrate_bots = can_orchestrate_bots;
+    }
 }
 
 impl PendingPatch {
@@ -2822,5 +2825,49 @@ mod tests {
             assert!(v.settings.extras_queue.is_empty());
             assert!(v.settings.patch_queue.is_empty());
         });
+    }
+
+    #[test]
+    fn apply_update_bot_params_updates_can_orchestrate_bots_and_sidebar_carries_it() {
+        let mut bot = BotConfig::new(
+            BotId::new("orch-1").unwrap(),
+            "Lead",
+            "claude",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert!(!bot.can_orchestrate_bots);
+
+        let unchanged = patch(&bot);
+        apply_update_bot_params(&mut bot, &unchanged);
+        assert!(!bot.can_orchestrate_bots);
+
+        let enable = UpdateBotParams {
+            can_orchestrate_bots: Some(true),
+            ..patch(&bot)
+        };
+        apply_update_bot_params(&mut bot, &enable);
+        assert!(bot.can_orchestrate_bots);
+
+        let snap = super::super::rpc::sidebar_snapshot(&[bot.clone()], &[], &[], &[]);
+        assert!(snap.bots[0].can_orchestrate_bots);
+
+        let unrelated = UpdateBotParams {
+            paused: Some(true),
+            ..patch(&bot)
+        };
+        apply_update_bot_params(&mut bot, &unrelated);
+        assert!(bot.paused);
+        assert!(
+            bot.can_orchestrate_bots,
+            "unrelated patch must preserve can_orchestrate_bots"
+        );
+
+        let disable = UpdateBotParams {
+            can_orchestrate_bots: Some(false),
+            ..patch(&bot)
+        };
+        apply_update_bot_params(&mut bot, &disable);
+        assert!(!bot.can_orchestrate_bots);
     }
 }
