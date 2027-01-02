@@ -2798,6 +2798,7 @@ const groupJumpBtn = button(
 t("Jump to bottom"),
 () => {
 groupJumpUnread = false;
+groupFollowPaused = false;
 delete groupJumpBtn.dataset.unread;
 groupJumpBtn.hidden = true;
 setGroupMsgScrollTop(groupMsgBox.scrollHeight);
@@ -2810,6 +2811,11 @@ groupFeedWrap.append(groupMsgBox, groupJumpBtn);
 const groupMsgNodes = new Map();
 let optimisticGroupMsg = null;
 let lastGroupMsgTop = 0;
+let groupUserTouching = false;
+let groupFollowPaused = false;
+let programmaticGroupScroll = false;
+let programmaticGroupScrollTarget = null;
+let programmaticGroupScrollUntil = 0;
 let groupMsgTouchX = null, groupMsgTouchY = null, groupMsgTouchHistory = false, groupMsgWheelAt = -Infinity;
 function isGroupNearBottom() {
 return (groupMsgBox.scrollHeight || 0) - (groupMsgBox.scrollTop || 0) - (groupMsgBox.clientHeight || 0) <= 48;
@@ -2826,9 +2832,24 @@ groupJumpBtn.dataset.unread = "true";
 groupJumpBtn.hidden = !scrolledUp;
 }
 function setGroupMsgScrollTop(next) {
+if (!Number.isFinite(next)) return;
+const prev = groupMsgBox.scrollTop || 0;
+programmaticGroupScroll = true;
+try {
 groupMsgBox.scrollTop = next;
-lastGroupMsgTop = groupMsgBox.scrollTop || 0;
+const applied = groupMsgBox.scrollTop || 0;
+lastGroupMsgTop = applied;
+if (Math.abs(applied - prev) > 0.01) {
+programmaticGroupScrollTarget = applied;
+programmaticGroupScrollUntil = Date.now() + 120;
+}
+} finally {
+programmaticGroupScroll = false;
+}
 syncGroupJumpBtn();
+}
+function groupEarlierThreshold() {
+return Math.max(300, Math.round((groupMsgBox.clientHeight || 0) * 0.8));
 }
 function triggerGroupEarlier() {
 if (!ready() || !activeGroupId || !groupView?.has_earlier || loadingEarlierGroup) return;
@@ -2836,12 +2857,32 @@ loadEarlierGroupMessages().catch(() => {});
 }
 groupMsgBox.addEventListener("scroll", () => {
 const top = groupMsgBox.scrollTop || 0;
-const upward = top < lastGroupMsgTop - 1;
+if (
+programmaticGroupScroll ||
+(programmaticGroupScrollTarget !== null &&
+Date.now() <= programmaticGroupScrollUntil &&
+Math.abs(top - programmaticGroupScrollTarget) <= 2)
+) {
+programmaticGroupScrollTarget = null;
+programmaticGroupScrollUntil = 0;
 lastGroupMsgTop = top;
 syncGroupJumpBtn();
-if (upward && top <= 120) triggerGroupEarlier();
+return;
+}
+programmaticGroupScrollTarget = null;
+programmaticGroupScrollUntil = 0;
+const upward = top < lastGroupMsgTop - 1;
+lastGroupMsgTop = top;
+if (isGroupNearBottom()) {
+groupFollowPaused = false;
+} else if (upward) {
+groupFollowPaused = true;
+}
+syncGroupJumpBtn();
+if (upward && top <= groupEarlierThreshold()) triggerGroupEarlier();
 });
 groupMsgBox.addEventListener("touchstart", (e) => {
+groupUserTouching = true;
 if (e.touches && e.touches.length !== 1) { groupMsgTouchX = groupMsgTouchY = null; return; }
 groupMsgTouchX = e.touches?.[0]?.clientX ?? null;
 groupMsgTouchY = e.touches?.[0]?.clientY ?? null;
@@ -2858,8 +2899,17 @@ triggerGroupEarlier();
 }
 }
 }, { passive: true });
-groupMsgBox.addEventListener("touchend", () => { groupMsgTouchX = groupMsgTouchY = null; }, { passive: true });
-groupMsgBox.addEventListener("touchcancel", () => { groupMsgTouchX = groupMsgTouchY = null; }, { passive: true });
+const resetGroupUserTouching = () => {
+groupUserTouching = false;
+groupMsgTouchX = null;
+groupMsgTouchY = null;
+};
+const onGroupTouchEnd = (e) => {
+if (!e?.touches || e.touches.length === 0) resetGroupUserTouching();
+else { groupMsgTouchX = null; groupMsgTouchY = null; }
+};
+groupMsgBox.addEventListener("touchend", onGroupTouchEnd, { passive: true });
+groupMsgBox.addEventListener("touchcancel", onGroupTouchEnd, { passive: true });
 groupMsgBox.addEventListener("wheel", (e) => {
 const now = Date.now(), continuing = now - groupMsgWheelAt < 250;
 groupMsgWheelAt = now;
@@ -3157,8 +3207,14 @@ const created = (groupView.threads || []).find((th) => !prevIds.has(th.thread_id
 activeThreadId = groupView.active_thread_id || created?.thread_id || groupView.threads?.[0]?.thread_id || null;
 draw();
 syncGroupPolling();
+groupFollowPaused = false;
+groupJumpUnread = false;
 setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+syncGroupJumpBtn();
 } else {
+groupFollowPaused = false;
+groupJumpUnread = false;
+syncGroupJumpBtn();
 await loadGroup(gid, null, hid);
 }
 return;
@@ -3189,7 +3245,10 @@ _optimistic: true,
 };
 if (groupView) {
 renderGroupPanel();
+groupFollowPaused = false;
+groupJumpUnread = false;
 setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+syncGroupJumpBtn();
 }
 let sendRes;
 try {
@@ -3210,8 +3269,13 @@ if (dk) deleteBotDraft(ctx, dk);
 if (rGen !== groupRoomGen) return;
 groupTextarea.value = "";
 sizeGroupInput();
+groupFollowPaused = false;
+groupJumpUnread = false;
 await loadGroup(gid, tid, hid);
+groupFollowPaused = false;
+groupJumpUnread = false;
 setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+syncGroupJumpBtn();
 } finally {
 if (sendSeq === groupSendSeq) {
 groupSending = false;
@@ -3289,12 +3353,21 @@ groupPollTimer?.unref?.();
 };
 ctx.signal.addEventListener("abort", stopGroupPolling, { once: true });
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-const onGroupVis = () => syncGroupPolling();
+const onGroupVis = () => {
+if (document.hidden || document.visibilityState === "hidden") resetGroupUserTouching();
+syncGroupPolling();
+};
 document.addEventListener("visibilitychange", onGroupVis);
 ctx.signal.addEventListener("abort", () => document.removeEventListener("visibilitychange", onGroupVis), { once: true });
 }
+if (typeof globalThis.window !== "undefined" && typeof globalThis.window.addEventListener === "function") {
+const onGroupBlur = () => resetGroupUserTouching();
+globalThis.window.addEventListener("blur", onGroupBlur);
+ctx.signal.addEventListener("abort", () => globalThis.window.removeEventListener("blur", onGroupBlur), { once: true });
+}
 const clearActiveGroup = () => {
 stopGroupPolling();
+resetGroupUserTouching();
 groupStopping = false;
 loadingEarlierGroup = false;
 stoppingGroupMembers.clear();
@@ -3443,6 +3516,9 @@ groupReplyUserSet = false;
 const rGen = groupRoomGen;
 const readSeq = ++groupReadSeq;
 const grpBucket = botsCacheBucket(ctx, hostId);
+if (isSwitch) {
+groupFollowPaused = false;
+}
 if (isSwitch && !threadId && grpBucket) {
 const cachedGrp = grpBucket.groups.get(groupId) || (grpBucket.persistable ? M.localDb?.get?.(grpBucket.hostId, grpBucket.scope, "group", groupId) : null);
 if (cachedGrp) {
@@ -3539,19 +3615,19 @@ const nextMsgCount = groupView?.messages?.length || 0;
 const nextLastId = groupView?.messages?.at?.(-1)?.message_id || null;
 const changed = !opts.silent || nextLastId !== prevLastId || nextMsgCount !== prevMsgCount;
 draw();
-if (nearBottom && changed) {
+if (nearBottom && changed && !groupFollowPaused && !groupUserTouching) {
 groupJumpUnread = false;
 setGroupMsgScrollTop(groupMsgBox.scrollHeight);
-} else if (!nearBottom) {
-if (changed) groupJumpUnread = true;
+} else if (!nearBottom && changed) {
+groupJumpUnread = true;
 const boxRect = groupMsgBox.getBoundingClientRect?.();
 const target = anchorId && Array.from(groupMsgBox.children || []).find((n) => n.dataset?.msgId === anchorId);
 if (target && boxRect && target.getBoundingClientRect) {
 const delta = target.getBoundingClientRect().top - (boxRect.top ?? 0) - anchorRel;
 if (Math.abs(delta) >= 0.5) setGroupMsgScrollTop((groupMsgBox.scrollTop || 0) + delta);
-} else {
-setGroupMsgScrollTop(prevTop);
 }
+syncGroupJumpBtn();
+} else if (!nearBottom) {
 syncGroupJumpBtn();
 }
 } finally {
@@ -3580,6 +3656,23 @@ limit: 60,
 if (ctx.signal.aborted || rGen !== groupRoomGen) return;
 const prevHeight = groupMsgBox.scrollHeight || 0;
 const prevTop = groupMsgBox.scrollTop || 0;
+const boxRectBefore = groupMsgBox.getBoundingClientRect?.();
+const boxTopBefore = boxRectBefore?.top ?? 0;
+let anchorId = null,
+anchorRel = 0;
+const visBefore = Array.from(groupMsgBox.children || []).find((n) =>
+n.dataset?.msgId &&
+(boxRectBefore && n.getBoundingClientRect
+? n.getBoundingClientRect().bottom > boxTopBefore
+: (n.offsetTop || 0) + (n.clientHeight || 0) > prevTop),
+);
+if (visBefore) {
+anchorId = visBefore.dataset.msgId;
+anchorRel =
+boxRectBefore && visBefore.getBoundingClientRect
+? visBefore.getBoundingClientRect().top - boxTopBefore
+: (visBefore.offsetTop || 0) - prevTop;
+}
 const older = res?.group?.messages || [];
 const existing = groupView?.messages || [];
 const seen = new Set(existing.map((m) => m.message_id));
@@ -3590,10 +3683,20 @@ messages: merged,
 has_earlier: Boolean(res?.group?.has_earlier),
 };
 loadingEarlierGroup = false;
+groupFollowPaused = true;
 draw();
 drawnAfter = true;
-const delta = (groupMsgBox.scrollHeight || 0) - prevHeight;
-if (delta > 0) setGroupMsgScrollTop(prevTop + delta);
+const boxRectAfter = groupMsgBox.getBoundingClientRect?.();
+const targetAfter = anchorId && Array.from(groupMsgBox.children || []).find((n) => n.dataset?.msgId === anchorId);
+if (targetAfter && boxRectAfter && targetAfter.getBoundingClientRect) {
+const anchorDelta = targetAfter.getBoundingClientRect().top - (boxRectAfter.top ?? 0) - anchorRel;
+if (Math.abs(anchorDelta) >= 0.5) {
+setGroupMsgScrollTop((groupMsgBox.scrollTop || 0) + anchorDelta);
+}
+} else {
+const heightDelta = (groupMsgBox.scrollHeight || 0) - prevHeight;
+if (Math.abs(heightDelta) >= 0.5) setGroupMsgScrollTop(prevTop + heightDelta);
+}
 } finally {
 loadingEarlierGroup = false;
 if (!drawnAfter && !ctx.signal.aborted) draw();

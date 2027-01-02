@@ -2078,7 +2078,8 @@ programmaticScroll = false,
 programmaticScrollTarget = null,
 programmaticScrollUntil = 0,
 layoutShrinkUntil = 0,
-userScrollIntentAt = 0;
+userScrollIntentAt = 0,
+userTouching = false;
 function clearProgrammaticScroll() {
 programmaticScrollTarget = null;
 programmaticScrollUntil = 0;
@@ -2128,6 +2129,7 @@ const upward =
 !programmaticScroll &&
 top < lastTop - 1 &&
 (recentUserIntent ||
+userTouching ||
 (lastHeight === feed.scrollHeight &&
 lastViewport === feed.clientHeight));
 const prevTop = lastTop,
@@ -2187,10 +2189,14 @@ if (!earlierPage()) return;
 following = false; syncLiveCardVisibility(); fillPages = 0; autoBlocked = null; earlierQueued = true;
 if (!earlierPending) drainEarlier();
 }
-feed.addEventListener("touchstart", e => {markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} touchStartX = e.touches?.[0]?.clientX ?? null; touchStartY = e.touches?.[0]?.clientY ?? null; touchHistory = false;}, {passive:true});
+feed.addEventListener("touchstart", e => {userTouching = true; markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} touchStartX = e.touches?.[0]?.clientX ?? null; touchStartY = e.touches?.[0]?.clientY ?? null; touchHistory = false;}, {passive:true});
 feed.addEventListener("touchmove", e => {markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} if (touchStartY !== null && !touchHistory) {const dy = (e.touches?.[0]?.clientY ?? touchStartY) - touchStartY, dx = touchStartX !== null ? Math.abs((e.touches?.[0]?.clientX ?? touchStartX) - touchStartX) : 0; if (dy > 12 && dy > dx) {touchHistory = true; earlierGesture();}}}, {passive:true});
-feed.addEventListener("touchend", () => {touchStartX = touchStartY = null;}, {passive:true});
-feed.addEventListener("touchcancel", () => {touchStartX = touchStartY = null;}, {passive:true});
+const resetUserTouching = () => {userTouching = false; touchStartX = touchStartY = null;};
+const onTouchEnd = e => {if (!e?.touches || e.touches.length === 0) resetUserTouching(); else {touchStartX = touchStartY = null;}};
+feed.addEventListener("touchend", onTouchEnd, {passive:true});
+feed.addEventListener("touchcancel", onTouchEnd, {passive:true});
+const onWindowBlur = () => resetUserTouching();
+globalThis.window?.addEventListener?.("blur", onWindowBlur);
 feed.addEventListener("wheel", e => {markUserScroll(); const now = Date.now(), continuing = now - wheelAt < 250; wheelAt = now; if (e.deltaY < 0 && !continuing) earlierGesture();}, {passive:true});
 function followLatest(opts = {}) {
 const preserveHistory = Boolean(opts?.preserveHistory);
@@ -2241,7 +2247,7 @@ syncLiveCardVisibility();
 syncJumpButton();
 }
 function pinLatest() {
-if (visible && following && !entry.live) {
+if (visible && following && !entry.live && !userTouching) {
 setFeedScrollTop(feed.scrollHeight || 0);
 } else {
 syncScroll();
@@ -7540,11 +7546,13 @@ useRect && node.getBoundingClientRect
 : null;
 }
 function restoreReader(anchor) {
-if (!following && anchor && anchor.node.parentElement) {
+if (!following && anchor && anchor.node.parentElement === feed) {
 const feedRect = feed.getBoundingClientRect?.(),
-top =
-feedRect && anchor.node.getBoundingClientRect
-? anchor.node.getBoundingClientRect().top - (feedRect.top ?? 0)
+nodeRect = anchor.node.getBoundingClientRect?.();
+if (nodeRect && nodeRect.height === 0 && nodeRect.width === 0) return;
+const top =
+feedRect && nodeRect
+? nodeRect.top - (feedRect.top ?? 0)
 : (anchor.node.offsetTop || 0) - feed.scrollTop;
 const delta = top - anchor.top;
 if (Math.abs(delta) < 0.5) return;
@@ -10731,6 +10739,7 @@ schedule();
 }
 function visibilityChanged() {
 if (!isVisible()) {
+resetUserTouching();
 flushEntryToLocalDb();
 earlierEpoch++;
 prefetchedEarlier = null;
@@ -10802,7 +10811,10 @@ echoAnswer,
 setVisible(next) {
 const changed = visible !== !!next;
 visible = !!next;
-if (!visible) clearRootComposerVars();
+if (!visible) {
+resetUserTouching();
+clearRootComposerVars();
+}
 if (changed) visibilityChanged();
 },
 update() {
@@ -10862,10 +10874,12 @@ ctx.rpc({ action: "chat_unsubscribe", session: sessionId }),
 }
 if (panelOpen(replyPanel)) ctx.closeSheet?.();
 entry.mounts = Math.max(0, (entry.mounts || 1) - 1);
+resetUserTouching();
 globalThis.document?.removeEventListener?.(
 "visibilitychange",
 visibilityChanged,
 );
+globalThis.window?.removeEventListener?.("blur", onWindowBlur);
 globalThis.document?.removeEventListener?.("keydown", onDocKeyDown);
 closeActionsSheet();
 unsubscribeKeyboard?.();

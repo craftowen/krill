@@ -332,6 +332,10 @@ pub(crate) struct SessionChatLog {
     /// without changing row identity/count. Pure tail appends, prepends, and live ticks never
     /// bump this, preventing full-list `ListState::remeasure()` invalidations.
     pub(super) layout_revision: u64,
+    /// Raw item indices whose rendered height changed in place (e.g. wrap/expand toggles).
+    /// Re-measured individually via `ListState::remeasure_items` so unaffected rows keep
+    /// their cached heights and scroll anchors stay rock-solid.
+    pub(super) dirty_layout_rows: BTreeSet<usize>,
     pub meta: ComposerMeta,
     expanded_runs: BTreeSet<usize>,
     expanded_steps: BTreeSet<usize>,
@@ -566,6 +570,12 @@ impl SessionChatLog {
     pub(super) fn bump_layout_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.layout_revision = self.layout_revision.wrapping_add(1);
+        self.dirty_layout_rows.clear();
+    }
+
+    pub(super) fn mark_row_layout_dirty(&mut self, abs_idx: usize) {
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty_layout_rows.insert(abs_idx);
     }
 
     fn toggle_run(&mut self, span: work_run::RawSpan) {
@@ -575,7 +585,10 @@ impl SessionChatLog {
         if self.expanded_runs.len() == before {
             self.expanded_runs.insert(span.start());
         }
-        self.bump_layout_revision();
+        // Diff-splice in `ChatList::sync` handles the expanded/collapsed run slice directly
+        // without invalidating cached heights across the whole transcript.
+        self.revision = self.revision.wrapping_add(1);
+        self.cached_feed = None;
     }
 
     fn is_step_expanded(&self, abs_idx: usize) -> bool {
@@ -586,7 +599,7 @@ impl SessionChatLog {
         if !self.expanded_steps.remove(&abs_idx) {
             self.expanded_steps.insert(abs_idx);
         }
-        self.bump_layout_revision();
+        self.mark_row_layout_dirty(abs_idx);
     }
 
     pub(super) fn is_user_message_expanded(&self, abs_idx: usize) -> bool {
@@ -597,7 +610,7 @@ impl SessionChatLog {
         if !self.expanded_user_messages.remove(&abs_idx) {
             self.expanded_user_messages.insert(abs_idx);
         }
-        self.bump_layout_revision();
+        self.mark_row_layout_dirty(abs_idx);
     }
 
     pub(super) fn is_notice_expanded(&self, abs_idx: usize) -> bool {
@@ -608,7 +621,7 @@ impl SessionChatLog {
         if !self.expanded_notices.remove(&abs_idx) {
             self.expanded_notices.insert(abs_idx);
         }
-        self.bump_layout_revision();
+        self.mark_row_layout_dirty(abs_idx);
     }
 
     pub(super) fn is_code_wrapped(&self, abs_idx: usize, code_idx: usize) -> bool {
@@ -620,7 +633,7 @@ impl SessionChatLog {
         if !self.wrapped_code.remove(&key) {
             self.wrapped_code.insert(key);
         }
-        self.bump_layout_revision();
+        self.mark_row_layout_dirty(abs_idx);
     }
 
     pub(super) fn is_turn_diff_expanded(&self, abs_idx: usize) -> bool {
@@ -631,7 +644,7 @@ impl SessionChatLog {
         if !self.expanded_turn_diffs.remove(&abs_idx) {
             self.expanded_turn_diffs.insert(abs_idx);
         }
-        self.bump_layout_revision();
+        self.mark_row_layout_dirty(abs_idx);
     }
 
     pub(super) fn is_visual_source_mode(&self, abs_idx: usize, code_idx: usize) -> bool {
@@ -643,7 +656,7 @@ impl SessionChatLog {
         if !self.visual_source_mode.remove(&key) {
             self.visual_source_mode.insert(key);
         }
-        self.bump_layout_revision();
+        self.mark_row_layout_dirty(abs_idx);
     }
 
     /// Another agent took the chat over: the models and the model name are not its own.
@@ -671,6 +684,7 @@ impl SessionChatLog {
         self.expanded_user_messages.clear();
         self.expanded_notices.clear();
         self.expanded_replies.clear();
+        self.dirty_layout_rows.clear();
         self.more_actions = None;
         self.turn_fold = None;
         self.fold_live_grace = FoldLiveGrace::Idle;
@@ -777,6 +791,10 @@ impl SessionChatLog {
             .map(|idx| idx.saturating_add(delta))
             .collect();
         self.expanded_replies = std::mem::take(&mut self.expanded_replies)
+            .into_iter()
+            .map(|idx| idx.saturating_add(delta))
+            .collect();
+        self.dirty_layout_rows = std::mem::take(&mut self.dirty_layout_rows)
             .into_iter()
             .map(|idx| idx.saturating_add(delta))
             .collect();
@@ -1103,6 +1121,13 @@ fn rows_same_layout(a: &work_run::DisplayRow, b: &work_run::DisplayRow) -> bool 
     }
 }
 
+struct PivotAnchor {
+    span: work_run::RawSpan,
+    kind: RowAnchorKind,
+    same_kind_ordinal: usize,
+    screen_y: gpui::Pixels,
+}
+
 struct ReaderAnchor {
     span: work_run::RawSpan,
     kind: RowAnchorKind,
@@ -1110,11 +1135,13 @@ struct ReaderAnchor {
     old_ix: usize,
     offset_in_item: gpui::Pixels,
     fingerprint: u64,
+    pivots: Vec<PivotAnchor>,
 }
 
-fn snapshot_reader_anchor(
+fn snapshot_reader_anchor_with_pivots(
     prev: &[work_run::DisplayRow],
     top: gpui::ListOffset,
+    list_state: &gpui::ListState,
 ) -> Option<ReaderAnchor> {
     let row = prev.get(top.item_ix)?;
     let span = row.span();
@@ -1125,6 +1152,35 @@ fn snapshot_reader_anchor(
         .iter()
         .filter(|r| r.span() == span && row_anchor_kind(r) == kind)
         .count();
+    let viewport = list_state.viewport_bounds();
+    let mut pivots = Vec::new();
+    if viewport.size.height > gpui::px(0.) {
+        for (ix, candidate) in prev.iter().enumerate().skip(top.item_ix + 1) {
+            let Some(bounds) = list_state.bounds_for_item(ix) else {
+                break;
+            };
+            if bounds.top() >= viewport.bottom() {
+                break;
+            }
+            let p_span = candidate.span();
+            let p_kind = row_anchor_kind(candidate);
+            let p_ord = prev
+                .get(..ix)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|r| r.span() == p_span && row_anchor_kind(r) == p_kind)
+                .count();
+            pivots.push(PivotAnchor {
+                span: p_span,
+                kind: p_kind,
+                same_kind_ordinal: p_ord,
+                screen_y: bounds.top() - viewport.top(),
+            });
+            if pivots.len() >= 16 {
+                break;
+            }
+        }
+    }
     Some(ReaderAnchor {
         span,
         kind,
@@ -1132,7 +1188,28 @@ fn snapshot_reader_anchor(
         old_ix: top.item_ix,
         offset_in_item: top.offset_in_item,
         fingerprint: row_content_fingerprint(row),
+        pivots,
     })
+}
+
+fn find_exact_row_anchor(
+    next: &[work_run::DisplayRow],
+    span: work_run::RawSpan,
+    kind: RowAnchorKind,
+    same_kind_ordinal: usize,
+) -> Option<usize> {
+    let mut exact_seen = 0usize;
+    let mut last_exact: Option<usize> = None;
+    for (ix, row) in next.iter().enumerate() {
+        if row.span() == span && row_anchor_kind(row) == kind {
+            if exact_seen == same_kind_ordinal {
+                return Some(ix);
+            }
+            exact_seen += 1;
+            last_exact = Some(ix);
+        }
+    }
+    last_exact
 }
 
 /// Resolves a previously captured reader anchor against `next`.
@@ -1145,18 +1222,9 @@ fn resolve_reader_anchor(
     if next.is_empty() {
         return None;
     }
-    let mut exact_seen = 0usize;
-    let mut last_exact: Option<usize> = None;
-    for (ix, row) in next.iter().enumerate() {
-        if row.span() == anchor.span && row_anchor_kind(row) == anchor.kind {
-            if exact_seen == anchor.same_kind_ordinal {
-                return Some((ix, true));
-            }
-            exact_seen += 1;
-            last_exact = Some(ix);
-        }
-    }
-    if let Some(ix) = last_exact {
+    if let Some(ix) =
+        find_exact_row_anchor(next, anchor.span, anchor.kind, anchor.same_kind_ordinal)
+    {
         return Some((ix, true));
     }
 
@@ -1165,7 +1233,10 @@ fn resolve_reader_anchor(
             && row.span().start() < anchor.span.end()
             && anchor.span.start() < row.span().end()
     }) {
-        return Some((ix, true));
+        // Only reuse the raw pixel offset when the row's start boundary did not
+        // expand upward (e.g., straddling fold absorbing earlier rows above it).
+        let keep_offset = next[ix].span().start() == anchor.span.start();
+        return Some((ix, keep_offset));
     }
 
     if allow_content_fallback {
@@ -1195,7 +1266,7 @@ fn resolve_reader_anchor(
     Some((next.len() - 1, false))
 }
 
-const CHAT_LIST_OVERDRAW: gpui::Pixels = gpui::px(320.);
+const CHAT_LIST_OVERDRAW: gpui::Pixels = gpui::px(960.);
 const MINIMAP_MAX_PIPS: usize = 16;
 
 pub(super) fn sampled_minimap_turns(
@@ -1429,6 +1500,18 @@ impl ChatList {
         );
     }
 
+    fn remeasure_dirty_rows(&self, feed: &Arc<work_run::DisplayFeed>, dirty_abs: &BTreeSet<usize>) {
+        if dirty_abs.is_empty() {
+            return;
+        }
+        for (ix, row) in feed.rows().iter().enumerate() {
+            let range = row.span().range();
+            if dirty_abs.range(range).next().is_some() {
+                self.state.remeasure_items(ix..ix + 1);
+            }
+        }
+    }
+
     fn near_top(&self, base_index: usize, raw_threshold: usize) -> bool {
         let top_row = self.state.logical_scroll_top().item_ix;
         match self.feed.get(top_row) {
@@ -1480,7 +1563,7 @@ impl ChatList {
         let was_following = self.state.is_following_tail();
         let old_top = self.state.logical_scroll_top();
         let reader_anchor = (!was_following)
-            .then(|| snapshot_reader_anchor(prev, old_top))
+            .then(|| snapshot_reader_anchor_with_pivots(prev, old_top, &self.state))
             .flatten();
 
         match (prev.first().zip(prev.last()), next.first().zip(next.last())) {
@@ -1560,20 +1643,43 @@ impl ChatList {
                     self.state.splice(new_tail_end..old_tail_end, 0);
                 }
 
-                if let Some(anchor) = reader_anchor
-                    && let Some((new_ix, keep_offset)) = resolve_reader_anchor(next, &anchor, false)
-                {
-                    let desired_offset = if keep_offset {
-                        anchor.offset_in_item
-                    } else {
-                        gpui::px(0.)
-                    };
-                    let current = self.state.logical_scroll_top();
-                    if current.item_ix != new_ix || current.offset_in_item != desired_offset {
-                        self.state.scroll_to(gpui::ListOffset {
-                            item_ix: new_ix,
-                            offset_in_item: desired_offset,
-                        });
+                if let Some(anchor) = reader_anchor {
+                    if let Some(new_ix) = find_exact_row_anchor(
+                        next,
+                        anchor.span,
+                        anchor.kind,
+                        anchor.same_kind_ordinal,
+                    ) {
+                        let current = self.state.logical_scroll_top();
+                        if current.item_ix != new_ix
+                            || current.offset_in_item != anchor.offset_in_item
+                        {
+                            self.state.scroll_to_preserving_delta(gpui::ListOffset {
+                                item_ix: new_ix,
+                                offset_in_item: anchor.offset_in_item,
+                            });
+                        }
+                    } else if let Some((pivot_ix, screen_y)) = anchor.pivots.iter().find_map(|p| {
+                        find_exact_row_anchor(next, p.span, p.kind, p.same_kind_ordinal)
+                            .map(|ix| (ix, p.screen_y))
+                    }) {
+                        self.state
+                            .scroll_to_item_at_screen_offset_preserving_delta(pivot_ix, screen_y);
+                    } else if let Some((new_ix, keep_offset)) =
+                        resolve_reader_anchor(next, &anchor, false)
+                    {
+                        let desired_offset = if keep_offset {
+                            anchor.offset_in_item
+                        } else {
+                            gpui::px(0.)
+                        };
+                        let current = self.state.logical_scroll_top();
+                        if current.item_ix != new_ix || current.offset_in_item != desired_offset {
+                            self.state.scroll_to_preserving_delta(gpui::ListOffset {
+                                item_ix: new_ix,
+                                offset_in_item: desired_offset,
+                            });
+                        }
                     }
                 }
 
