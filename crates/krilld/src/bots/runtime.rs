@@ -8412,9 +8412,14 @@ impl RuntimeInner {
     }
 
     /// D-08: When `auth_required` halts queued turn draining, drain and fail all remaining queued
-    /// turns so their `ActiveGroupTurn` placeholders and external turns never remain stuck.
+    /// turns so their `ActiveGroupTurn` placeholders, external turns, and delegations never remain stuck.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "auth halt queued turn failure context"
+    )]
     fn fail_remaining_queued_turns_on_auth_halt(
         &self,
+        registry: Option<&Registry>,
         groups: Option<&GroupCoordinator>,
         connectors: Option<&ConnectorManager>,
         bot_id: &BotId,
@@ -8436,6 +8441,7 @@ impl RuntimeInner {
             return;
         }
         self.persist_bindings();
+        let delegation_sink = lock(&self.delegation_sink).clone();
         let fail_note = format!("[dispatch failed: {reason}]");
         for queued in queued_turns {
             if let Some(g) = groups {
@@ -8456,6 +8462,17 @@ impl RuntimeInner {
                     queued.turn_seq,
                     TurnFailureKind::Error,
                     reason,
+                );
+            }
+            if queued.delegation_id.is_some()
+                && let (Some(reg), Some(sink)) = (registry, delegation_sink.as_ref())
+            {
+                sink(
+                    reg,
+                    session_id,
+                    Some(queued.turn_seq),
+                    true,
+                    Some(&fail_note),
                 );
             }
         }
@@ -8539,6 +8556,11 @@ impl RuntimeInner {
                 reason,
             );
         }
+        if let Some(ref reg) = reg
+            && let Some(sink) = lock(&self.delegation_sink).clone()
+        {
+            sink(reg, session_id, completed_seq, true, Some(&fail_note));
+        }
         if reason.contains("auth_required") {
             tracing::warn!(
                 session = session_id.0,
@@ -8546,6 +8568,7 @@ impl RuntimeInner {
                 "stopping queued bot turn drain because session requires sign-in (auth_required)"
             );
             self.fail_remaining_queued_turns_on_auth_halt(
+                reg.as_deref(),
                 groups.as_deref(),
                 connectors.as_deref(),
                 bot_id,
@@ -8733,7 +8756,13 @@ impl RuntimeInner {
                             "halting queued bot turn drain on auth_required refusal"
                         );
                         self.fail_remaining_queued_turns_on_auth_halt(
-                            groups, connectors, bot_id, session_id, &err_text, ts,
+                            Some(registry),
+                            groups,
+                            connectors,
+                            bot_id,
+                            session_id,
+                            &err_text,
+                            ts,
                         );
                         return;
                     }
@@ -17430,13 +17459,16 @@ mod tests {
             .unwrap();
 
         let events: Arc<Mutex<Vec<BoundEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_details: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let events_sink = Arc::clone(&events);
-        rt.attach_delegation_sink(Arc::new(move |_reg, sid, seq, is_err, _detail| {
+        let sink_details_cb = Arc::clone(&sink_details);
+        rt.attach_delegation_sink(Arc::new(move |_reg, sid, seq, is_err, detail| {
             lock(&events_sink).push(("sink".to_owned(), sid, seq, is_err));
+            lock(&sink_details_cb).push(detail.map(str::to_owned));
         }));
-        let reg = Registry::new(None, None);
+        let reg = Arc::new(Registry::new(None, None));
         rt.attach_callbacks(
-            Arc::downgrade(&Arc::new(reg)),
+            Arc::downgrade(&reg),
             std::sync::Weak::new(),
             std::sync::Weak::new(),
         );
@@ -17492,13 +17524,24 @@ mod tests {
         assert!(rebound.is_some());
         assert_eq!(
             *lock(&events),
-            vec![("on_bound".to_owned(), new_sid, Some(6), false)]
+            vec![
+                ("on_bound".to_owned(), new_sid, Some(6), false),
+                ("sink".to_owned(), new_sid, Some(6), true),
+            ]
+        );
+        assert!(
+            lock(&sink_details)[0]
+                .as_deref()
+                .is_some_and(|d| d.contains("dispatch failed")),
+            "expected dispatch failure note from finish_initial_prompt_failure, got {:?}",
+            *lock(&sink_details)
         );
         // Verify active_turn_seq was set deterministically (6, not fallback 1).
         assert_eq!(lock(&rt.inner.turn_meta)[&new_sid].turn_seq, 6);
 
         // 2) adopt_resumed_session_with_prompt_and_bound also fires on_bound strictly before waiter.
         lock(&events).clear();
+        lock(&sink_details).clear();
         let adopt_sid = SessionId(9703);
         let events_adopt = Arc::clone(&events);
         let mut on_bound_adopt = |sid: SessionId, seq: u64| {
@@ -17517,8 +17560,150 @@ mod tests {
         );
         assert_eq!(
             *lock(&events),
-            vec![("on_bound".to_owned(), adopt_sid, Some(1), false)]
+            vec![
+                ("on_bound".to_owned(), adopt_sid, Some(1), false),
+                ("sink".to_owned(), adopt_sid, Some(1), true),
+            ]
         );
+        assert!(
+            lock(&sink_details)[0]
+                .as_deref()
+                .is_some_and(|d| d.contains("dispatch failed")),
+            "expected dispatch failure note from finish_initial_prompt_failure, got {:?}",
+            *lock(&sink_details)
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn auth_required_halt_fails_all_remaining_queued_delegation_turns() {
+        type SinkEvent = (SessionId, Option<u64>, bool, Option<String>);
+        let dir = std::env::temp_dir().join(format!(
+            "krilld-rt-auth-halt-delegations-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let store = BotStore::new(dir.clone());
+        let rt = BotRuntime::new();
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "AuthDelegBot".to_owned(),
+                    agent_id: "codex".to_owned(),
+                    description: "auth halt delegation drain".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: Some(dir.to_string_lossy().into_owned()),
+                    template_id: None,
+                    initial_soul: None,
+                    can_orchestrate_bots: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let reg = Arc::new(Registry::new(None, None));
+        rt.attach_callbacks(
+            Arc::downgrade(&reg),
+            std::sync::Weak::new(),
+            std::sync::Weak::new(),
+        );
+        let events: Arc<Mutex<Vec<SinkEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        rt.attach_delegation_sink(Arc::new(move |_reg, sid, seq, is_err, detail| {
+            lock(&events_sink).push((sid, seq, is_err, detail.map(str::to_owned)));
+        }));
+
+        let sid = SessionId(9710);
+        lock(&rt.inner.sessions).insert(
+            sid,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 77,
+                label: "AuthDelegBot".to_owned(),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: true,
+                last_prompt: Some("initial".to_owned()),
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        let mut meta = SessionTurnMeta {
+            turn_seq: 4,
+            active_turn_seq: Some(1),
+            ..SessionTurnMeta::default()
+        };
+        meta.pending_turns.push_back(QueuedBotTurn {
+            turn_seq: 2,
+            link_id: None,
+            prompt: "queued delegation 1".to_owned(),
+            mail_hop: 0,
+            context: None,
+            delegation_id: Some("dlg-q-1".to_owned()),
+        });
+        meta.pending_turns.push_back(QueuedBotTurn {
+            turn_seq: 3,
+            link_id: None,
+            prompt: "queued non-delegation".to_owned(),
+            mail_hop: 0,
+            context: None,
+            delegation_id: None,
+        });
+        meta.pending_turns.push_back(QueuedBotTurn {
+            turn_seq: 4,
+            link_id: None,
+            prompt: "queued delegation 2".to_owned(),
+            mail_hop: 0,
+            context: None,
+            delegation_id: Some("dlg-q-2".to_owned()),
+        });
+        lock(&rt.inner.turn_meta).insert(sid, meta);
+
+        rt.inner.fail_initial_prompt_delivery(
+            &bot.id,
+            sid,
+            "auth_required: Codex session requires sign-in",
+        );
+
+        assert!(
+            lock(&rt.inner.turn_meta)[&sid].pending_turns.is_empty(),
+            "auth_required halt must drain all remaining queued turns"
+        );
+        let got = lock(&events).clone();
+        assert_eq!(
+            got.len(),
+            3,
+            "expected initial + 2 queued delegations: {got:?}"
+        );
+        assert_eq!(got[0].0, sid);
+        assert_eq!(got[0].1, Some(1));
+        assert!(got[0].2);
+        assert_eq!(got[1].0, sid);
+        assert_eq!(got[1].1, Some(2));
+        assert!(got[1].2);
+        assert_eq!(got[2].0, sid);
+        assert_eq!(got[2].1, Some(4));
+        assert!(got[2].2);
+        for (_, _, _, detail) in &got {
+            assert!(
+                detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("auth_required")),
+                "expected auth_required reason in sink detail, got {detail:?}"
+            );
+        }
 
         fs::remove_dir_all(&dir).ok();
     }
