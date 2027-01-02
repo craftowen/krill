@@ -2049,3 +2049,43 @@ fn ui_prefs_wire_and_json_roundtrip() {
     let encoded = postcard::to_stdvec(&oversized).unwrap();
     assert!(postcard::from_bytes::<Request>(&encoded).is_err());
 }
+
+#[test]
+fn sidebar_since_wire_roundtrip_and_unchanged_payload_compaction() {
+    let req = Request::SidebarSince { since: 42 };
+    assert_eq!(postcard::to_stdvec(&req).unwrap()[0], 43);
+    roundtrip(&req);
+
+    let unchanged = Reply::SidebarSince {
+        revision: 42,
+        data: None,
+    };
+    assert_eq!(postcard::to_stdvec(&unchanged).unwrap()[0], 46);
+    let unchanged_bytes = roundtrip(&unchanged);
+    assert!(
+        unchanged_bytes.len() <= 16,
+        "unchanged reply must stay tiny"
+    );
+
+    let mut history = crate::git::SessionPromptHistory::default();
+    history.record_turn("hello", 7);
+    let mut closed = ClosedSessionRanges::default();
+    closed.insert(SessionId(9));
+    let changed = Reply::SidebarSince {
+        revision: 43,
+        data: Some(Box::new(SidebarData {
+            sessions: vec![SessionDirectory {
+                session: SessionId(7),
+                cwd: b"/repo".to_vec(),
+            }],
+            repositories: vec![RepositoryTrees {
+                repo: b"/repo".to_vec(),
+                worktrees: vec![b"/repo".to_vec()],
+            }],
+            branches: vec![(b"/repo".to_vec(), "main".to_owned())],
+            prompt_histories: vec![(SessionId(7), history)],
+            closed_sessions: closed,
+        })),
+    };
+    roundtrip(&changed);
+}

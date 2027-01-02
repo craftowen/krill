@@ -2203,15 +2203,39 @@ impl Sidebar {
     }
 
     /// 호스트 섹션 접기/펼치기(OWE-845: `UiExpansionState`에 저장해 재시작 후에도 유지).
+    /// 접혀 있던 원격 호스트를 펼칠 때 끊김/백오프 상태면 즉시 서킷·백오프를 풀고 재연결한다.
     pub fn fold_host(&mut self, host: &HostId, open: Option<bool>, cx: &mut Context<Self>) {
         if !self.disk.initialized {
             self.disk.startup.ui.collapsed_hosts.insert(host.clone());
         }
         let closed = self.collapsed_hosts.contains(host);
-        if open.unwrap_or(closed) {
+        let will_open = open.unwrap_or(closed);
+        if will_open {
             self.collapsed_hosts.remove(host);
         } else {
             self.collapsed_hosts.insert(host.clone());
+        }
+        if closed
+            && will_open
+            && let HostId::Remote(id) = host
+        {
+            let needs_reconnect = self.remote_hosts.iter().any(|r| {
+                r.id == *id && matches!(r.status, HostStatus::Disconnected | HostStatus::AuthFailed)
+            }) || self
+                .remote_poll_pacing
+                .get(id)
+                .is_some_and(|p| p.consecutive_failures > 0);
+            if needs_reconnect {
+                self.persist(cx);
+                self.reconnect_host(host.clone(), cx);
+                return;
+            }
+            if let Some(pacing) = self.remote_poll_pacing.get_mut(id) {
+                pacing.clear_slow_cooldown();
+            }
+            self.forced_remote_hosts.insert(id.clone());
+            self.remote_tasks.remove(id);
+            self.spawn_remote_polling(true, cx);
         }
         self.persist(cx);
     }
@@ -2221,6 +2245,7 @@ impl Sidebar {
         if let HostId::Remote(id) = &host {
             self.remote_poll_pacing.remove(id);
             self.remote_tasks.remove(id);
+            self.forced_remote_hosts.insert(id.clone());
             if let Some(r) = self.remote_hosts.iter_mut().find(|r| r.id == *id) {
                 r.status = HostStatus::Connecting;
             }
@@ -2333,6 +2358,10 @@ impl Sidebar {
                         }
                         if replaced || reconnected {
                             s.remote_poll_pacing.remove(&spec.id);
+                            if reconnected {
+                                // Wake a poller that may be sleeping in a long offline backoff timer.
+                                refreshed_sources.push(spec.id.clone());
+                            }
                         }
                         let force_host = s.forced_remote_hosts.contains(&spec.id);
                         if (entry.source.is_none() || replaced) && (s.visible || force_host) {

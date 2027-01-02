@@ -617,6 +617,7 @@ struct Conn {
     epoch: u64,
     daemon_identity: Option<krill_proto::ipc::DaemonIdentity>,
     machine_identity: Option<krill_proto::ipc::MachineIdentity>,
+    sidebar_since_supported: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -636,7 +637,9 @@ const SLOW_FAILURE_RELOG_COOLDOWN: Duration = Duration::from_mins(30);
 /// 일시적인 단발 `ok=true` 한 번으로 장애 로그 억제를 풀지 않고 연속 성공 횟수를 요구한다.
 const FAILURE_RECOVERY_POLLS: u8 = 2;
 /// 원격 호스트의 `GitWatch` 폴링 최소 간격(로컬 Unix 소켓은 제한 없음).
-const REMOTE_GIT_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+/// `macstudio`처럼 저장소가 많은 원격 호스트에서 5초 주기 배치 감시가 1초+ 슬로우 폴링으로
+/// 고착되는 현상을 완화하기 위해 10초로 둔다.
+const REMOTE_GIT_WATCH_INTERVAL: Duration = Duration::from_secs(10);
 const REMOTE_GIT_WATCH_DEADLINE: Duration = Duration::from_secs(4);
 const LOCAL_GIT_WATCH_DEADLINE: Duration = Duration::from_secs(5);
 const CLEAR_GIT_WATCH_DEADLINE: Duration = Duration::from_secs(2);
@@ -775,6 +778,10 @@ fn host_hash(host: &HostId) -> String {
 struct CachedSnapshot {
     at: Instant,
     epoch: u64,
+    sidebar_revision: u64,
+    dirs: BTreeMap<krill_proto::SessionId, PathBuf>,
+    raw_trees: BTreeMap<PathBuf, Vec<PathBuf>>,
+    branches: BTreeMap<PathBuf, String>,
     observed: IdentifiedSnapshot,
     histories: super::PromptHistories,
     closed: krill_proto::control::ClosedSessionRanges,
@@ -921,6 +928,15 @@ impl Shared {
         read: Duration,
         f: impl FnOnce(&mut UnixStream) -> io::Result<T>,
     ) -> io::Result<(T, ConnectionIdentities, u64)> {
+        self.with_identified_conn_flags(required, read, |stream, _| f(stream))
+    }
+
+    fn with_identified_conn_flags<T>(
+        &self,
+        required: u64,
+        read: Duration,
+        f: impl FnOnce(&mut UnixStream, &mut bool) -> io::Result<T>,
+    ) -> io::Result<(T, ConnectionIdentities, u64)> {
         let mut guard = self
             .conn
             .lock()
@@ -948,7 +964,7 @@ impl Shared {
             daemon: conn.daemon_identity,
             machine: conn.machine_identity,
         };
-        let res = f(&mut conn.stream).map_err(|e| {
+        let res = f(&mut conn.stream, &mut conn.sidebar_since_supported).map_err(|e| {
             if e.kind() == io::ErrorKind::WouldBlock {
                 io::Error::from(io::ErrorKind::TimedOut)
             } else {
@@ -1239,13 +1255,29 @@ impl Shared {
             .snapshot
             .lock()
             .map_err(|_| io::Error::other("sidebar snapshot mutex poisoned"))?;
+        let current_epoch = self.target.transport_epoch();
         if let Some(snapshot) = cached.as_ref()
             && snapshot.target == self.target
-            && snapshot.epoch == self.target.transport_epoch()
+            && snapshot.epoch == current_epoch
             && snapshot.at.elapsed() < Duration::from_millis(450)
         {
             return Ok((snapshot.observed.clone(), false));
         }
+        let base_cache = cached
+            .as_ref()
+            .filter(|snapshot| {
+                snapshot.target == self.target
+                    && snapshot.epoch == current_epoch
+                    && snapshot.sidebar_revision != 0
+            })
+            .map(|snapshot| SidebarReuse {
+                revision: snapshot.sidebar_revision,
+                trees: snapshot.raw_trees.clone(),
+                dirs: snapshot.dirs.clone(),
+                branches: snapshot.branches.clone(),
+                histories: snapshot.histories.clone(),
+                closed: snapshot.closed.clone(),
+            });
         let is_local = self.target.allow_local_launch();
         // 외부 에이전트 상태는 로컬 호스트에서만 TTL 캐시에서 읽는다. 실패해도 krilld 스냅샷은 그대로 돌려준다.
         let external = if is_local {
@@ -1256,13 +1288,31 @@ impl Shared {
         } else {
             BTreeMap::new()
         };
-        let result = self.with_identified_conn(
+        let result = self.with_identified_conn_flags(
             FEAT_CONTROL | FEAT_HOOK | FEAT_SIDEBAR,
             Duration::from_secs(5),
-            |stream| fetch_from_tracked(stream, &external, is_local),
+            |stream, sidebar_since_supported| {
+                fetch_from_versioned(
+                    stream,
+                    &external,
+                    is_local,
+                    base_cache.as_ref(),
+                    sidebar_since_supported,
+                )
+            },
         );
         match result {
-            Ok((((snapshot, branches, histories, closed), stream_aligned), identities, epoch)) => {
+            Ok((
+                (
+                    (snapshot, branches, histories, closed),
+                    dirs,
+                    raw_trees,
+                    revision,
+                    stream_aligned,
+                ),
+                identities,
+                epoch,
+            )) => {
                 if !stream_aligned
                     && let Ok(mut guard) = self.conn.lock()
                     && guard.as_ref().is_some_and(|c| c.epoch == epoch)
@@ -1270,7 +1320,7 @@ impl Shared {
                     *guard = None;
                 }
                 if let Ok(mut guard) = self.branches.lock() {
-                    *guard = branches;
+                    *guard = branches.clone();
                 }
                 let snapshot = IdentifiedSnapshot {
                     snapshot: Arc::new(snapshot),
@@ -1280,6 +1330,10 @@ impl Shared {
                 *cached = Some(CachedSnapshot {
                     at: Instant::now(),
                     epoch,
+                    sidebar_revision: revision,
+                    dirs,
+                    raw_trees,
+                    branches,
                     observed: snapshot.clone(),
                     histories,
                     closed,
@@ -1625,6 +1679,7 @@ fn connect(target: &HostTarget, required: u64, read: Duration) -> io::Result<Con
             epoch: target.transport_epoch(),
             daemon_identity,
             machine_identity,
+            sidebar_since_supported: true,
         })
     } else {
         let (c, epoch) = target.connect_with_epoch(&hello).map_err(|e| match e {
@@ -1642,6 +1697,7 @@ fn connect(target: &HostTarget, required: u64, read: Duration) -> io::Result<Con
             epoch,
             daemon_identity: c.daemon_identity,
             machine_identity: c.machine_identity,
+            sidebar_since_supported: true,
         })
     }
 }
@@ -1793,6 +1849,23 @@ type FetchedSnapshot = (
     krill_proto::control::ClosedSessionRanges,
 );
 
+struct SidebarReuse {
+    revision: u64,
+    trees: BTreeMap<PathBuf, Vec<PathBuf>>,
+    dirs: BTreeMap<krill_proto::SessionId, PathBuf>,
+    branches: BTreeMap<PathBuf, String>,
+    histories: super::PromptHistories,
+    closed: krill_proto::control::ClosedSessionRanges,
+}
+
+type VersionedFetchedSnapshot = (
+    FetchedSnapshot,
+    BTreeMap<krill_proto::SessionId, PathBuf>,
+    BTreeMap<PathBuf, Vec<PathBuf>>,
+    u64,
+    bool,
+);
+
 #[cfg(all(test, unix))]
 fn fetch_from<S: io::Read + io::Write>(
     stream: &mut S,
@@ -1802,39 +1875,56 @@ fn fetch_from<S: io::Read + io::Write>(
     fetch_from_tracked(stream, external, is_local).map(|(fetched, _)| fetched)
 }
 
+#[cfg(all(test, unix))]
 fn fetch_from_tracked<S: io::Read + io::Write>(
     stream: &mut S,
     external: &BTreeMap<PathBuf, super::external::ExternalHit>,
     is_local: bool,
 ) -> io::Result<(FetchedSnapshot, bool)> {
+    let mut use_since = false;
+    fetch_from_versioned(stream, external, is_local, None, &mut use_since)
+        .map(|(fetched, _, _, _, aligned)| (fetched, aligned))
+}
+
+fn fetch_from_versioned<S: io::Read + io::Write>(
+    stream: &mut S,
+    external: &BTreeMap<PathBuf, super::external::ExternalHit>,
+    is_local: bool,
+    reuse: Option<&SidebarReuse>,
+    sidebar_since_supported: &mut bool,
+) -> io::Result<VersionedFetchedSnapshot> {
     use krill_proto::ipc;
+    let since_req = if *sidebar_since_supported {
+        let since = reuse.map_or(0, |r| r.revision);
+        Request::SidebarSince { since }
+    } else {
+        Request::Sidebar
+    };
     // 네 요청을 한 번에 써서 왕복을 줄이고, 같은 연결에서 차례로 읽어 세션 목록과 어긋나지 않게 한다.
     let mut batch = Vec::with_capacity(64);
     for request in [
         Request::List,
         Request::States,
-        Request::Sidebar,
+        since_req,
         Request::SessionAccounts,
     ] {
         batch.extend_from_slice(&request.encode()?);
     }
     stream.write_all(&batch)?;
-    let mut read_reply = || -> io::Result<Reply> {
-        let (kind, bytes) = ipc::read_frame(stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
+    let read_reply = |s: &mut S| -> io::Result<Reply> {
+        let (kind, bytes) = ipc::read_frame(s)?.ok_or(io::ErrorKind::UnexpectedEof)?;
         Reply::decode(kind, &bytes).map_err(io::Error::other)
     };
-    let Reply::Sessions(sessions) = read_reply()? else {
+    let Reply::Sessions(sessions) = read_reply(stream)? else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    let Reply::States(states) = read_reply()? else {
+    let Reply::States(states) = read_reply(stream)? else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    let Reply::Sidebar(data) = read_reply()? else {
-        return Err(io::ErrorKind::InvalidData.into());
-    };
+    let sidebar_reply = read_reply(stream)?;
     // OWE-707: 실행 당시 계정 표시용. 구 데몬(`BadRequest`·`Failed`·읽기 오류)이면 비워 배지를 숨긴다.
     // 같은 연결에서 이어서 읽어 세션 목록과 어긋나지 않게 한다. PTY에는 손대지 않는다.
-    let (accounts, stream_aligned): (BTreeMap<_, _>, bool) = match read_reply() {
+    let (accounts, stream_aligned): (BTreeMap<_, _>, bool) = match read_reply(stream) {
         Ok(Reply::SessionAccounts(list)) => {
             (list.into_iter().map(|a| (a.session, a)).collect(), true)
         }
@@ -1842,29 +1932,177 @@ fn fetch_from_tracked<S: io::Read + io::Write>(
         Err(_) => (BTreeMap::new(), false),
     };
     let path = |bytes: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(strip_verbatim(bytes)));
-    let branches: BTreeMap<PathBuf, String> = data
-        .branches
-        .into_iter()
-        .map(|(wt, branch)| (path(wt), branch))
-        .collect();
-    let mut trees: BTreeMap<_, _> = data
-        .repositories
-        .into_iter()
-        .map(|r| {
+    let (raw_trees, dirs, branches, raw_histories, raw_closed, revision) = match sidebar_reply {
+        Reply::Sidebar(data) => {
+            let branches = data
+                .branches
+                .into_iter()
+                .map(|(wt, branch)| (path(wt), branch))
+                .collect();
+            let trees = data
+                .repositories
+                .into_iter()
+                .map(|r| {
+                    (
+                        path(r.repo),
+                        r.worktrees.into_iter().map(path).collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            let dirs = data
+                .sessions
+                .into_iter()
+                .map(|s| (s.session, path(s.cwd)))
+                .collect();
             (
-                path(r.repo),
-                r.worktrees.into_iter().map(path).collect::<Vec<_>>(),
+                trees,
+                dirs,
+                branches,
+                data.prompt_histories,
+                data.closed_sessions,
+                0,
             )
-        })
-        .collect();
+        }
+        Reply::SidebarSince {
+            revision,
+            data: Some(data),
+        } => {
+            let branches = data
+                .branches
+                .into_iter()
+                .map(|(wt, branch)| (path(wt), branch))
+                .collect();
+            let trees = data
+                .repositories
+                .into_iter()
+                .map(|r| {
+                    (
+                        path(r.repo),
+                        r.worktrees.into_iter().map(path).collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            let dirs = data
+                .sessions
+                .into_iter()
+                .map(|s| (s.session, path(s.cwd)))
+                .collect();
+            (
+                trees,
+                dirs,
+                branches,
+                data.prompt_histories,
+                data.closed_sessions,
+                revision,
+            )
+        }
+        Reply::SidebarSince {
+            revision,
+            data: None,
+        } => {
+            let covers_sessions = reuse.is_some_and(|prev| {
+                prev.revision == revision
+                    && sessions.iter().all(|s| prev.dirs.contains_key(&s.session))
+            });
+            if covers_sessions && let Some(prev) = reuse {
+                let histories: Vec<_> = prev
+                    .histories
+                    .iter()
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect();
+                (
+                    prev.trees.clone(),
+                    prev.dirs.clone(),
+                    prev.branches.clone(),
+                    histories,
+                    prev.closed.clone(),
+                    revision,
+                )
+            } else {
+                // Defensive fallback if revision matches no local cache (e.g. concurrent reset).
+                if !stream_aligned {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                stream.write_all(&Request::Sidebar.encode()?)?;
+                let Reply::Sidebar(data) = read_reply(stream)? else {
+                    return Err(io::ErrorKind::InvalidData.into());
+                };
+                let branches = data
+                    .branches
+                    .into_iter()
+                    .map(|(wt, branch)| (path(wt), branch))
+                    .collect();
+                let trees = data
+                    .repositories
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            path(r.repo),
+                            r.worktrees.into_iter().map(path).collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect();
+                let dirs = data
+                    .sessions
+                    .into_iter()
+                    .map(|s| (s.session, path(s.cwd)))
+                    .collect();
+                (
+                    trees,
+                    dirs,
+                    branches,
+                    data.prompt_histories,
+                    data.closed_sessions,
+                    0,
+                )
+            }
+        }
+        Reply::Failed(krill_proto::control::Failure::BadRequest) if *sidebar_since_supported => {
+            // Old daemon does not understand `Request::SidebarSince`: disable permanently on this
+            // connection and fall back seamlessly to `Request::Sidebar`.
+            *sidebar_since_supported = false;
+            if !stream_aligned {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            stream.write_all(&Request::Sidebar.encode()?)?;
+            let Reply::Sidebar(data) = read_reply(stream)? else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            let branches = data
+                .branches
+                .into_iter()
+                .map(|(wt, branch)| (path(wt), branch))
+                .collect();
+            let trees = data
+                .repositories
+                .into_iter()
+                .map(|r| {
+                    (
+                        path(r.repo),
+                        r.worktrees.into_iter().map(path).collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            let dirs = data
+                .sessions
+                .into_iter()
+                .map(|s| (s.session, path(s.cwd)))
+                .collect();
+            (
+                trees,
+                dirs,
+                branches,
+                data.prompt_histories,
+                data.closed_sessions,
+                0,
+            )
+        }
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    let mut trees = raw_trees.clone();
     if is_local {
         super::external::include_claude_worktrees(&mut trees);
     }
-    let dirs: BTreeMap<_, _> = data
-        .sessions
-        .into_iter()
-        .map(|s| (s.session, path(s.cwd)))
-        .collect();
     let external_states = external;
     let mut states: BTreeMap<_, _> = states.into_iter().map(|s| (s.session, s.status)).collect();
     // 데몬의 `Exited`+`Process`는 PTY 종료와 "에이전트만 끝나고 로그인 셸이 남음"을 함께 뜻한다.
@@ -1936,17 +2174,19 @@ fn fetch_from_tracked<S: io::Read + io::Write>(
         })
         .collect();
     sessions.sort_by_key(|s| s.id);
-    let mut closed = data.closed_sessions;
+    let mut closed = raw_closed;
     for s in &sessions {
         closed.remove(s.id);
     }
-    let histories = data
-        .prompt_histories
+    let histories = raw_histories
         .into_iter()
         .filter(|(id, _)| sessions.iter().any(|s| s.id == *id))
         .collect();
     Ok((
         (Snapshot { sessions, trees }, branches, histories, closed),
+        dirs,
+        raw_trees,
+        revision,
         stream_aligned,
     ))
 }
@@ -2102,6 +2342,10 @@ mod tests {
         *socket.shared.snapshot.lock().unwrap() = Some(CachedSnapshot {
             at: Instant::now(),
             epoch: socket.shared.target.transport_epoch(),
+            sidebar_revision: 0,
+            dirs: BTreeMap::new(),
+            raw_trees: trees.clone(),
+            branches: BTreeMap::new(),
             observed: IdentifiedSnapshot {
                 snapshot: Arc::new(Snapshot {
                     trees: trees.clone(),
@@ -2150,6 +2394,10 @@ mod tests {
         *first.shared.snapshot.lock().unwrap() = Some(CachedSnapshot {
             at: Instant::now(),
             epoch: first.shared.target.transport_epoch(),
+            sidebar_revision: 0,
+            dirs: BTreeMap::new(),
+            raw_trees: BTreeMap::new(),
+            branches: BTreeMap::new(),
             observed: IdentifiedSnapshot {
                 snapshot: snapshot.clone(),
                 daemon_identity: identity,
@@ -2531,6 +2779,10 @@ mod tests {
         *old.shared.snapshot.lock().unwrap() = Some(CachedSnapshot {
             at: Instant::now(),
             epoch: old.shared.target.transport_epoch(),
+            sidebar_revision: 0,
+            dirs: BTreeMap::new(),
+            raw_trees: BTreeMap::new(),
+            branches: BTreeMap::new(),
             observed: IdentifiedSnapshot {
                 snapshot: Arc::new(Snapshot::default()),
                 daemon_identity: Some(krill_proto::ipc::DaemonIdentity([1; 16])),
@@ -2586,6 +2838,10 @@ mod tests {
         *socket.shared.snapshot.lock().unwrap() = Some(CachedSnapshot {
             at: Instant::now(),
             epoch: socket.shared.target.transport_epoch(),
+            sidebar_revision: 0,
+            dirs: BTreeMap::new(),
+            raw_trees: BTreeMap::new(),
+            branches: BTreeMap::new(),
             observed: IdentifiedSnapshot {
                 snapshot: Arc::new(Snapshot {
                     trees: BTreeMap::from([("/repo".into(), vec!["/repo".into()])]),
@@ -2982,7 +3238,7 @@ mod tests {
                 for expected in [
                     Request::List,
                     Request::States,
-                    Request::Sidebar,
+                    Request::SidebarSince { since: 0 },
                     Request::SessionAccounts,
                 ] {
                     let (kind, body) = wire::read_frame(&mut stream).unwrap().unwrap();
@@ -3212,27 +3468,29 @@ mod tests {
                                         break;
                                     }
                                 }
-                                Request::Sidebar => {
-                                    if stream
-                                        .write_all(
-                                            &Reply::Sidebar(SidebarData {
-                                                repositories: vec![
-                                                    RepositoryTrees {
-                                                        repo: slow_b.clone(),
-                                                        worktrees: vec![slow_b.clone()],
-                                                    },
-                                                    RepositoryTrees {
-                                                        repo: fast_b.clone(),
-                                                        worktrees: vec![fast_b.clone()],
-                                                    },
-                                                ],
-                                                ..Default::default()
-                                            })
-                                            .encode()
-                                            .unwrap(),
-                                        )
-                                        .is_err()
-                                    {
+                                Request::Sidebar | Request::SidebarSince { .. } => {
+                                    let data = SidebarData {
+                                        repositories: vec![
+                                            RepositoryTrees {
+                                                repo: slow_b.clone(),
+                                                worktrees: vec![slow_b.clone()],
+                                            },
+                                            RepositoryTrees {
+                                                repo: fast_b.clone(),
+                                                worktrees: vec![fast_b.clone()],
+                                            },
+                                        ],
+                                        ..Default::default()
+                                    };
+                                    let reply = if matches!(req, Request::SidebarSince { .. }) {
+                                        Reply::SidebarSince {
+                                            revision: 1,
+                                            data: Some(Box::new(data)),
+                                        }
+                                    } else {
+                                        Reply::Sidebar(data)
+                                    };
+                                    if stream.write_all(&reply.encode().unwrap()).is_err() {
                                         break;
                                     }
                                 }
@@ -3485,5 +3743,160 @@ mod tests {
                 wt.display()
             );
         }
+    }
+
+    #[test]
+    fn sidebar_since_reuses_unchanged_snapshot_and_falls_back_on_old_daemon() {
+        use krill_proto::SessionId;
+        use krill_proto::control::{
+            AgentStatus, Failure, Info, RepositoryTrees, SessionDirectory, SessionStatus,
+            SidebarData,
+        };
+
+        // 1) New daemon supporting SidebarSince: first poll returns full data, second returns data: None.
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            for round in 0..2 {
+                let mut seen = Vec::new();
+                for _ in 0..4 {
+                    let (kind, bytes) = krill_proto::ipc::read_frame(&mut server).unwrap().unwrap();
+                    seen.push(Request::decode(kind, &bytes).unwrap());
+                }
+                let expected_since = if round == 0 { 0 } else { 77 };
+                assert_eq!(
+                    seen,
+                    vec![
+                        Request::List,
+                        Request::States,
+                        Request::SidebarSince {
+                            since: expected_since
+                        },
+                        Request::SessionAccounts,
+                    ]
+                );
+                let state = if round == 0 {
+                    AgentState::Working
+                } else {
+                    AgentState::Done
+                };
+                let sidebar_reply = if round == 0 {
+                    Reply::SidebarSince {
+                        revision: 77,
+                        data: Some(Box::new(SidebarData {
+                            sessions: vec![SessionDirectory {
+                                session: SessionId(5),
+                                cwd: b"/repo".to_vec(),
+                            }],
+                            repositories: vec![RepositoryTrees {
+                                repo: b"/repo".to_vec(),
+                                worktrees: vec![b"/repo".to_vec()],
+                            }],
+                            branches: vec![(b"/repo".to_vec(), "main".to_owned())],
+                            prompt_histories: vec![],
+                            closed_sessions: krill_proto::control::ClosedSessionRanges::default(),
+                        })),
+                    }
+                } else {
+                    Reply::SidebarSince {
+                        revision: 77,
+                        data: None,
+                    }
+                };
+                for reply in [
+                    Reply::Sessions(vec![Info {
+                        session: SessionId(5),
+                        pid: 100,
+                        status: None,
+                    }]),
+                    Reply::States(vec![SessionStatus {
+                        session: SessionId(5),
+                        status: AgentStatus {
+                            state,
+                            ..AgentStatus::UNKNOWN
+                        },
+                    }]),
+                    sidebar_reply,
+                    Reply::SessionAccounts(vec![]),
+                ] {
+                    server.write_all(&reply.encode().unwrap()).unwrap();
+                }
+            }
+        });
+        let mut supported = true;
+        let ((snap1, branches1, hist1, closed1), dirs1, raw_trees1, rev1, aligned1) =
+            fetch_from_versioned(&mut client, &BTreeMap::new(), false, None, &mut supported)
+                .unwrap();
+        assert!(supported && aligned1);
+        assert_eq!(rev1, 77);
+        assert_eq!(snap1.sessions[0].status.state, AgentState::Working);
+        let reuse = SidebarReuse {
+            revision: rev1,
+            trees: raw_trees1,
+            dirs: dirs1,
+            branches: branches1,
+            histories: hist1,
+            closed: closed1,
+        };
+        let ((snap2, branches2, _, _), _, _, rev2, aligned2) = fetch_from_versioned(
+            &mut client,
+            &BTreeMap::new(),
+            false,
+            Some(&reuse),
+            &mut supported,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        assert!(supported && aligned2);
+        assert_eq!(rev2, 77);
+        assert_eq!(snap2.sessions[0].status.state, AgentState::Done);
+        assert_eq!(snap2.sessions[0].worktree, Some(PathBuf::from("/repo")));
+        assert_eq!(
+            branches2.get(&PathBuf::from("/repo")).map(String::as_str),
+            Some("main")
+        );
+
+        // 2) Old daemon returning BadRequest for SidebarSince: disables flag and falls back to Sidebar.
+        let (mut client2, mut server2) = UnixStream::pair().unwrap();
+        let worker2 = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (kind, bytes) = krill_proto::ipc::read_frame(&mut server2).unwrap().unwrap();
+                let req = Request::decode(kind, &bytes).unwrap();
+                let reply = match req {
+                    Request::List => Reply::Sessions(vec![]),
+                    Request::States => Reply::States(vec![]),
+                    Request::SidebarSince { .. } => Reply::Failed(Failure::BadRequest),
+                    Request::SessionAccounts => Reply::SessionAccounts(vec![]),
+                    other => panic!("unexpected {other:?}"),
+                };
+                server2.write_all(&reply.encode().unwrap()).unwrap();
+            }
+            let (kind, bytes) = krill_proto::ipc::read_frame(&mut server2).unwrap().unwrap();
+            assert_eq!(Request::decode(kind, &bytes).unwrap(), Request::Sidebar);
+            server2
+                .write_all(
+                    &Reply::Sidebar(SidebarData {
+                        repositories: vec![RepositoryTrees {
+                            repo: b"/legacy".to_vec(),
+                            worktrees: vec![b"/legacy".to_vec()],
+                        }],
+                        ..SidebarData::default()
+                    })
+                    .encode()
+                    .unwrap(),
+                )
+                .unwrap();
+        });
+        let mut supported2 = true;
+        let ((legacy_snap, ..), _, _, rev_legacy, aligned_legacy) =
+            fetch_from_versioned(&mut client2, &BTreeMap::new(), false, None, &mut supported2)
+                .unwrap();
+        worker2.join().unwrap();
+        assert!(
+            !supported2,
+            "old daemon must disable SidebarSince on this connection"
+        );
+        assert!(aligned_legacy);
+        assert_eq!(rev_legacy, 0);
+        assert!(legacy_snap.trees.contains_key(&PathBuf::from("/legacy")));
     }
 }

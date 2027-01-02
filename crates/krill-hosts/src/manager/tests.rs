@@ -1457,3 +1457,72 @@ exit 255
     drop(manager_auth);
     fs::remove_dir_all(&dir).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn offline_probe_uses_short_connect_timeout_and_success_clears_cross_window_offline() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("krill-offline-probe-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let args_log = dir.join("args.log");
+    let script = dir.join("ssh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 255\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let host = RemoteHostSpec {
+        id: "offline-probe".into(),
+        label: "Offline".into(),
+        address: "owen@offline-probe.local".into(),
+        port: None,
+        identity_file: None,
+        remote_socket: None,
+    };
+    let mgr = HostManager::with_ssh_program(dir.clone(), script.into_os_string());
+    mgr.sync_specs(std::slice::from_ref(&host));
+    let key = mgr.offline_key(&host);
+    OFFLINE.lock().unwrap().remove(&key);
+
+    // Normal initial connect uses ConnectTimeout=5.
+    assert!(mgr.ensure_tunnel_socket("offline-probe").is_err());
+    let first_args = fs::read_to_string(&args_log).unwrap();
+    assert!(
+        first_args.contains("ConnectTimeout=5"),
+        "normal connect should keep 5s timeout: {first_args}"
+    );
+
+    // Once host reaches offline threshold, next probe uses shorter ConnectTimeout=3.
+    fs::write(&args_log, "").unwrap();
+    {
+        let slot = mgr.slot("offline-probe").unwrap();
+        let mut s = slot.lock().unwrap();
+        s.failures = OFFLINE_AFTER_FAILURES;
+        s.next_retry_at = None;
+    }
+    OFFLINE.lock().unwrap().remove(&key);
+    assert!(mgr.ensure_tunnel_socket("offline-probe").is_err());
+    let offline_args = fs::read_to_string(&args_log).unwrap();
+    assert!(
+        offline_args.contains("ConnectTimeout=3"),
+        "offline probe should use shorter ConnectTimeout=3: {offline_args}"
+    );
+    assert!(OFFLINE.lock().unwrap().contains_key(&key));
+
+    // Successful IPC clears cross-window OFFLINE immediately.
+    mgr.record_ipc_outcome("offline-probe", true, None);
+    assert!(
+        !OFFLINE.lock().unwrap().contains_key(&key),
+        "recovery must clear cross-window OFFLINE immediately"
+    );
+
+    drop(mgr);
+    fs::remove_dir_all(&dir).ok();
+}

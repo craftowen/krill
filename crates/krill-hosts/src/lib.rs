@@ -676,8 +676,11 @@ mod tests {
         assert_eq!(HostManager::backoff_delay(5), Duration::from_millis(3_200));
         assert_eq!(HostManager::backoff_delay(6), Duration::from_secs(5));
         assert_eq!(HostManager::backoff_delay(10), Duration::from_secs(5));
-        // 30초가량 계속 실패한 기기(꺼짐)는 1분 간격으로만 다시 시도한다.
+        // 30초가량 계속 실패한 기기(꺼짐)는 60s → 120s → 180s → 300s 상한으로만 다시 시도한다.
         assert_eq!(HostManager::backoff_delay(11), Duration::from_secs(60));
-        assert_eq!(HostManager::backoff_delay(99), Duration::from_secs(60));
+        assert_eq!(HostManager::backoff_delay(12), Duration::from_secs(120));
+        assert_eq!(HostManager::backoff_delay(13), Duration::from_secs(180));
+        assert_eq!(HostManager::backoff_delay(14), Duration::from_secs(300));
+        assert_eq!(HostManager::backoff_delay(99), Duration::from_secs(300));
     }
 }

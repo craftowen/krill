@@ -10463,3 +10463,199 @@ fn host_aware_selection_remote_focus_empty_folder_hide_sleeping_and_removal(
     assert!(events[0].paths.contains(&PathBuf::from("/repo")));
     assert!(events[0].paths.contains(&sleep_wt));
 }
+
+#[gpui::test]
+fn expanding_collapsed_disconnected_remote_host_resets_backoff_and_emits_reconnect(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailSource {
+        polls: Arc<AtomicUsize>,
+    }
+    impl Source for FailSource {
+        fn fetch(&self) -> io::Result<Snapshot> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let reconnects = Arc::new(std::sync::Mutex::new(Vec::<HostId>::new()));
+    let seen_reconnects = Arc::clone(&reconnects);
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    let host = HostId::Remote("studio".into());
+    vcx.update(|window, cx| {
+        cx.subscribe(&view, move |_, e: &ReconnectHost, _| {
+            seen_reconnects.lock().unwrap().push(e.0.clone());
+        })
+        .detach();
+        let _ = window;
+    });
+    view.update(vcx, |s, cx| {
+        s.set_remote_host_source(
+            "studio",
+            "Studio",
+            HostStatus::Disconnected,
+            Arc::new(FailSource {
+                polls: Arc::clone(&polls),
+            }),
+            cx,
+        );
+        s.fold_host(&host, Some(false), cx);
+    });
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |s, _| s.is_host_collapsed(&host)));
+    let before_polls = polls.load(Ordering::SeqCst);
+    assert!(before_polls >= 1);
+
+    // Expanding the collapsed disconnected host immediately clears backoff, persists unfold,
+    // emits ReconnectHost, and triggers an immediate poll.
+    view.update(vcx, |s, cx| {
+        s.fold_host(&host, Some(true), cx);
+    });
+    vcx.run_until_parked();
+    assert!(!view.read_with(vcx, |s, _| s.is_host_collapsed(&host)));
+    assert_eq!(*reconnects.lock().unwrap(), vec![host]);
+    assert!(
+        polls.load(Ordering::SeqCst) > before_polls,
+        "expanding a disconnected host must poll immediately instead of waiting on backoff"
+    );
+}
+
+#[gpui::test]
+fn sync_remote_hosts_wakes_sleeping_backoff_poller_immediately_on_connected(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("krill-wake-poller-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("remote.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let fail_now = Arc::new(AtomicBool::new(true));
+    let fail_flag = Arc::clone(&fail_now);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let server = std::thread::spawn(move || {
+        use krill_proto::ipc::{self, ServerHello};
+        use krill_proto::screen::Msg as _;
+        listener.set_nonblocking(true).ok();
+        while !stop_srv.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if fail_flag.load(Ordering::Acquire) {
+                        drop(stream);
+                        continue;
+                    }
+                    let hello = ServerHello {
+                        proto_min: ipc::PROTO_MIN,
+                        proto_max: ipc::PROTO_MAX,
+                        features: ipc::FEATURES,
+                        build: "fixture".into(),
+                        instance_id: 1,
+                    };
+                    stream.write_all(&hello.encode().unwrap()).ok();
+                    if ipc::read_frame(&mut stream).ok().flatten().is_none() {
+                        continue;
+                    }
+                    while let Ok(Some((kind, body))) = ipc::read_frame(&mut stream) {
+                        let Ok(req) = krill_proto::control::Request::decode(kind, &body) else {
+                            break;
+                        };
+                        let reply = match req {
+                            krill_proto::control::Request::List => {
+                                krill_proto::control::Reply::Sessions(vec![])
+                            }
+                            krill_proto::control::Request::States => {
+                                krill_proto::control::Reply::States(vec![])
+                            }
+                            krill_proto::control::Request::SidebarSince { .. } => {
+                                krill_proto::control::Reply::SidebarSince {
+                                    revision: 1,
+                                    data: Some(Box::new(
+                                        krill_proto::control::SidebarData::default(),
+                                    )),
+                                }
+                            }
+                            krill_proto::control::Request::Sidebar => {
+                                krill_proto::control::Reply::Sidebar(
+                                    krill_proto::control::SidebarData::default(),
+                                )
+                            }
+                            krill_proto::control::Request::SessionAccounts => {
+                                krill_proto::control::Reply::SessionAccounts(vec![])
+                            }
+                            _ => krill_proto::control::Reply::Failed(
+                                krill_proto::control::Failure::BadRequest,
+                            ),
+                        };
+                        if stream.write_all(&reply.encode().unwrap()).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    cx.update(gpui_component::init);
+    let mgr = HostManager::new();
+    let status = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let status_cb = Arc::clone(&status);
+    let sock_cb = sock.clone();
+    let ext = krill_hosts::ExternalHost::new(
+        krill_hosts::RemoteHostSpec {
+            id: "iroh:wake".into(),
+            label: "Wake".into(),
+            address: "node".into(),
+            port: None,
+            identity_file: None,
+            remote_socket: None,
+        },
+        sock,
+        krill_hosts::HostConnectionInfo {
+            status: HostStatus::Disconnected,
+            detail: None,
+            error: None,
+        },
+        move || {
+            let s = sock_cb.clone();
+            let _ = status_cb.load(Ordering::Acquire);
+            krill_hosts::RemoteConnector::new(move || Ok(s.clone()), |_, _| {})
+        },
+    );
+    mgr.sync_external_hosts(vec![ext.clone()]);
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    view.update(vcx, |s, cx| s.sync_remote_hosts(&mgr, cx));
+    vcx.run_until_parked();
+    let fails_after_first = hits.load(Ordering::SeqCst);
+    assert!(fails_after_first >= 1);
+
+    // Host recovers while poller is sleeping in backoff.
+    fail_now.store(false, Ordering::Release);
+    status.store(1, Ordering::Release);
+    let mut recovered_ext = ext;
+    recovered_ext.info.status = HostStatus::Connected;
+    mgr.sync_external_hosts(vec![recovered_ext]);
+    view.update(vcx, |s, cx| s.sync_remote_hosts(&mgr, cx));
+    vcx.run_until_parked();
+    assert!(
+        hits.load(Ordering::SeqCst) > fails_after_first,
+        "transitioning to Connected must wake sleeping backoff poller immediately"
+    );
+
+    stop.store(true, Ordering::Release);
+    server.join().ok();
+    fs::remove_dir_all(&dir).ok();
+}

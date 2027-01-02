@@ -23,8 +23,24 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// 이만큼 잇달아 실패하면(약 30초) 꺼져 있는 기기로 보고 [`OFFLINE_BACKOFF`] 간격으로만 다시 시도한다.
 const OFFLINE_AFTER_FAILURES: u32 = 10;
-/// 꺼진 기기 재시도 간격. 사이드바 '다시 연결'([`HostManager::reconnect_now`])은 이 대기를 바로 푼다.
+/// 꺼진 기기 재시도 기본 간격(단계별 에스컬레이션: 60s → 120s → 180s → 300s 상한).
+/// 사이드바 '다시 연결'([`HostManager::reconnect_now`])은 이 대기를 바로 푼다.
 const OFFLINE_BACKOFF: Duration = Duration::from_secs(60);
+const OFFLINE_BACKOFF_SCHEDULE: [Duration; 4] = [
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(180),
+    Duration::from_secs(300),
+];
+/// 이미 오프라인 서킷에 진입한 호스트 프로브용 짧은 SSH 연결/조회/터널 준비 타임아웃.
+/// 최초 연결·정상 호스트·수동 재연결은 기존 넉넉한 타임아웃을 유지한다.
+const OFFLINE_CONNECT_TIMEOUT_SECS: u16 = 3;
+const OFFLINE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const OFFLINE_READY_TIMEOUT: Duration = Duration::from_secs(4);
+const NORMAL_QUERY_CONNECT_TIMEOUT_SECS: u16 = 5;
+const NORMAL_TUNNEL_CONNECT_TIMEOUT_SECS: u16 = 10;
+const NORMAL_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const NORMAL_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// 살아 있는 터널에서 요청이 이만큼 잇달아 시간 초과될 때만 터널을 내린다.
 /// 한 번에 내리면 느린 원격(Windows git 감시 등)마다 ssh를 새로 맺는다: 2026-12-03 tp-pc에서 한 시간에 약 775회.
 /// 정말 멈춘 터널은 이 횟수를 채우거나 ssh `ServerAlive`가 끊어 `reap_dead_tunnel`이 거둔다.
@@ -447,10 +463,18 @@ impl HostManager {
     }
 
     /// 연속 실패 횟수에 따른 지수 백오프 지연(200ms → 400ms → 800ms → 1.6s → 3.2s → 최대 5s).
-    /// [`OFFLINE_AFTER_FAILURES`]번을 넘기면 [`OFFLINE_BACKOFF`]로 늘려, 꺼진 기기에 ssh를 5초마다 띄우지 않는다.
+    /// [`OFFLINE_AFTER_FAILURES`]번을 넘기면 [`OFFLINE_BACKOFF_SCHEDULE`](60s → 120s → 180s → 300s)로
+    /// 늘려, 꺼진 기기에 ssh를 반복적으로 띄우지 않는다.
     pub fn backoff_delay(failures: u32) -> Duration {
         if failures > OFFLINE_AFTER_FAILURES {
-            return OFFLINE_BACKOFF;
+            let extra = failures.saturating_sub(OFFLINE_AFTER_FAILURES + 1);
+            let idx = usize::try_from(extra)
+                .unwrap_or(OFFLINE_BACKOFF_SCHEDULE.len() - 1)
+                .min(OFFLINE_BACKOFF_SCHEDULE.len() - 1);
+            return OFFLINE_BACKOFF_SCHEDULE
+                .get(idx)
+                .copied()
+                .unwrap_or(OFFLINE_BACKOFF);
         }
         let shift = failures.saturating_sub(1).min(5);
         let factor = 1u32.checked_shl(shift).unwrap_or(32);
@@ -1035,23 +1059,68 @@ impl HostManager {
         s.status = HostStatus::Connecting;
         let opts = s.spec.to_ssh_options();
         let generation = s.generation;
+        let is_offline_probe = s.failures >= OFFLINE_AFTER_FAILURES;
+        let (query_connect_secs, query_timeout, tunnel_connect_secs, ready_timeout) =
+            if is_offline_probe {
+                (
+                    OFFLINE_CONNECT_TIMEOUT_SECS,
+                    OFFLINE_QUERY_TIMEOUT,
+                    OFFLINE_CONNECT_TIMEOUT_SECS,
+                    OFFLINE_READY_TIMEOUT,
+                )
+            } else {
+                (
+                    NORMAL_QUERY_CONNECT_TIMEOUT_SECS,
+                    NORMAL_QUERY_TIMEOUT,
+                    NORMAL_TUNNEL_CONNECT_TIMEOUT_SECS,
+                    NORMAL_READY_TIMEOUT,
+                )
+            };
         drop(s);
         let started = if let (Some(local_dir), Some(ssh_bin)) = (&self.local_dir, &self.ssh_bin) {
             opts.validate()
-                .and_then(|()| ssh::resolve_remote_endpoint_with_linger_and_program(&opts, ssh_bin))
+                .and_then(|()| {
+                    ssh::resolve_remote_endpoint_with_linger_program_and_timeouts(
+                        &opts,
+                        ssh_bin,
+                        query_connect_secs,
+                        query_timeout,
+                    )
+                })
                 .and_then(|(remote, linger)| {
                     let local = ssh::local_socket_in(local_dir, &opts.destination)?;
-                    Tunnel::start_endpoint_with_program(&opts, local, &remote, ssh_bin)
-                        .map(|tunnel| (tunnel, linger))
+                    Tunnel::start_endpoint_with_program_and_timeouts(
+                        &opts,
+                        local,
+                        &remote,
+                        ssh_bin,
+                        tunnel_connect_secs,
+                        ready_timeout,
+                    )
+                    .map(|tunnel| (tunnel, linger))
                 })
         } else {
             let prog = ssh::ssh_program();
             opts.validate()
-                .and_then(|()| ssh::resolve_remote_endpoint_with_linger_and_program(&opts, &prog))
+                .and_then(|()| {
+                    ssh::resolve_remote_endpoint_with_linger_program_and_timeouts(
+                        &opts,
+                        &prog,
+                        query_connect_secs,
+                        query_timeout,
+                    )
+                })
                 .and_then(|(remote, linger)| {
                     let local = ssh::local_socket(&opts.destination)?;
-                    Tunnel::start_endpoint_with_program(&opts, local, &remote, &prog)
-                        .map(|tunnel| (tunnel, linger))
+                    Tunnel::start_endpoint_with_program_and_timeouts(
+                        &opts,
+                        local,
+                        &remote,
+                        &prog,
+                        tunnel_connect_secs,
+                        ready_timeout,
+                    )
+                    .map(|tunnel| (tunnel, linger))
                 })
         };
         let mut s = slot
@@ -1128,7 +1197,7 @@ impl HostManager {
                 s.next_retry_at = Some(until);
                 s.last_error = Some(message.clone());
                 s.status = HostStatus::Disconnected;
-                if delay == OFFLINE_BACKOFF
+                if delay >= OFFLINE_BACKOFF
                     && let Ok(mut offline) = OFFLINE.lock()
                 {
                     offline.insert(key, (until, message.clone()));
@@ -1246,6 +1315,7 @@ impl HostManager {
                 return;
             }
             if ok {
+                let key = (s.failures >= OFFLINE_AFTER_FAILURES).then(|| self.offline_key(&s.spec));
                 s.failures = 0;
                 s.timeouts = 0;
                 s.stream_eof_failures = 0;
@@ -1256,6 +1326,12 @@ impl HostManager {
                 s.next_retry_at = None;
                 s.last_error = None;
                 s.status = HostStatus::Connected;
+                drop(s);
+                if let Some(key) = key
+                    && let Ok(mut offline) = OFFLINE.lock()
+                {
+                    offline.remove(&key);
+                }
                 return;
             }
             // 이미 ensure_tunnel_socket에서 백오프가 걸린 상태라면 실패 횟수를 중복 증가시키지 않는다.

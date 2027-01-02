@@ -47,7 +47,7 @@ const CMD_NOT_FOUND: i32 = 9009;
 const SSH_FAILED: i32 = 255;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
-const READY_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(unix)]
 const POLL: Duration = Duration::from_millis(50);
 #[cfg(unix)]
@@ -170,9 +170,18 @@ pub(crate) fn reached_remote(status: std::process::ExitStatus) -> bool {
 /// # Errors
 /// 원격이 Windows로 보이지만 krill이 없거나 중계를 모르거나(구버전) 원격 krilld가 꺼져 있을 때 원인을 담는다.
 pub(crate) fn probe(opts: &SshOptions, ssh_bin: &OsStr) -> io::Result<Option<Probe>> {
-    let mut args = opts.common_args(5);
+    probe_with_timeouts(opts, ssh_bin, 5, PROBE_TIMEOUT)
+}
+
+pub(crate) fn probe_with_timeouts(
+    opts: &SshOptions,
+    ssh_bin: &OsStr,
+    connect_timeout_secs: u16,
+    probe_timeout: Duration,
+) -> io::Result<Option<Probe>> {
+    let mut args = opts.common_args(connect_timeout_secs);
     args.extend([opts.destination.clone(), format!("{COMMAND} {PROBE_FLAG}")]);
-    let out = super::run_ssh_output(ssh_bin, &args, PROBE_TIMEOUT)?;
+    let out = super::run_ssh_output(ssh_bin, &args, probe_timeout)?;
     classify(
         &String::from_utf8_lossy(&out.stdout),
         &String::from_utf8_lossy(&out.stderr),
@@ -296,15 +305,6 @@ fn cleanup_failed_master(child: &mut Child, control: Option<&std::path::Path>) {
 impl Relay {
     /// keepalive ssh를 띄워 원격 중계가 준비됐는지 확인한 뒤 `listener`의 연결마다 중계 ssh를 잇는다.
     /// 돌려준 `Child`(keepalive)의 stdin 파이프가 닫히면 원격 `krill __bridge --probe`와 ssh가 끝난다.
-    pub(crate) fn start(
-        opts: &SshOptions,
-        listener: UnixListener,
-        control: Option<&std::path::Path>,
-        ssh_bin: &OsStr,
-    ) -> io::Result<(Child, Self)> {
-        Self::start_with_timeout(opts, listener, control, ssh_bin, READY_TIMEOUT)
-    }
-
     pub(crate) fn start_with_timeout(
         opts: &SshOptions,
         listener: UnixListener,
