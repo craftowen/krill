@@ -468,6 +468,31 @@ pub(crate) enum BotCommand {
         color: String,
         json: bool,
     },
+    // Orchestration & cross-bot transcript reading
+    Delegate {
+        to_bot: String,
+        title: Option<String>,
+        prompt: String,
+        wait: bool,
+        timeout_secs: u64,
+        json: bool,
+    },
+    DelegationsList {
+        bot: Option<String>,
+        active_only: bool,
+        limit: Option<u32>,
+        json: bool,
+    },
+    DelegationGet {
+        delegation_id: String,
+        json: bool,
+    },
+    ReadChat {
+        bot: String,
+        session_id: Option<u64>,
+        limit: Option<u32>,
+        json: bool,
+    },
     // Packaging & External Import
     ExportZip {
         bot: String,
@@ -551,6 +576,7 @@ pub(crate) struct NewBotArgs {
     pub folder: Option<String>,
     pub slug: Option<String>,
     pub soul: Option<TextInputSource>,
+    pub can_orchestrate_bots: Option<bool>,
     pub json: bool,
 }
 
@@ -569,6 +595,7 @@ pub(crate) struct UpdateBotArgs {
     pub permission_mode: Option<Permission>,
     pub paused: Option<bool>,
     pub first_run_completed: Option<bool>,
+    pub can_orchestrate_bots: Option<bool>,
     pub look_around_enabled: Option<bool>,
     pub look_around_interval_secs: Option<u64>,
     pub look_around_max_suggestions: Option<u32>,
@@ -794,6 +821,10 @@ pub(crate) fn parse_command(
         "up-next" => parse_up_next(rest, default_bot),
         "schedules" | "schedule" => parse_schedules(rest, default_bot),
         "chats" => parse_chats(rest, default_bot),
+        "delegate" => parse_delegate(rest),
+        "delegations" => parse_delegations(rest, default_bot),
+        "delegation" => parse_delegation_get(rest),
+        "read" => parse_read_chat(rest, default_bot),
         "sessions" | "session" => parse_sessions(rest, default_bot),
         "reply" => parse_reply(rest, default_bot),
         "offer" => parse_offer(rest, default_bot),
@@ -1025,6 +1056,7 @@ fn parse_new(args: &[String]) -> Result<BotCommand, CliError> {
     let mut folder: Option<String> = None;
     let mut slug: Option<String> = None;
     let mut soul: Option<TextInputSource> = None;
+    let mut can_orchestrate_bots: Option<bool> = None;
     let mut json = false;
 
     let mut idx = 0usize;
@@ -1043,6 +1075,8 @@ fn parse_new(args: &[String]) -> Result<BotCommand, CliError> {
             effort = Some(val.to_owned());
         } else if let Some(val) = take_opt(args, &mut idx, "--permission")? {
             permission_mode = Some(parse_permission(val)?);
+        } else if let Some(val) = take_opt(args, &mut idx, "--orchestrate-bots")? {
+            can_orchestrate_bots = Some(parse_bool_flag(val, "--orchestrate-bots")?);
         } else if let Some(val) = take_opt(args, &mut idx, "--description")? {
             description = Some(val.to_owned());
         } else if let Some(val) = take_opt(args, &mut idx, "--emoji")? {
@@ -1111,6 +1145,7 @@ fn parse_new(args: &[String]) -> Result<BotCommand, CliError> {
         folder,
         slug,
         soul,
+        can_orchestrate_bots,
         json,
     }))
 }
@@ -1204,6 +1239,9 @@ fn parse_update(args: &[String], default_bot: Option<&str>) -> Result<BotCommand
             any_field = true;
         } else if let Some(val) = take_opt(args, &mut idx, "--first-run-completed")? {
             out.first_run_completed = Some(parse_bool_flag(val, "--first-run-completed")?);
+            any_field = true;
+        } else if let Some(val) = take_opt(args, &mut idx, "--orchestrate-bots")? {
+            out.can_orchestrate_bots = Some(parse_bool_flag(val, "--orchestrate-bots")?);
             any_field = true;
         } else if let Some(val) = take_opt(args, &mut idx, "--folder")? {
             out.workspace = FieldPatch::Set(val.to_owned());
@@ -4945,6 +4983,170 @@ fn is_valid_unix_zoneinfo(tz: &str) -> bool {
         }
     }
     false
+}
+
+fn parse_delegate(args: &[String]) -> Result<BotCommand, CliError> {
+    const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 120;
+    let mut to_bot: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut wait = false;
+    let mut timeout_secs = DEFAULT_WAIT_TIMEOUT_SECS;
+    let mut json = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--wait" {
+            wait = true;
+        } else if let Some(val) = take_opt(args, &mut idx, "--to")? {
+            to_bot = Some(val.to_owned());
+        } else if let Some(val) = take_opt(args, &mut idx, "--title")? {
+            title = Some(val.to_owned());
+        } else if let Some(val) = take_opt(args, &mut idx, "--timeout")? {
+            timeout_secs =
+                val.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                    CliError::usage("--timeout must be a positive integer (seconds)")
+                })?;
+        } else if arg == "--" {
+            positionals.extend(args[idx.saturating_add(1)..].iter().cloned());
+            break;
+        } else if !arg.starts_with('-') {
+            positionals.push(arg.clone());
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}' for delegate"
+            )));
+        }
+        idx = idx.saturating_add(1);
+    }
+
+    let (target, message_parts) = if let Some(target) = to_bot {
+        (target, positionals)
+    } else {
+        if positionals.len() < 2 {
+            return Err(CliError::usage(
+                "usage: krill bot delegate (--to <bot> <message> | <bot> <message>) [--title <t>] [--wait [--timeout <secs>]] [--json]",
+            ));
+        }
+        let target = positionals.remove(0);
+        (target, positionals)
+    };
+    let prompt = message_parts.join(" ").trim().to_owned();
+    if prompt.is_empty() {
+        return Err(CliError::usage("delegate requires a non-empty message"));
+    }
+    Ok(BotCommand::Delegate {
+        to_bot: target,
+        title,
+        prompt,
+        wait,
+        timeout_secs,
+        json,
+    })
+}
+
+fn parse_delegations(args: &[String], default_bot: Option<&str>) -> Result<BotCommand, CliError> {
+    let mut bot: Option<String> = None;
+    let mut active_only = false;
+    let mut limit: Option<u32> = None;
+    let mut json = false;
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--active" {
+            active_only = true;
+        } else if let Some(val) = take_opt(args, &mut idx, "--bot")? {
+            bot = Some(val.to_owned());
+        } else if let Some(val) = take_opt(args, &mut idx, "--limit")? {
+            limit = Some(
+                val.parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| CliError::usage("--limit must be a positive integer"))?,
+            );
+        } else if !arg.starts_with('-') && bot.is_none() {
+            bot = Some(arg.clone());
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}' for delegations"
+            )));
+        }
+        idx = idx.saturating_add(1);
+    }
+    let bot = bot.or_else(|| default_bot.map(ToOwned::to_owned));
+    Ok(BotCommand::DelegationsList {
+        bot,
+        active_only,
+        limit,
+        json,
+    })
+}
+
+fn parse_delegation_get(args: &[String]) -> Result<BotCommand, CliError> {
+    let mut delegation_id: Option<String> = None;
+    let mut json = false;
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--json" {
+            json = true;
+        } else if !arg.starts_with('-') && delegation_id.is_none() {
+            delegation_id = Some(arg.clone());
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}' for delegation"
+            )));
+        }
+        idx = idx.saturating_add(1);
+    }
+    let delegation_id = delegation_id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CliError::usage("usage: krill bot delegation <delegation-id> [--json]"))?;
+    Ok(BotCommand::DelegationGet {
+        delegation_id,
+        json,
+    })
+}
+
+fn parse_read_chat(args: &[String], default_bot: Option<&str>) -> Result<BotCommand, CliError> {
+    let mut bot: Option<String> = None;
+    let mut session_id: Option<u64> = None;
+    let mut limit: Option<u32> = None;
+    let mut json = false;
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--json" {
+            json = true;
+        } else if let Some(val) = take_opt(args, &mut idx, "--bot")? {
+            bot = Some(val.to_owned());
+        } else if let Some(val) = take_opt(args, &mut idx, "--session")? {
+            session_id = Some(
+                val.parse::<u64>()
+                    .map_err(|_| CliError::usage("--session must be a numeric session id"))?,
+            );
+        } else if let Some(val) = take_opt(args, &mut idx, "--limit")? {
+            limit = Some(
+                val.parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| CliError::usage("--limit must be a positive integer"))?,
+            );
+        } else if !arg.starts_with('-') && bot.is_none() {
+            bot = Some(arg.clone());
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected argument '{arg}' for read"
+            )));
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(BotCommand::ReadChat {
+        bot: require_bot(bot, default_bot, "read")?,
+        session_id,
+        limit,
+        json,
+    })
 }
 
 #[cfg(test)]

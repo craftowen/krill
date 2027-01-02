@@ -1730,6 +1730,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -1851,6 +1852,7 @@ mod tests {
             look_around: None,
             memory_tidy: None,
             mcp_tools: None,
+            can_orchestrate_bots: None,
         };
         assert!(matches!(
             mgr.handle_rpc(&registry, BotRpcRequest::UpdateBot(Box::new(update))),

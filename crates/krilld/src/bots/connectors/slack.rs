@@ -2236,6 +2236,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )

@@ -104,6 +104,7 @@ pub(crate) fn format_bot_detail(bot: &BotConfig, json: bool) -> Result<String, C
     )
     .ok();
     writeln!(out, "first_run_completed {}", bot.first_run_completed).ok();
+    writeln!(out, "orchestrate_bots {}", bot.can_orchestrate_bots).ok();
     writeln!(out, "folder      {}", bot.folder).ok();
     if let Some(ref ws) = bot.workspace {
         writeln!(out, "workspace   {ws}").ok();
@@ -1671,6 +1672,104 @@ pub(crate) fn format_avatar_updated(
             "updated avatar for {bot_id} ({mime}, {bytes} bytes)"
         ))
     }
+}
+
+pub(crate) fn format_delegation(
+    delegation: &krill_proto::bots::BotDelegation,
+    json: bool,
+) -> Result<String, CliError> {
+    if json {
+        return to_json(delegation);
+    }
+    let mut out = String::new();
+    writeln!(out, "id          {}", delegation.delegation_id).ok();
+    writeln!(out, "status      {}", delegation.status.as_str()).ok();
+    if let Some(ref from) = delegation.from_bot_id {
+        writeln!(out, "from        {from}").ok();
+    }
+    writeln!(out, "to          {}", delegation.to_bot_id).ok();
+    writeln!(out, "depth       {}", delegation.depth).ok();
+    if let Some(sid) = delegation.target_session_id {
+        writeln!(out, "session     {}", sid.0).ok();
+    }
+    if let Some(num) = delegation.target_item_number {
+        writeln!(out, "item        #{num}").ok();
+    }
+    if let Some(ref title) = delegation.title {
+        writeln!(out, "title       {title}").ok();
+    }
+    if let Some(ref summary) = delegation.result_summary {
+        writeln!(out, "result      {summary}").ok();
+    }
+    if let Some(ref err) = delegation.error {
+        writeln!(out, "error       {err}").ok();
+    }
+    Ok(out)
+}
+
+pub(crate) fn format_delegations(
+    delegations: &[krill_proto::bots::BotDelegation],
+    json: bool,
+) -> Result<String, CliError> {
+    if json {
+        return to_json(&delegations);
+    }
+    if delegations.is_empty() {
+        return Ok("No delegations found.\n".to_owned());
+    }
+    let mut out = String::new();
+    for d in delegations {
+        let item = d
+            .target_item_number
+            .map_or_else(String::new, |n| format!(" #{n}"));
+        let title = d.title.as_deref().unwrap_or(&d.prompt);
+        let preview: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let preview: String = preview.chars().take(60).collect();
+        writeln!(
+            out,
+            "{}  {:<10}  -> {}{}  {}",
+            d.delegation_id,
+            d.status.as_str(),
+            d.to_bot_id,
+            item,
+            preview
+        )
+        .ok();
+    }
+    Ok(out)
+}
+
+pub(crate) fn format_chat_transcript(
+    transcript: &krill_proto::bots::BotChatTranscript,
+    json: bool,
+) -> Result<String, CliError> {
+    if json {
+        return to_json(transcript);
+    }
+    let mut out = String::new();
+    let title = transcript.title.as_deref().unwrap_or("(untitled)");
+    writeln!(
+        out,
+        "bot={} session={} title={}{}",
+        transcript.bot_id,
+        transcript.session_id.0,
+        title,
+        if transcript.truncated {
+            " (truncated)"
+        } else {
+            ""
+        }
+    )
+    .ok();
+    if transcript.messages.is_empty() {
+        writeln!(out, "(no messages)").ok();
+        return Ok(out);
+    }
+    for msg in &transcript.messages {
+        let suffix = if msg.truncated { " [truncated]" } else { "" };
+        writeln!(out, "[{}] {}{suffix}", msg.role, msg.text).ok();
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

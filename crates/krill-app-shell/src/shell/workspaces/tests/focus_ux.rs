@@ -709,6 +709,7 @@ fn bot_tab_and_settings_modal_survive_closed_no_session_reconcile_and_provider_s
         look_around: None,
         memory_tidy: None,
         mcp_tools: None,
+        can_orchestrate_bots: None,
     };
 }
 

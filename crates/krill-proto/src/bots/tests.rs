@@ -843,6 +843,7 @@ fn bot_rpc_feature_bit_kinds_control_wiring_and_secret_redaction() {
             workspace: None,
             template_id: Some("pr-review".to_owned()),
             initial_soul: None,
+            can_orchestrate_bots: None,
         })),
         BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
             bot_id: bot_id.clone(),
@@ -862,6 +863,7 @@ fn bot_rpc_feature_bit_kinds_control_wiring_and_secret_redaction() {
             look_around: None,
             memory_tidy: None,
             mcp_tools: None,
+            can_orchestrate_bots: None,
         })),
         BotRpcRequest::DeleteBot {
             bot_id: bot_id.clone(),
@@ -1318,6 +1320,7 @@ fn v0317_wire_golden_bytes_unchanged() {
         workspace: None,
         template_id: Some("pr-review".to_owned()),
         initial_soul: None,
+        can_orchestrate_bots: None,
     }));
     let req_update = BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
         bot_id,
@@ -1337,6 +1340,7 @@ fn v0317_wire_golden_bytes_unchanged() {
         look_around: None,
         memory_tidy: None,
         mcp_tools: None,
+        can_orchestrate_bots: None,
     }));
     let req_ext = BotRpcRequest::ImportExternalBots {
         source: Some(ExternalBotSourceApp::Orca),
@@ -1447,6 +1451,7 @@ fn v2_rpc_roundtrip_read_only_and_debug_redaction() {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 slug: Some(slug.clone()),
                 avatar_color: Some("#336699".to_owned()),
@@ -1458,6 +1463,7 @@ fn v2_rpc_roundtrip_read_only_and_debug_redaction() {
                     prompt: "Review it".to_owned(),
                     enabled: true,
                 }],
+                can_orchestrate_bots: None,
             })),
             false,
         ),
@@ -1807,6 +1813,7 @@ fn v2_rpc_roundtrip_read_only_and_debug_redaction() {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 })),
             },
             false,
@@ -4982,6 +4989,7 @@ fn v0514_oneshot_schedule_events_and_folder_rpc_roundtrip() {
         look_around: None,
         memory_tidy: None,
         mcp_tools: None,
+        can_orchestrate_bots: None,
     }));
     let frame = req_update.encode().unwrap();
     let (kind, body) = crate::ipc::read_frame(&mut frame.as_slice())
@@ -5536,4 +5544,128 @@ fn bot_workroom_live_fields_keep_v060_binary_layout() {
     let live_body = body_of(live);
     assert!(live_body.len() > bare_body.len());
     assert!(live_body.starts_with(&bare_body));
+}
+
+#[test]
+fn bot_orchestrator_phase1_json_and_postcard_n_minus_1_compat() {
+    // Legacy bot.json missing `can_orchestrate_bots` defaults to false.
+    let default_bot = sample_bot_config();
+    let json = serde_json::to_string(&default_bot).unwrap();
+    assert!(!json.contains("can_orchestrate_bots"));
+    let decoded_legacy: BotConfig = serde_json::from_str(&json).unwrap();
+    assert!(!decoded_legacy.can_orchestrate_bots);
+
+    // `can_orchestrate_bots: true` round-trips cleanly over JSON and postcard RPC frames.
+    let mut orch_bot = sample_bot_config();
+    orch_bot.can_orchestrate_bots = true;
+    let orch_json = serde_json::to_string(&orch_bot).unwrap();
+    assert!(orch_json.contains("\"can_orchestrate_bots\":true"));
+    let orch_from_json: BotConfig = serde_json::from_str(&orch_json).unwrap();
+    assert!(orch_from_json.can_orchestrate_bots);
+
+    for resp in [
+        BotRpcResponse::Bot(Box::new(orch_bot.clone())),
+        BotRpcResponse::Bots(vec![default_bot.clone(), orch_bot.clone()]),
+        BotRpcResponse::ImportedExternalBots {
+            imported: vec![orch_bot.clone()],
+            candidates: Vec::new(),
+        },
+    ] {
+        let frame = resp.encode().unwrap();
+        let (kind, body) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(BotRpcResponse::decode(kind, &body).unwrap(), resp);
+    }
+
+    // CreateBot / CreateBotV2 / UpdateBot carry trailing `can_orchestrate_bots` only when Some.
+    for req in [
+        BotRpcRequest::CreateBot(Box::new(CreateBotParams {
+            name: "Orch".to_owned(),
+            agent_id: "claude".to_owned(),
+            description: String::new(),
+            emoji: None,
+            avatar: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            workspace: None,
+            template_id: None,
+            initial_soul: None,
+            can_orchestrate_bots: Some(true),
+        })),
+        BotRpcRequest::CreateBotV2(Box::new(CreateBotV2Params {
+            base: CreateBotParams {
+                name: "Orch2".to_owned(),
+                agent_id: "claude".to_owned(),
+                description: String::new(),
+                emoji: None,
+                avatar: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: None,
+                template_id: None,
+                initial_soul: None,
+                can_orchestrate_bots: Some(true),
+            },
+            slug: None,
+            avatar_color: None,
+            skills: Vec::new(),
+            events: Vec::new(),
+            can_orchestrate_bots: Some(false),
+        })),
+        BotRpcRequest::UpdateBot(Box::new(UpdateBotParams {
+            bot_id: orch_bot.id.clone(),
+            name: None,
+            description: None,
+            emoji: FieldPatch::Unchanged,
+            avatar: FieldPatch::Unchanged,
+            agent_id: None,
+            model: FieldPatch::Unchanged,
+            effort: FieldPatch::Unchanged,
+            permission_mode: None,
+            workspace: FieldPatch::Unchanged,
+            paused: None,
+            first_run_completed: None,
+            notifications: None,
+            schedules: None,
+            look_around: None,
+            memory_tidy: None,
+            mcp_tools: None,
+            can_orchestrate_bots: Some(true),
+        })),
+        BotRpcRequest::DelegateBotTask {
+            from_bot_id: Some(orch_bot.id.clone()),
+            from_session_id: Some(crate::SessionId(7)),
+            to_bot: "helper".to_owned(),
+            title: Some("Status check".to_owned()),
+            prompt: "Check CI".to_owned(),
+        },
+        BotRpcRequest::ListBotDelegations {
+            bot_id: Some(orch_bot.id.clone()),
+            active_only: true,
+            limit: Some(25),
+        },
+        BotRpcRequest::GetBotDelegation {
+            delegation_id: "dlg-abcdef123456".to_owned(),
+        },
+        BotRpcRequest::ReadBotChat {
+            bot_id: default_bot.id.clone(),
+            session_id: Some(crate::SessionId(9)),
+            limit: Some(20),
+        },
+    ] {
+        let frame = req.encode().unwrap();
+        let (kind, body) = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+        assert_eq!(BotRpcRequest::decode(kind, &body).unwrap(), req);
+    }
+
+    // Preamble includes Orchestrator Mode only when enabled, and remains cleanly strippable.
+    let regular_preamble = build_session_preamble(&default_bot, None, None, None, None, true);
+    assert!(!regular_preamble.contains("## Orchestrator Mode"));
+    let orch_preamble = build_session_preamble(&orch_bot, None, None, None, None, true);
+    assert!(orch_preamble.contains("## Orchestrator Mode"));
+    assert!(orch_preamble.contains("bot_delegate"));
+    assert!(orch_preamble.contains("bot_chat_read"));
+    let with_user = format!("{orch_preamble}\n\n@helper check CI");
+    assert_eq!(strip_launch_preamble(&with_user), Some("@helper check CI"));
 }

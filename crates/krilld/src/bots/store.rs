@@ -399,6 +399,10 @@ impl BotStore {
             None => None,
         };
         cfg.template_id.clone_from(&base.template_id);
+        cfg.can_orchestrate_bots = base
+            .can_orchestrate_bots
+            .or(params.can_orchestrate_bots)
+            .unwrap_or(false);
 
         let initial_soul = base
             .initial_soul
@@ -754,6 +758,9 @@ impl BotStore {
         if let Some(mcp_tools) = params.mcp_tools {
             validate_mcp_tools(&mcp_tools)?;
             bot.mcp_tools = mcp_tools;
+        }
+        if let Some(can_orchestrate_bots) = params.can_orchestrate_bots {
+            bot.can_orchestrate_bots = can_orchestrate_bots;
         }
         bot.updated_at_ms = now_ms;
         validate_connector_config(&bot.connectors)?;
@@ -3679,6 +3686,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -3714,6 +3722,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -3771,6 +3780,7 @@ mod tests {
             workspace: None,
             template_id: None,
             initial_soul: None,
+            can_orchestrate_bots: None,
         };
         let shop = store.create_bot(params("Shop"), 1_000).unwrap();
         // An existing name is refused, so no card offers a duplicate.
@@ -3834,6 +3844,7 @@ mod tests {
                     workspace: None,
                     template_id: Some("pr-review".to_owned()),
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -4030,6 +4041,7 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     slug: Some(BotSlug::new("custom-triage").unwrap()),
                     avatar_color: Some("#3366ff".to_owned()),
@@ -4041,6 +4053,7 @@ mod tests {
                         prompt: "Review the PR".to_owned(),
                         enabled: true,
                     }],
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -4072,11 +4085,13 @@ mod tests {
                             workspace: None,
                             template_id: None,
                             initial_soul: None,
+                            can_orchestrate_bots: None,
                         },
                         slug: Some(BotSlug::new("custom-triage").unwrap()),
                         avatar_color: None,
                         skills: Vec::new(),
                         events: Vec::new(),
+                        can_orchestrate_bots: None,
                     },
                     1_100,
                 )
@@ -4178,6 +4193,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -4205,6 +4221,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
                 2_000,
             )
@@ -4249,6 +4266,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             },
             1_000,
         );
@@ -4268,6 +4286,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -4457,6 +4476,7 @@ mod tests {
             workspace: None,
             template_id: None,
             initial_soul: None,
+            can_orchestrate_bots: None,
         };
 
         let first = store.create_bot(mk("쇼핑봇"), 1_000).unwrap();
@@ -4504,6 +4524,7 @@ mod tests {
                     avatar_color: None,
                     skills: Vec::new(),
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 },
                 3_500,
             )
@@ -4544,6 +4565,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -4574,6 +4596,7 @@ mod tests {
                     notifications: None,
                     schedules: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
                 2_000,
             )
@@ -4635,6 +4658,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -4683,11 +4707,13 @@ mod tests {
                         workspace: None,
                         template_id: Some(tpl.id.to_owned()),
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     slug: Some(tpl_slug.clone()),
                     avatar_color: None,
                     skills: Vec::new(),
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -4712,11 +4738,13 @@ mod tests {
                         workspace: None,
                         template_id: Some(tpl.id.to_owned()),
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     slug: Some(tpl_slug.clone()),
                     avatar_color: None,
                     skills: Vec::new(),
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 },
                 2_000,
             )
@@ -4745,11 +4773,13 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     slug: None,
                     avatar_color: None,
                     skills: Vec::new(),
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 },
                 3_000,
             )
@@ -4780,6 +4810,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -4965,6 +4996,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -5003,6 +5035,7 @@ mod tests {
             workspace: Some("/tmp/bad\npath".to_owned()),
             template_id: None,
             initial_soul: None,
+            can_orchestrate_bots: None,
         };
         assert!(store.create_bot(with_newline, 1_000).is_err());
 
@@ -5018,6 +5051,7 @@ mod tests {
             workspace: Some(format!("/tmp/{}", "a".repeat(4100))),
             template_id: None,
             initial_soul: None,
+            can_orchestrate_bots: None,
         };
         assert!(store.create_bot(with_long, 2_000).is_err());
 
@@ -5033,6 +5067,7 @@ mod tests {
             workspace: Some("  /tmp/good-project  ".to_owned()),
             template_id: None,
             initial_soul: None,
+            can_orchestrate_bots: None,
         };
         let bot = store.create_bot(valid, 3_000).unwrap();
         assert_eq!(bot.workspace.as_deref(), Some("/tmp/good-project"));
@@ -5133,11 +5168,13 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     slug: None,
                     avatar_color: None,
                     skills: Vec::new(),
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 },
                 2_000,
             )
@@ -5167,6 +5204,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -5393,11 +5431,13 @@ mod tests {
                         workspace: Some("/tmp/bad\nws".to_owned()),
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     slug: None,
                     avatar_color: None,
                     skills: Vec::new(),
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -5422,11 +5462,13 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     slug: None,
                     avatar_color: None,
                     skills: Vec::new(),
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 },
                 1_500,
             )
@@ -5449,6 +5491,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 2_000,
             )
@@ -5488,6 +5531,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -5578,6 +5622,7 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     ts,
                 )
@@ -5681,6 +5726,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -5710,11 +5756,13 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     slug: None,
                     avatar_color: None,
                     skills: Vec::new(),
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 },
                 2_000,
             )
@@ -5739,11 +5787,13 @@ mod tests {
                         workspace: None,
                         template_id: Some(tpl.id.to_owned()),
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     slug: None,
                     avatar_color: None,
                     skills: Vec::new(),
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 },
                 3_000,
             )

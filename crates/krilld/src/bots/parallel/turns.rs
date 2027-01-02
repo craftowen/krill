@@ -33,7 +33,7 @@ impl BotsManager {
     }
 
     /// `true` while the session runs or still has a message to run.
-    pub(super) fn has_work(&self, session_id: SessionId) -> bool {
+    pub(crate) fn has_work(&self, session_id: SessionId) -> bool {
         self.is_busy(session_id) || self.runtime.has_queued_turns(session_id)
     }
 

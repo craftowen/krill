@@ -53,7 +53,8 @@ pub(crate) fn read_timeout_for(req: &BotRpcRequest) -> Duration {
         | BotRpcRequest::RetryBotKickoff { .. }
         | BotRpcRequest::SendBotRunAgain { .. }
         | BotRpcRequest::SendBotMail { .. }
-        | BotRpcRequest::ResetBotChat { .. } => IO_WAKE_READ_TIMEOUT,
+        | BotRpcRequest::ResetBotChat { .. }
+        | BotRpcRequest::DelegateBotTask { .. } => IO_WAKE_READ_TIMEOUT,
         _ => IO_READ_TIMEOUT,
     }
 }
@@ -74,7 +75,7 @@ Lifecycle:
   new|create <name> [--template <id>] [--agent <id>] [--model <m>] [--effort <lvl>]
              [--permission <manual|yolo>] [--description <text>] [--emoji <str>]
              [--avatar <str>] [--avatar-color <hex>] [--skills <a,b>]
-             [--project <path>|--folder <path>]
+             [--project <path>|--folder <path>] [--orchestrate-bots <on|off>]
              [--slug <slug>] [--soul <text> | --soul-file <path>] [--json]
   show <bot> [--json]
   update <bot> [--name <n>] [--description <d>] [--agent <id>] [--model <m>|--clear-model]
@@ -82,6 +83,7 @@ Lifecycle:
                [--avatar <a>|--clear-avatar] [--avatar-color <hex>|--clear-avatar-color]
                [--project <p>|--folder <p>|--clear-project|--clear-workspace]
                [--permission <manual|yolo>]
+               [--orchestrate-bots <on|off>]
                [--first-run-completed <on|off>] [--pause|--resume]
                [--look-around <on|off>] [--look-around-interval <secs>]
                [--look-around-max <n>] [--look-around-weekdays <on|off>]
@@ -137,6 +139,10 @@ Look Around, Schedules, Sessions & Messaging:
   reply [<bot>] (<text> | --text <text>) [--link <external-id>] [--file <path>...] [--react <emoji>] [--json]
   send --to bot:<slug> [--from <sender>] [--type status|question|handoff]
        [--subject <text>] [--thread <id>] <message> [--json]
+  delegate (--to <bot> <message> | <bot> <message>) [--title <t>] [--wait [--timeout <secs>]] [--json]
+  delegations [<bot>] [--active] [--limit <N>] [--json]
+  delegation <delegation-id> [--json]
+  read <bot> [--session <id>] [--limit <N>] [--json]
   groups [ls | create <name> --members <a,b> [--description <text>]
           | update <id> [--name <n>] [--description <d>] [--members <a,b>]
           | rm <id> | reorder <id1,id2,...> | new-thread <id> [--title <t>]

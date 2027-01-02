@@ -762,11 +762,13 @@ impl View {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             },
             slug: None,
             avatar_color,
             skills: Vec::new(),
             events: Vec::new(),
+            can_orchestrate_bots: None,
         };
 
         self.import_dialog.creating = true;

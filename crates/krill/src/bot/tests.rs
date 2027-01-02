@@ -4345,3 +4345,180 @@ fn p1_cli_schedules_add_once_in_and_at_parse_and_format() {
     assert!(out.contains("[once] @1800000000000"));
     assert!(out.contains("1799999999000"));
 }
+
+#[test]
+fn bot_orchestrator_cli_parse_exec_and_format() {
+    use krill_proto::bots::{
+        BotChatReadMessage, BotChatTranscript, BotDelegation, BotDelegationStatus,
+    };
+
+    let mut empty = Cursor::new(Vec::<u8>::new());
+    let mut orch_bot = sample_bot();
+    orch_bot.can_orchestrate_bots = true;
+
+    // `new --orchestrate-bots on` + `show` displays orchestrate_bots.
+    let mut client = MockClient::new([BotRpcResponse::Bot(Box::new(orch_bot.clone()))]);
+    let out = execute_online(
+        parse_command(
+            &s(&[
+                "new",
+                "Chief",
+                "--agent",
+                "claude",
+                "--orchestrate-bots",
+                "on",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut client,
+        &mut empty,
+        1_700_000_000_000,
+        |_| None,
+    )
+    .unwrap();
+    assert!(out.contains("orchestrate_bots true"), "{out}");
+    match client.recorded.first() {
+        Some(BotRpcRequest::CreateBotV2(p)) => {
+            assert_eq!(p.base.can_orchestrate_bots, Some(true));
+            assert_eq!(p.can_orchestrate_bots, Some(true));
+        }
+        other => panic!("expected CreateBotV2, got {other:?}"),
+    }
+
+    // `update --orchestrate-bots off`
+    let mut client = MockClient::new([
+        BotRpcResponse::Bot(Box::new(orch_bot.clone())),
+        BotRpcResponse::Bot(Box::new(sample_bot())),
+    ]);
+    execute_online(
+        parse_command(
+            &s(&["update", "bot-pr-1", "--orchestrate-bots", "off"]),
+            None,
+        )
+        .unwrap(),
+        &mut client,
+        &mut empty,
+        1_700_000_000_000,
+        |_| None,
+    )
+    .unwrap();
+    assert!(matches!(
+        client.recorded.last(),
+        Some(BotRpcRequest::UpdateBot(p)) if p.can_orchestrate_bots == Some(false)
+    ));
+
+    let sample_dlg = BotDelegation {
+        delegation_id: "dlg-abcdef123456".to_owned(),
+        from_bot_id: Some(orch_bot.id.clone()),
+        from_session_id: Some(SessionId(1)),
+        to_bot_id: BotId::new("bot-worker").unwrap(),
+        target_session_id: Some(SessionId(2)),
+        target_item_uid: Some("item-1".to_owned()),
+        target_item_number: Some(3),
+        title: Some("Review PR".to_owned()),
+        prompt: "Check diff".to_owned(),
+        depth: 1,
+        chain: vec![orch_bot.id.clone()],
+        status: BotDelegationStatus::Completed,
+        result_summary: Some("Looks good".to_owned()),
+        error: None,
+        created_at_ms: 100,
+        updated_at_ms: 200,
+        completed_at_ms: Some(200),
+    };
+
+    // `delegate --to <bot> --title ... <message>`
+    let mut client = MockClient::new([BotRpcResponse::BotDelegation(Box::new(sample_dlg.clone()))]);
+    let out = execute_online(
+        parse_command(
+            &s(&[
+                "delegate",
+                "--to",
+                "bot-worker",
+                "--title",
+                "Review PR",
+                "Check diff",
+            ]),
+            None,
+        )
+        .unwrap(),
+        &mut client,
+        &mut empty,
+        1_700_000_000_000,
+        |_| None,
+    )
+    .unwrap();
+    assert!(out.contains("dlg-abcdef123456"), "{out}");
+    assert!(out.contains("completed"), "{out}");
+    assert!(out.contains("#3"), "{out}");
+
+    // Positional `delegate <bot> <message>`
+    let parsed_pos = parse_command(&s(&["delegate", "bot-worker", "check", "ci"]), None).unwrap();
+    assert!(matches!(
+        parsed_pos,
+        super::parse::BotCommand::Delegate {
+            ref to_bot,
+            ref prompt,
+            ..
+        } if to_bot == "bot-worker" && prompt == "check ci"
+    ));
+
+    // `delegations --active --limit 5`
+    let mut client = MockClient::new([BotRpcResponse::BotDelegations(vec![sample_dlg.clone()])]);
+    let out = execute_online(
+        parse_command(&s(&["delegations", "--active", "--limit", "5"]), None).unwrap(),
+        &mut client,
+        &mut empty,
+        1_700_000_000_000,
+        |_| None,
+    )
+    .unwrap();
+    assert!(out.contains("dlg-abcdef123456"), "{out}");
+
+    // `delegation <id> --json`
+    let mut client = MockClient::new([BotRpcResponse::BotDelegation(Box::new(sample_dlg))]);
+    let out = execute_online(
+        parse_command(&s(&["delegation", "dlg-abcdef123456", "--json"]), None).unwrap(),
+        &mut client,
+        &mut empty,
+        1_700_000_000_000,
+        |_| None,
+    )
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["delegation_id"], "dlg-abcdef123456");
+
+    // `read <bot> --session 2 --limit 10`
+    let mut client = MockClient::new([
+        BotRpcResponse::Bot(Box::new(orch_bot.clone())),
+        BotRpcResponse::BotChatTranscript(Box::new(BotChatTranscript {
+            bot_id: orch_bot.id.clone(),
+            session_id: SessionId(2),
+            title: Some("Home".to_owned()),
+            kind: Some(krill_proto::bots::BotSessionKind::Home),
+            messages: vec![BotChatReadMessage {
+                seq: 1,
+                role: "assistant".to_owned(),
+                text: "All green".to_owned(),
+                created_at_ms: 100,
+                truncated: false,
+            }],
+            truncated: false,
+        })),
+    ]);
+    let out = execute_online(
+        parse_command(
+            &s(&["read", "bot-pr-1", "--session", "2", "--limit", "10"]),
+            None,
+        )
+        .unwrap(),
+        &mut client,
+        &mut empty,
+        1_700_000_000_000,
+        |_| None,
+    )
+    .unwrap();
+    assert!(out.contains("All green"), "{out}");
+    assert!(out.contains("session=2"), "{out}");
+}

@@ -17,12 +17,13 @@ use krill_proto::bots::catalog::{
 use krill_proto::bots::home::append_memory_fact;
 use krill_proto::bots::package::{BotPackageExportOptions, import_bot_zip};
 use krill_proto::bots::{
-    AskAdvice, AskAdviceCode, BotConfig, BotGroupReplyAudience, BotId, BotItem, BotItemActor,
-    BotItemDecision, BotItemEvent, BotItemEventKind, BotItemLink, BotItemStatus, BotItemsPage,
-    BotMcpAuthKind, BotMcpToolConfig, BotRpcRequest, BotRpcResponse, BotScheduleConfig, BotSlug,
-    CreateBotItemParams, CreateBotParams, CreateBotV2Params, FieldPatch, GoogleServicesConfig,
-    MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams, UpdateBotItemParams, UpdateBotParams,
-    bot_item_ask_advice, bot_item_ask_advice_without, validate_bot_slug,
+    AskAdvice, AskAdviceCode, BotConfig, BotDelegation, BotGroupReplyAudience, BotId, BotItem,
+    BotItemActor, BotItemDecision, BotItemEvent, BotItemEventKind, BotItemLink, BotItemStatus,
+    BotItemsPage, BotMcpAuthKind, BotMcpToolConfig, BotRpcRequest, BotRpcResponse,
+    BotScheduleConfig, BotSlug, CreateBotItemParams, CreateBotParams, CreateBotV2Params,
+    FieldPatch, GoogleServicesConfig, MAX_RPC_ZIP_BYTES, UpdateBotExtrasParams,
+    UpdateBotItemParams, UpdateBotParams, bot_item_ask_advice, bot_item_ask_advice_without,
+    validate_bot_slug,
 };
 
 use super::format;
@@ -905,6 +906,79 @@ where
             };
             format::format_recent_chats(&cfg.name, &chats, now_ms, json)
         }
+        BotCommand::Delegate {
+            to_bot,
+            title,
+            prompt,
+            wait,
+            timeout_secs,
+            json,
+        } => {
+            let from_session_id = get_env("MK_PANE_ID")
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .map(SessionId);
+            let resp = client.call(BotRpcRequest::DelegateBotTask {
+                from_bot_id: None,
+                from_session_id,
+                to_bot,
+                title,
+                prompt,
+            })?;
+            let BotRpcResponse::BotDelegation(mut delegation) = resp else {
+                return Err(CliError::fail("unexpected reply for DelegateBotTask"));
+            };
+            if wait && !delegation.status.is_terminal() {
+                *delegation = wait_for_delegation(client, &delegation.delegation_id, timeout_secs)?;
+            }
+            format::format_delegation(&delegation, json)
+        }
+        BotCommand::DelegationsList {
+            bot,
+            active_only,
+            limit,
+            json,
+        } => {
+            let bot_id = match bot {
+                Some(ref b) => Some(resolve_bot_id(client, b)?),
+                None => None,
+            };
+            let resp = client.call(BotRpcRequest::ListBotDelegations {
+                bot_id,
+                active_only,
+                limit,
+            })?;
+            let BotRpcResponse::BotDelegations(list) = resp else {
+                return Err(CliError::fail("unexpected reply for ListBotDelegations"));
+            };
+            format::format_delegations(&list, json)
+        }
+        BotCommand::DelegationGet {
+            delegation_id,
+            json,
+        } => {
+            let resp = client.call(BotRpcRequest::GetBotDelegation { delegation_id })?;
+            let BotRpcResponse::BotDelegation(delegation) = resp else {
+                return Err(CliError::fail("unexpected reply for GetBotDelegation"));
+            };
+            format::format_delegation(&delegation, json)
+        }
+        BotCommand::ReadChat {
+            bot,
+            session_id,
+            limit,
+            json,
+        } => {
+            let bot_id = resolve_bot_id(client, &bot)?;
+            let resp = client.call(BotRpcRequest::ReadBotChat {
+                bot_id,
+                session_id: session_id.map(SessionId),
+                limit,
+            })?;
+            let BotRpcResponse::BotChatTranscript(transcript) = resp else {
+                return Err(CliError::fail("unexpected reply for ReadBotChat"));
+            };
+            format::format_chat_transcript(&transcript, json)
+        }
         BotCommand::SessionsList { bot, json } => {
             let bot_id = match bot {
                 Some(ref b) => Some(resolve_bot_id(client, b)?),
@@ -1547,6 +1621,7 @@ where
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: Some(tools),
+                can_orchestrate_bots: None,
             })))?;
             let BotRpcResponse::Bot(updated) = resp else {
                 return Err(CliError::fail("unexpected reply for UpdateBot"));
@@ -1613,6 +1688,7 @@ where
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: Some(tools),
+                can_orchestrate_bots: None,
             })))?;
             let BotRpcResponse::Bot(updated) = resp else {
                 return Err(CliError::fail("unexpected reply for UpdateBot"));
@@ -1863,6 +1939,7 @@ fn update_bot_schedules(
         look_around: None,
         memory_tidy: None,
         mcp_tools: None,
+        can_orchestrate_bots: None,
     })))?;
     let BotRpcResponse::Bot(updated) = resp else {
         return Err(CliError::fail("unexpected reply for UpdateBot"));
@@ -1915,11 +1992,13 @@ fn exec_new<R: Read>(
             workspace: args.folder,
             template_id: args.template_id,
             initial_soul,
+            can_orchestrate_bots: args.can_orchestrate_bots,
         },
         slug,
         avatar_color: args.avatar_color,
         skills: args.skills,
         events: Vec::new(),
+        can_orchestrate_bots: args.can_orchestrate_bots,
     })))?;
     let BotRpcResponse::Bot(cfg) = resp else {
         return Err(CliError::fail("unexpected reply for CreateBotV2"));
@@ -2010,6 +2089,7 @@ fn exec_update(args: UpdateBotArgs, client: &mut dyn BotClient) -> Result<String
         || !args.workspace.is_unchanged()
         || args.paused.is_some()
         || args.first_run_completed.is_some()
+        || args.can_orchestrate_bots.is_some()
         || notifications.is_some()
         || look_around.is_some()
         || memory_tidy.is_some();
@@ -2034,6 +2114,7 @@ fn exec_update(args: UpdateBotArgs, client: &mut dyn BotClient) -> Result<String
             look_around,
             memory_tidy,
             mcp_tools: None,
+            can_orchestrate_bots: args.can_orchestrate_bots,
         })))?;
         let BotRpcResponse::Bot(updated) = resp else {
             return Err(CliError::fail("unexpected reply for UpdateBot"));
@@ -2667,6 +2748,7 @@ fn exec_tools_add(args: ToolsAddArgs, client: &mut dyn BotClient) -> Result<Stri
         look_around: None,
         memory_tidy: None,
         mcp_tools: Some(tools),
+        can_orchestrate_bots: None,
     })))?;
     let BotRpcResponse::Bot(updated) = resp else {
         return Err(CliError::fail("unexpected reply for UpdateBot"));
@@ -3292,6 +3374,31 @@ fn resolve_reply_file_paths_in(cwd: &Path, files: Vec<String>) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn wait_for_delegation(
+    client: &mut dyn BotClient,
+    delegation_id: &str,
+    timeout_secs: u64,
+) -> Result<BotDelegation, CliError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(CliError::fail(format!(
+                "timed out waiting for delegation {delegation_id} after {timeout_secs}s"
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let resp = client.call(BotRpcRequest::GetBotDelegation {
+            delegation_id: delegation_id.to_owned(),
+        })?;
+        let BotRpcResponse::BotDelegation(delegation) = resp else {
+            return Err(CliError::fail("unexpected reply for GetBotDelegation"));
+        };
+        if delegation.status.is_terminal() {
+            return Ok(*delegation);
+        }
+    }
 }
 
 #[cfg(test)]

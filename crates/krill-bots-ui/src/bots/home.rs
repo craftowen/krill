@@ -1418,6 +1418,7 @@ impl View {
             look_around: None,
             memory_tidy: None,
             mcp_tools: None,
+            can_orchestrate_bots: None,
         };
         self.patch_bot(params, cx);
     }

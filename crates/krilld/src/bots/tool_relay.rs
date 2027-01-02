@@ -98,6 +98,12 @@ pub trait BuiltinMcpHandler: Send + Sync {
         tool_name: &str,
         arguments: &Value,
     ) -> Result<String, String>;
+
+    /// Returns `true` when `bot_id` has orchestrator permission (`can_orchestrate_bots = true`)
+    /// so `tools/list` exposes bot-delegation and cross-bot read tools only to orchestrators.
+    fn can_orchestrate_bots(&self, _bot_id: &BotId) -> bool {
+        false
+    }
 }
 
 /// Resolved stdio MCP server ready to be handed cleanly to agent launch configuration.
@@ -1136,11 +1142,15 @@ fn handle_builtin_mcp_request(
             })
         }
         "ping" => json!({ "jsonrpc": "2.0", "id": resp_id, "result": {} }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": resp_id,
-            "result": { "tools": builtin_tools_schema() }
-        }),
+        "tools/list" => {
+            let include_orchestrator =
+                handler.is_some_and(|h| h.can_orchestrate_bots(&grant.bot_id));
+            json!({
+                "jsonrpc": "2.0",
+                "id": resp_id,
+                "result": { "tools": builtin_tools_schema_for(include_orchestrator) }
+            })
+        }
         "tools/call" => {
             let tool_name = params
                 .get("name")
@@ -1224,7 +1234,61 @@ fn is_builtin_tool_name(name: &str) -> bool {
             | "access_list"
             | "ask_owner"
             | "reply"
+            | "bot_delegate"
+            | "bot_delegations_list"
+            | "bot_chat_read"
     )
+}
+
+fn builtin_tools_schema_for(include_orchestrator: bool) -> Value {
+    let mut tools = builtin_tools_schema();
+    if include_orchestrator && let Some(arr) = tools.as_array_mut() {
+        arr.extend(orchestrator_builtin_tools_schema());
+    }
+    tools
+}
+
+fn orchestrator_builtin_tools_schema() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "bot_delegate",
+            "description": "Delegate a task to another bot. Structured targets route automatically through their Home placement router (running immediately when idle or spawning a parallel work item when busy). Requires can_orchestrate_bots permission.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to_bot": { "type": "string", "description": "Target bot ID, slug, or display name." },
+                    "prompt": { "type": "string", "description": "Clear task prompt to send to the target bot." },
+                    "title": { "type": "string", "description": "Optional short title for the delegated task." }
+                },
+                "required": ["to_bot", "prompt"]
+            }
+        }),
+        json!({
+            "name": "bot_delegations_list",
+            "description": "List bot-to-bot delegations or inspect a single delegation by delegation_id. Requires can_orchestrate_bots permission.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "delegation_id": { "type": "string", "description": "Optional specific delegation ID to fetch." },
+                    "active_only": { "type": "boolean", "description": "When true, return only running or needs_you delegations." },
+                    "limit": { "type": "integer", "description": "Maximum number of delegations to return." }
+                }
+            }
+        }),
+        json!({
+            "name": "bot_chat_read",
+            "description": "Read bounded recent messages from another bot's chat session (defaults to its latest active or Home session). When session_id is omitted, also returns a summary of recent chats. Requires can_orchestrate_bots permission.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bot": { "type": "string", "description": "Target bot ID, slug, or display name." },
+                    "session_id": { "type": "integer", "description": "Optional session ID belonging to the target bot." },
+                    "limit": { "type": "integer", "description": "Maximum number of messages to return (default 20, max 100)." }
+                },
+                "required": ["bot"]
+            }
+        }),
+    ]
 }
 
 fn builtin_tools_schema() -> Value {

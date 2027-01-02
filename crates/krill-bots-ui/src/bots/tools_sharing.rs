@@ -519,6 +519,7 @@ impl View {
                                 look_around: None,
                                 memory_tidy: None,
                                 mcp_tools: Some(tools),
+                                can_orchestrate_bots: None,
                             })),
                         );
                         if let Err(err) = update {
@@ -550,6 +551,7 @@ impl View {
                                 look_around: None,
                                 memory_tidy: None,
                                 mcp_tools: Some(tools),
+                                can_orchestrate_bots: None,
                             })),
                         )?;
                         if let Some(secret_ref) = secret_to_delete_after {
@@ -656,6 +658,7 @@ impl View {
                             look_around: None,
                             memory_tidy: None,
                             mcp_tools: Some(tools),
+                            can_orchestrate_bots: None,
                         })),
                     )?;
                     drop(rpc(&BotRpcRequest::DeleteSecret { secret_ref }));

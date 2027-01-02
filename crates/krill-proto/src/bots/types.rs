@@ -1018,6 +1018,10 @@ pub struct BotConfig {
     pub members: Vec<BotMember>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// When `true`, this bot's owner-private sessions may read other bots' recent chats/transcripts
+    /// and delegate tasks to other bots. Kept out of the frozen v0.4.4 postcard layout and carried
+    /// as an optional trailing wire byte on `BotRpcResponse` for N-1 compatibility.
+    pub can_orchestrate_bots: bool,
 }
 
 impl Serialize for BotConfig {
@@ -1079,6 +1083,8 @@ impl Serialize for BotConfig {
             members: &'a [BotMember],
             created_at_ms: u64,
             updated_at_ms: u64,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            can_orchestrate_bots: bool,
         }
         if serializer.is_human_readable() {
             Human {
@@ -1108,6 +1114,7 @@ impl Serialize for BotConfig {
                 members: &self.members,
                 created_at_ms: self.created_at_ms,
                 updated_at_ms: self.updated_at_ms,
+                can_orchestrate_bots: self.can_orchestrate_bots,
             }
             .serialize(serializer)
         } else {
@@ -1245,6 +1252,8 @@ impl<'de> Deserialize<'de> for BotConfig {
             created_at_ms: u64,
             #[serde(default)]
             updated_at_ms: u64,
+            #[serde(default)]
+            can_orchestrate_bots: bool,
         }
         if deserializer.is_human_readable() {
             let h = Human::deserialize(deserializer)?;
@@ -1275,6 +1284,7 @@ impl<'de> Deserialize<'de> for BotConfig {
                 members: h.members,
                 created_at_ms: h.created_at_ms,
                 updated_at_ms: h.updated_at_ms,
+                can_orchestrate_bots: h.can_orchestrate_bots,
             })
         } else {
             let w = WireV044::deserialize(deserializer)?;
@@ -1305,6 +1315,7 @@ impl<'de> Deserialize<'de> for BotConfig {
                 members: w.members,
                 created_at_ms: w.created_at_ms,
                 updated_at_ms: w.updated_at_ms,
+                can_orchestrate_bots: false,
             })
         }
     }
@@ -1348,6 +1359,7 @@ impl BotConfig {
             members: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            can_orchestrate_bots: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -3576,3 +3588,112 @@ pub struct BotQueuedPromptPromoted {
 /// route (`parallel`, `steer`, `queue`) of an owner message, or `result` for a task's answer;
 /// `ChatItem.tool_id` carries the item uid.
 pub const CHAT_ITEM_ROW_PREFIX: &str = "krill:item:";
+
+/// `ChatItem.tool_name` prefix of orchestrator chat rows tracking bot-to-bot delegations.
+/// The suffix names the event (`created`, `needs_you`, `completed`, `failed`, `canceled`);
+/// `ChatItem.tool_id` carries `delegation_id`.
+pub const CHAT_DELEGATION_ROW_PREFIX: &str = "krill:delegation:";
+
+/// Maximum bot-to-bot delegation nesting depth (orchestrator fan-out delegates all run at depth 1).
+pub const MAX_BOT_DELEGATION_DEPTH: u32 = 4;
+
+/// Default number of messages returned by [`super::BotRpcRequest::ReadBotChat`].
+pub const DEFAULT_BOT_CHAT_READ_LIMIT: u32 = 20;
+
+/// Maximum number of messages returned by [`super::BotRpcRequest::ReadBotChat`].
+pub const MAX_BOT_CHAT_READ_LIMIT: u32 = 100;
+
+/// Maximum UTF-8 byte length preserved for a single message in [`BotChatTranscript`].
+pub const MAX_BOT_CHAT_READ_MESSAGE_BYTES: usize = 16 * 1024;
+
+/// Maximum aggregate UTF-8 text byte budget for [`BotChatTranscript`] (well below IPC 1 MiB limit).
+pub const MAX_BOT_CHAT_READ_TOTAL_BYTES: usize = 512 * 1024;
+
+/// Lifecycle state of a bot-to-bot delegated task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotDelegationStatus {
+    Running,
+    NeedsYou,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+impl BotDelegationStatus {
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Canceled)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::NeedsYou => "needs_you",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+        }
+    }
+}
+
+/// Persisted record representing a delegated task from an owner or orchestrator bot to another bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotDelegation {
+    pub delegation_id: String,
+    #[serde(default)]
+    pub from_bot_id: Option<BotId>,
+    #[serde(default)]
+    pub from_session_id: Option<crate::SessionId>,
+    pub to_bot_id: BotId,
+    #[serde(default)]
+    pub target_session_id: Option<crate::SessionId>,
+    #[serde(default)]
+    pub target_item_uid: Option<String>,
+    #[serde(default)]
+    pub target_item_number: Option<u32>,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub depth: u32,
+    #[serde(default)]
+    pub chain: Vec<BotId>,
+    pub status: BotDelegationStatus,
+    #[serde(default)]
+    pub result_summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub completed_at_ms: Option<u64>,
+}
+
+/// A single message returned by [`super::BotRpcRequest::ReadBotChat`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotChatReadMessage {
+    pub seq: u64,
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Bounded chat transcript snapshot returned by [`super::BotRpcRequest::ReadBotChat`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotChatTranscript {
+    pub bot_id: BotId,
+    pub session_id: crate::SessionId,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub kind: Option<BotSessionKind>,
+    #[serde(default)]
+    pub messages: Vec<BotChatReadMessage>,
+    #[serde(default)]
+    pub truncated: bool,
+}

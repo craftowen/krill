@@ -884,6 +884,7 @@ pub fn keep_session_picks_on_bot(
         look_around: None,
         memory_tidy: None,
         mcp_tools: None,
+        can_orchestrate_bots: None,
     };
     if let Err(err) = mgr.store().update_bot(params, now_ms) {
         tracing::warn!(
@@ -963,6 +964,7 @@ fn keep_home_agent_switch_on_bot_locked(
         look_around: None,
         memory_tidy: None,
         mcp_tools: None,
+        can_orchestrate_bots: None,
     };
     if let Err(err) = mgr.store().update_bot(params, now_ms) {
         tracing::warn!(

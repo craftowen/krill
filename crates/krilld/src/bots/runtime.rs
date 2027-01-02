@@ -10067,6 +10067,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -10256,6 +10257,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 bot_created_ms,
             )
@@ -10437,6 +10439,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -10593,6 +10596,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_100,
             )
@@ -11153,6 +11157,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -11315,6 +11320,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -11619,6 +11625,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -11882,6 +11889,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_700_000_000_000,
             )
@@ -12026,6 +12034,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -12278,6 +12287,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -12357,6 +12367,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -12500,6 +12511,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -12571,6 +12583,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -12803,6 +12816,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -12965,6 +12979,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -13201,6 +13216,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -13696,6 +13712,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -13826,6 +13843,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -14027,6 +14045,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -14256,6 +14275,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -14372,6 +14392,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -14556,6 +14577,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -14678,6 +14700,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -14700,6 +14723,7 @@ mod tests {
             memory_tidy: None,
             schedules: None,
             mcp_tools: None,
+            can_orchestrate_bots: None,
         };
         store.update_bot(mk_pause_update(true), 1_100).unwrap();
 
@@ -14822,6 +14846,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -14988,6 +15013,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -15212,6 +15238,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -15643,6 +15670,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -15710,6 +15738,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -15760,6 +15789,7 @@ mod tests {
             look_around: None,
             memory_tidy: None,
             mcp_tools: None,
+            can_orchestrate_bots: None,
         };
         store.update_bot(patch_paused(true), 1_550).unwrap();
         let paused_err = rt
@@ -16012,6 +16042,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -16129,6 +16160,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -16214,6 +16246,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -16418,6 +16451,7 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     1_000,
                 )
@@ -16447,6 +16481,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
                 1_100,
             )
@@ -16471,6 +16506,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
                 1_100,
             )
@@ -16712,6 +16748,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 100,
             )
@@ -16849,6 +16886,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )

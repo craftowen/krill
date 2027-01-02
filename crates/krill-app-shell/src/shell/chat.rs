@@ -4104,6 +4104,7 @@ impl Shell {
                                 look_around: None,
                                 memory_tidy: None,
                                 mcp_tools: None,
+                                can_orchestrate_bots: None,
                             },
                         )),
                     )
@@ -4188,6 +4189,7 @@ impl Shell {
                                     look_around: None,
                                     memory_tidy: None,
                                     mcp_tools: Some(next_tools),
+                                    can_orchestrate_bots: None,
                                 },
                             )),
                         )
@@ -13139,6 +13141,7 @@ impl Shell {
             workspace: None,
             template_id: None,
             initial_soul: Some(format!("# {}\n\n{}\n", offer.name, offer.purpose)),
+            can_orchestrate_bots: None,
         };
         let offer_id = offer.offer_id.clone();
         let done_offer_id = offer_id.clone();

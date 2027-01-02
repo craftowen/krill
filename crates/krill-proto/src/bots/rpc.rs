@@ -17,18 +17,19 @@ use crate::screen::Msg;
 
 use super::package::BotPackageExportOptions;
 use super::types::{
-    BotAccessRequest, BotAvatarData, BotChatStateSnapshot, BotConfig, BotConnectorConfig,
-    BotConnectorStatus, BotConnectorTestResult, BotEngineMode, BotEventRuleConfig, BotFolder,
-    BotGroupChat, BotGroupMessage, BotGroupReplyAudience, BotGroupReplyMode, BotGroupRoomView,
-    BotGroupSummary, BotGroupView, BotId, BotItem, BotItemDecision, BotItemFollowUpResult,
-    BotItemLink, BotItemRerouteMode, BotItemRerouteResult, BotItemStatus, BotItemWorkerStopped,
-    BotItemWorkroom, BotItemsPage, BotItemsStale, BotLookAroundConfig, BotMcpOAuthState,
-    BotMcpToolConfig, BotMember, BotMemoryHistoryEntry, BotMemoryTidyConfig, BotMemoryTidyStatus,
-    BotMemoryTopicInfo, BotNotifications, BotOffer, BotParallelTurn, BotQueuedPromptPromoted,
-    BotRecentChat, BotScheduleConfig, BotSessionKind, BotSessionLifecycle, BotSessionSummary,
-    BotSettingsExtras, BotSlug, BotSuggestion, BotToolRelayStatus, BotToolServerStatus,
-    BotWorkroomDetails, ComposioConnectionInfo, DefaultTrackerBots, ExternalBotCandidate,
-    ExternalBotSourceApp, ExternalSource, LookAroundEvery, TidyEvery,
+    BotAccessRequest, BotAvatarData, BotChatStateSnapshot, BotChatTranscript, BotConfig,
+    BotConnectorConfig, BotConnectorStatus, BotConnectorTestResult, BotDelegation, BotEngineMode,
+    BotEventRuleConfig, BotFolder, BotGroupChat, BotGroupMessage, BotGroupReplyAudience,
+    BotGroupReplyMode, BotGroupRoomView, BotGroupSummary, BotGroupView, BotId, BotItem,
+    BotItemDecision, BotItemFollowUpResult, BotItemLink, BotItemRerouteMode, BotItemRerouteResult,
+    BotItemStatus, BotItemWorkerStopped, BotItemWorkroom, BotItemsPage, BotItemsStale,
+    BotLookAroundConfig, BotMcpOAuthState, BotMcpToolConfig, BotMember, BotMemoryHistoryEntry,
+    BotMemoryTidyConfig, BotMemoryTidyStatus, BotMemoryTopicInfo, BotNotifications, BotOffer,
+    BotParallelTurn, BotQueuedPromptPromoted, BotRecentChat, BotScheduleConfig, BotSessionKind,
+    BotSessionLifecycle, BotSessionSummary, BotSettingsExtras, BotSlug, BotSuggestion,
+    BotToolRelayStatus, BotToolServerStatus, BotWorkroomDetails, ComposioConnectionInfo,
+    DefaultTrackerBots, ExternalBotCandidate, ExternalBotSourceApp, ExternalSource,
+    LookAroundEvery, TidyEvery,
 };
 
 /// Dedicated client-to-daemon frame kind for Krill Bots RPC.
@@ -47,52 +48,299 @@ pub const MAX_BOT_CAPABILITIES: usize = 64;
 pub const MAX_BOT_CAPABILITY_LEN: usize = 128;
 
 /// Parameters for creating a new bot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// On binary postcard wire formats, `can_orchestrate_bots` is omitted from the frozen 11-field
+/// layout and carried as an optional trailing wire field by [`BotRpcRequest::encode_wire_body`] /
+/// [`BotRpcRequest::decode_wire_body`] to preserve N-1 compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateBotParams {
     pub name: String,
     pub agent_id: String,
-    #[serde(default)]
     pub description: String,
-    #[serde(default)]
     pub emoji: Option<String>,
-    #[serde(default)]
     pub avatar: Option<String>,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default)]
     pub permission_mode: Option<crate::agent::Permission>,
-    #[serde(default)]
     pub workspace: Option<String>,
-    #[serde(default)]
     pub template_id: Option<String>,
-    #[serde(default)]
     pub initial_soul: Option<String>,
+    pub can_orchestrate_bots: Option<bool>,
+}
+
+impl Serialize for CreateBotParams {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV044<'a> {
+            name: &'a str,
+            agent_id: &'a str,
+            description: &'a str,
+            emoji: &'a Option<String>,
+            avatar: &'a Option<String>,
+            model: &'a Option<String>,
+            effort: &'a Option<String>,
+            permission_mode: Option<crate::agent::Permission>,
+            workspace: &'a Option<String>,
+            template_id: &'a Option<String>,
+            initial_soul: &'a Option<String>,
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            name: &'a str,
+            agent_id: &'a str,
+            #[serde(default)]
+            description: &'a str,
+            #[serde(default)]
+            emoji: &'a Option<String>,
+            #[serde(default)]
+            avatar: &'a Option<String>,
+            #[serde(default)]
+            model: &'a Option<String>,
+            #[serde(default)]
+            effort: &'a Option<String>,
+            #[serde(default)]
+            permission_mode: Option<crate::agent::Permission>,
+            #[serde(default)]
+            workspace: &'a Option<String>,
+            #[serde(default)]
+            template_id: &'a Option<String>,
+            #[serde(default)]
+            initial_soul: &'a Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            can_orchestrate_bots: Option<bool>,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                name: &self.name,
+                agent_id: &self.agent_id,
+                description: &self.description,
+                emoji: &self.emoji,
+                avatar: &self.avatar,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                workspace: &self.workspace,
+                template_id: &self.template_id,
+                initial_soul: &self.initial_soul,
+                can_orchestrate_bots: self.can_orchestrate_bots,
+            }
+            .serialize(serializer)
+        } else {
+            WireV044 {
+                name: &self.name,
+                agent_id: &self.agent_id,
+                description: &self.description,
+                emoji: &self.emoji,
+                avatar: &self.avatar,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                workspace: &self.workspace,
+                template_id: &self.template_id,
+                initial_soul: &self.initial_soul,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CreateBotParams {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV044 {
+            name: String,
+            agent_id: String,
+            description: String,
+            emoji: Option<String>,
+            avatar: Option<String>,
+            model: Option<String>,
+            effort: Option<String>,
+            permission_mode: Option<crate::agent::Permission>,
+            workspace: Option<String>,
+            template_id: Option<String>,
+            initial_soul: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            name: String,
+            agent_id: String,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            emoji: Option<String>,
+            #[serde(default)]
+            avatar: Option<String>,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            effort: Option<String>,
+            #[serde(default)]
+            permission_mode: Option<crate::agent::Permission>,
+            #[serde(default)]
+            workspace: Option<String>,
+            #[serde(default)]
+            template_id: Option<String>,
+            #[serde(default)]
+            initial_soul: Option<String>,
+            #[serde(default)]
+            can_orchestrate_bots: Option<bool>,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                name: h.name,
+                agent_id: h.agent_id,
+                description: h.description,
+                emoji: h.emoji,
+                avatar: h.avatar,
+                model: h.model,
+                effort: h.effort,
+                permission_mode: h.permission_mode,
+                workspace: h.workspace,
+                template_id: h.template_id,
+                initial_soul: h.initial_soul,
+                can_orchestrate_bots: h.can_orchestrate_bots,
+            })
+        } else {
+            let w = WireV044::deserialize(deserializer)?;
+            Ok(Self {
+                name: w.name,
+                agent_id: w.agent_id,
+                description: w.description,
+                emoji: w.emoji,
+                avatar: w.avatar,
+                model: w.model,
+                effort: w.effort,
+                permission_mode: w.permission_mode,
+                workspace: w.workspace,
+                template_id: w.template_id,
+                initial_soul: w.initial_soul,
+                can_orchestrate_bots: None,
+            })
+        }
+    }
 }
 
 /// Extended parameters for creating a bot (`CreateBotV2`) with explicit slug, color, skills, and events.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// On binary postcard wire formats, `can_orchestrate_bots` (both on `base` and here) is omitted
+/// from the frozen 5-field layout and carried as an optional trailing wire tuple by
+/// [`BotRpcRequest::encode_wire_body`] / [`BotRpcRequest::decode_wire_body`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateBotV2Params {
     pub base: CreateBotParams,
-    #[serde(default)]
     pub slug: Option<BotSlug>,
-    #[serde(default)]
     pub avatar_color: Option<String>,
-    #[serde(default)]
     pub skills: Vec<String>,
-    #[serde(default)]
     pub events: Vec<BotEventRuleConfig>,
+    pub can_orchestrate_bots: Option<bool>,
+}
+
+impl Serialize for CreateBotV2Params {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV044<'a> {
+            base: &'a CreateBotParams,
+            slug: &'a Option<BotSlug>,
+            avatar_color: &'a Option<String>,
+            skills: &'a [String],
+            events: &'a [BotEventRuleConfig],
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            base: &'a CreateBotParams,
+            #[serde(default)]
+            slug: &'a Option<BotSlug>,
+            #[serde(default)]
+            avatar_color: &'a Option<String>,
+            #[serde(default)]
+            skills: &'a [String],
+            #[serde(default)]
+            events: &'a [BotEventRuleConfig],
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            can_orchestrate_bots: Option<bool>,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                base: &self.base,
+                slug: &self.slug,
+                avatar_color: &self.avatar_color,
+                skills: &self.skills,
+                events: &self.events,
+                can_orchestrate_bots: self.can_orchestrate_bots,
+            }
+            .serialize(serializer)
+        } else {
+            WireV044 {
+                base: &self.base,
+                slug: &self.slug,
+                avatar_color: &self.avatar_color,
+                skills: &self.skills,
+                events: &self.events,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CreateBotV2Params {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV044 {
+            base: CreateBotParams,
+            slug: Option<BotSlug>,
+            avatar_color: Option<String>,
+            skills: Vec<String>,
+            events: Vec<BotEventRuleConfig>,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            base: CreateBotParams,
+            #[serde(default)]
+            slug: Option<BotSlug>,
+            #[serde(default)]
+            avatar_color: Option<String>,
+            #[serde(default)]
+            skills: Vec<String>,
+            #[serde(default)]
+            events: Vec<BotEventRuleConfig>,
+            #[serde(default)]
+            can_orchestrate_bots: Option<bool>,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                base: h.base,
+                slug: h.slug,
+                avatar_color: h.avatar_color,
+                skills: h.skills,
+                events: h.events,
+                can_orchestrate_bots: h.can_orchestrate_bots,
+            })
+        } else {
+            let w = WireV044::deserialize(deserializer)?;
+            Ok(Self {
+                base: w.base,
+                slug: w.slug,
+                avatar_color: w.avatar_color,
+                skills: w.skills,
+                events: w.events,
+                can_orchestrate_bots: None,
+            })
+        }
+    }
 }
 
 impl From<CreateBotParams> for CreateBotV2Params {
     fn from(base: CreateBotParams) -> Self {
+        let can_orchestrate_bots = base.can_orchestrate_bots;
         Self {
             base,
             slug: None,
             avatar_color: None,
             skills: Vec::new(),
             events: Vec::new(),
+            can_orchestrate_bots,
         }
     }
 }
@@ -136,41 +384,245 @@ impl<T> FieldPatch<T> {
 }
 
 /// Partial update parameters for an existing bot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// On binary postcard wire formats, `can_orchestrate_bots` is omitted from the frozen 17-field
+/// layout and carried as an optional trailing wire field after `ScheduleV0514Meta` by
+/// [`BotRpcRequest::encode_wire_body`] / [`BotRpcRequest::decode_wire_body`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateBotParams {
     pub bot_id: BotId,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
     pub emoji: FieldPatch<String>,
-    #[serde(default)]
     pub avatar: FieldPatch<String>,
-    #[serde(default)]
     pub agent_id: Option<String>,
-    #[serde(default)]
     pub model: FieldPatch<String>,
-    #[serde(default)]
     pub effort: FieldPatch<String>,
-    #[serde(default)]
     pub permission_mode: Option<crate::agent::Permission>,
-    #[serde(default)]
     pub workspace: FieldPatch<String>,
-    #[serde(default)]
     pub paused: Option<bool>,
-    #[serde(default)]
     pub first_run_completed: Option<bool>,
-    #[serde(default)]
     pub notifications: Option<BotNotifications>,
-    #[serde(default)]
     pub schedules: Option<Vec<BotScheduleConfig>>,
-    #[serde(default)]
     pub look_around: Option<BotLookAroundConfig>,
-    #[serde(default)]
     pub memory_tidy: Option<BotMemoryTidyConfig>,
-    #[serde(default)]
     pub mcp_tools: Option<Vec<BotMcpToolConfig>>,
+    pub can_orchestrate_bots: Option<bool>,
+}
+
+impl Serialize for UpdateBotParams {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireV044<'a> {
+            bot_id: &'a BotId,
+            name: &'a Option<String>,
+            description: &'a Option<String>,
+            emoji: &'a FieldPatch<String>,
+            avatar: &'a FieldPatch<String>,
+            agent_id: &'a Option<String>,
+            model: &'a FieldPatch<String>,
+            effort: &'a FieldPatch<String>,
+            permission_mode: Option<crate::agent::Permission>,
+            workspace: &'a FieldPatch<String>,
+            paused: Option<bool>,
+            first_run_completed: Option<bool>,
+            notifications: &'a Option<BotNotifications>,
+            schedules: &'a Option<Vec<BotScheduleConfig>>,
+            look_around: &'a Option<BotLookAroundConfig>,
+            memory_tidy: &'a Option<BotMemoryTidyConfig>,
+            mcp_tools: &'a Option<Vec<BotMcpToolConfig>>,
+        }
+        #[derive(Serialize)]
+        struct Human<'a> {
+            bot_id: &'a BotId,
+            #[serde(default)]
+            name: &'a Option<String>,
+            #[serde(default)]
+            description: &'a Option<String>,
+            #[serde(default)]
+            emoji: &'a FieldPatch<String>,
+            #[serde(default)]
+            avatar: &'a FieldPatch<String>,
+            #[serde(default)]
+            agent_id: &'a Option<String>,
+            #[serde(default)]
+            model: &'a FieldPatch<String>,
+            #[serde(default)]
+            effort: &'a FieldPatch<String>,
+            #[serde(default)]
+            permission_mode: Option<crate::agent::Permission>,
+            #[serde(default)]
+            workspace: &'a FieldPatch<String>,
+            #[serde(default)]
+            paused: Option<bool>,
+            #[serde(default)]
+            first_run_completed: Option<bool>,
+            #[serde(default)]
+            notifications: &'a Option<BotNotifications>,
+            #[serde(default)]
+            schedules: &'a Option<Vec<BotScheduleConfig>>,
+            #[serde(default)]
+            look_around: &'a Option<BotLookAroundConfig>,
+            #[serde(default)]
+            memory_tidy: &'a Option<BotMemoryTidyConfig>,
+            #[serde(default)]
+            mcp_tools: &'a Option<Vec<BotMcpToolConfig>>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            can_orchestrate_bots: Option<bool>,
+        }
+        if serializer.is_human_readable() {
+            Human {
+                bot_id: &self.bot_id,
+                name: &self.name,
+                description: &self.description,
+                emoji: &self.emoji,
+                avatar: &self.avatar,
+                agent_id: &self.agent_id,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                workspace: &self.workspace,
+                paused: self.paused,
+                first_run_completed: self.first_run_completed,
+                notifications: &self.notifications,
+                schedules: &self.schedules,
+                look_around: &self.look_around,
+                memory_tidy: &self.memory_tidy,
+                mcp_tools: &self.mcp_tools,
+                can_orchestrate_bots: self.can_orchestrate_bots,
+            }
+            .serialize(serializer)
+        } else {
+            WireV044 {
+                bot_id: &self.bot_id,
+                name: &self.name,
+                description: &self.description,
+                emoji: &self.emoji,
+                avatar: &self.avatar,
+                agent_id: &self.agent_id,
+                model: &self.model,
+                effort: &self.effort,
+                permission_mode: self.permission_mode,
+                workspace: &self.workspace,
+                paused: self.paused,
+                first_run_completed: self.first_run_completed,
+                notifications: &self.notifications,
+                schedules: &self.schedules,
+                look_around: &self.look_around,
+                memory_tidy: &self.memory_tidy,
+                mcp_tools: &self.mcp_tools,
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UpdateBotParams {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireV044 {
+            bot_id: BotId,
+            name: Option<String>,
+            description: Option<String>,
+            emoji: FieldPatch<String>,
+            avatar: FieldPatch<String>,
+            agent_id: Option<String>,
+            model: FieldPatch<String>,
+            effort: FieldPatch<String>,
+            permission_mode: Option<crate::agent::Permission>,
+            workspace: FieldPatch<String>,
+            paused: Option<bool>,
+            first_run_completed: Option<bool>,
+            notifications: Option<BotNotifications>,
+            schedules: Option<Vec<BotScheduleConfig>>,
+            look_around: Option<BotLookAroundConfig>,
+            memory_tidy: Option<BotMemoryTidyConfig>,
+            mcp_tools: Option<Vec<BotMcpToolConfig>>,
+        }
+        #[derive(Deserialize)]
+        struct Human {
+            bot_id: BotId,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default)]
+            emoji: FieldPatch<String>,
+            #[serde(default)]
+            avatar: FieldPatch<String>,
+            #[serde(default)]
+            agent_id: Option<String>,
+            #[serde(default)]
+            model: FieldPatch<String>,
+            #[serde(default)]
+            effort: FieldPatch<String>,
+            #[serde(default)]
+            permission_mode: Option<crate::agent::Permission>,
+            #[serde(default)]
+            workspace: FieldPatch<String>,
+            #[serde(default)]
+            paused: Option<bool>,
+            #[serde(default)]
+            first_run_completed: Option<bool>,
+            #[serde(default)]
+            notifications: Option<BotNotifications>,
+            #[serde(default)]
+            schedules: Option<Vec<BotScheduleConfig>>,
+            #[serde(default)]
+            look_around: Option<BotLookAroundConfig>,
+            #[serde(default)]
+            memory_tidy: Option<BotMemoryTidyConfig>,
+            #[serde(default)]
+            mcp_tools: Option<Vec<BotMcpToolConfig>>,
+            #[serde(default)]
+            can_orchestrate_bots: Option<bool>,
+        }
+        if deserializer.is_human_readable() {
+            let h = Human::deserialize(deserializer)?;
+            Ok(Self {
+                bot_id: h.bot_id,
+                name: h.name,
+                description: h.description,
+                emoji: h.emoji,
+                avatar: h.avatar,
+                agent_id: h.agent_id,
+                model: h.model,
+                effort: h.effort,
+                permission_mode: h.permission_mode,
+                workspace: h.workspace,
+                paused: h.paused,
+                first_run_completed: h.first_run_completed,
+                notifications: h.notifications,
+                schedules: h.schedules,
+                look_around: h.look_around,
+                memory_tidy: h.memory_tidy,
+                mcp_tools: h.mcp_tools,
+                can_orchestrate_bots: h.can_orchestrate_bots,
+            })
+        } else {
+            let w = WireV044::deserialize(deserializer)?;
+            Ok(Self {
+                bot_id: w.bot_id,
+                name: w.name,
+                description: w.description,
+                emoji: w.emoji,
+                avatar: w.avatar,
+                agent_id: w.agent_id,
+                model: w.model,
+                effort: w.effort,
+                permission_mode: w.permission_mode,
+                workspace: w.workspace,
+                paused: w.paused,
+                first_run_completed: w.first_run_completed,
+                notifications: w.notifications,
+                schedules: w.schedules,
+                look_around: w.look_around,
+                memory_tidy: w.memory_tidy,
+                mcp_tools: w.mcp_tools,
+                can_orchestrate_bots: None,
+            })
+        }
+    }
 }
 
 /// Parameters for creating a tracked bot item.
@@ -1149,6 +1601,39 @@ pub enum BotRpcRequest {
         session_id: SessionId,
         prompt: String,
     },
+    /// Delegates a task to another bot through its parallel placement router when structured
+    /// (tag 127, orchestrator bot or owner).
+    DelegateBotTask {
+        #[serde(default)]
+        from_bot_id: Option<BotId>,
+        #[serde(default)]
+        from_session_id: Option<SessionId>,
+        to_bot: String,
+        #[serde(default)]
+        title: Option<String>,
+        prompt: String,
+    },
+    /// Lists persisted bot-to-bot delegations (tag 128, read-only for orchestrator bot or owner).
+    ListBotDelegations {
+        #[serde(default)]
+        bot_id: Option<BotId>,
+        #[serde(default)]
+        active_only: bool,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Fetches a single bot-to-bot delegation by ID (tag 129, read-only for orchestrator bot or owner).
+    GetBotDelegation {
+        delegation_id: String,
+    },
+    /// Reads bounded recent messages from a bot chat session (tag 130, read-only for orchestrator bot or owner).
+    ReadBotChat {
+        bot_id: BotId,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
 }
 
 impl BotRpcRequest {
@@ -1196,6 +1681,9 @@ impl BotRpcRequest {
                 | Self::ListBotFolders
                 | Self::GetBotChatState { .. }
                 | Self::GetBotItemWorkroom { .. }
+                | Self::ListBotDelegations { .. }
+                | Self::GetBotDelegation { .. }
+                | Self::ReadBotChat { .. }
         )
     }
 }
@@ -2027,6 +2515,44 @@ impl fmt::Debug for BotRpcRequest {
                 .field("session_id", session_id)
                 .field("prompt_bytes", &prompt.len())
                 .finish(),
+            Self::DelegateBotTask {
+                from_bot_id,
+                from_session_id,
+                to_bot,
+                title,
+                prompt,
+            } => f
+                .debug_struct("DelegateBotTask")
+                .field("from_bot_id", from_bot_id)
+                .field("from_session_id", from_session_id)
+                .field("to_bot", to_bot)
+                .field("has_title", &title.is_some())
+                .field("prompt_bytes", &prompt.len())
+                .finish(),
+            Self::ListBotDelegations {
+                bot_id,
+                active_only,
+                limit,
+            } => f
+                .debug_struct("ListBotDelegations")
+                .field("bot_id", bot_id)
+                .field("active_only", active_only)
+                .field("limit", limit)
+                .finish(),
+            Self::GetBotDelegation { delegation_id } => f
+                .debug_struct("GetBotDelegation")
+                .field("delegation_id", delegation_id)
+                .finish(),
+            Self::ReadBotChat {
+                bot_id,
+                session_id,
+                limit,
+            } => f
+                .debug_struct("ReadBotChat")
+                .field("bot_id", bot_id)
+                .field("session_id", session_id)
+                .field("limit", limit)
+                .finish(),
         }
     }
 }
@@ -2211,6 +2737,12 @@ pub enum BotRpcResponse {
     BotItemRerouted(Box<BotItemRerouteResult>),
     /// Promotion outcome returned by [`BotRpcRequest::PromoteQueuedBotPrompt`] (tag 58).
     BotQueuedPromptPromoted(BotQueuedPromptPromoted),
+    /// Single delegation returned by delegate/get RPCs (tag 59).
+    BotDelegation(Box<BotDelegation>),
+    /// List of delegations returned by [`BotRpcRequest::ListBotDelegations`] (tag 60).
+    BotDelegations(Vec<BotDelegation>),
+    /// Bounded chat transcript returned by [`BotRpcRequest::ReadBotChat`] (tag 61).
+    BotChatTranscript(Box<BotChatTranscript>),
 }
 
 impl fmt::Debug for BotRpcResponse {
@@ -2475,6 +3007,23 @@ impl fmt::Debug for BotRpcResponse {
                 .field("promoted", &res.promoted)
                 .field("already_started", &res.already_started)
                 .field("item_id", &res.item_id)
+                .finish(),
+            Self::BotDelegation(d) => f
+                .debug_struct("BotDelegation")
+                .field("delegation_id", &d.delegation_id)
+                .field("to_bot_id", &d.to_bot_id)
+                .field("status", &d.status)
+                .field("depth", &d.depth)
+                .finish(),
+            Self::BotDelegations(list) => {
+                f.debug_tuple("BotDelegations").field(&list.len()).finish()
+            }
+            Self::BotChatTranscript(t) => f
+                .debug_struct("BotChatTranscript")
+                .field("bot_id", &t.bot_id)
+                .field("session_id", &t.session_id)
+                .field("messages", &t.messages.len())
+                .field("truncated", &t.truncated)
                 .finish(),
         }
     }
@@ -2837,26 +3386,54 @@ impl BotRpcResponse {
     pub(crate) fn encode_wire_body(&self) -> Result<Vec<u8>, crate::ipc::Error> {
         let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
         match self {
-            Self::Bot(bot) if bot_has_v0514_schedule_meta(bot) => {
+            Self::Bot(bot) if bot_has_v0514_schedule_meta(bot) || bot.can_orchestrate_bots => {
                 append_bot_v0510_compat_slot(&mut body)?;
                 append_bot_v0514_schedule_meta(&mut body, bot)?;
+                if bot.can_orchestrate_bots {
+                    body.extend(
+                        postcard::to_stdvec(&bot.can_orchestrate_bots)
+                            .map_err(crate::ipc::Error::Codec)?,
+                    );
+                }
             }
-            Self::Bots(bots) if bots.iter().any(bot_has_v0514_schedule_meta) => {
+            Self::Bots(bots)
+                if bots
+                    .iter()
+                    .any(|b| bot_has_v0514_schedule_meta(b) || b.can_orchestrate_bots) =>
+            {
                 for _ in bots {
                     append_bot_v0510_compat_slot(&mut body)?;
                 }
                 for bot in bots {
                     append_bot_v0514_schedule_meta(&mut body, bot)?;
                 }
+                if bots.iter().any(|b| b.can_orchestrate_bots) {
+                    for bot in bots {
+                        body.extend(
+                            postcard::to_stdvec(&bot.can_orchestrate_bots)
+                                .map_err(crate::ipc::Error::Codec)?,
+                        );
+                    }
+                }
             }
             Self::ImportedExternalBots { imported, .. }
-                if imported.iter().any(bot_has_v0514_schedule_meta) =>
+                if imported
+                    .iter()
+                    .any(|b| bot_has_v0514_schedule_meta(b) || b.can_orchestrate_bots) =>
             {
                 for _ in imported {
                     append_bot_v0510_compat_slot(&mut body)?;
                 }
                 for bot in imported {
                     append_bot_v0514_schedule_meta(&mut body, bot)?;
+                }
+                if imported.iter().any(|b| b.can_orchestrate_bots) {
+                    for bot in imported {
+                        body.extend(
+                            postcard::to_stdvec(&bot.can_orchestrate_bots)
+                                .map_err(crate::ipc::Error::Codec)?,
+                        );
+                    }
                 }
             }
             Self::Item(item) if item_has_waiting_meta(item) || item_has_multi_meta(item) => {
@@ -3002,7 +3579,12 @@ impl BotRpcResponse {
                     Self::Bot(bot) => {
                         let rest = skip_bot_v0510_compat_slot(tail)?;
                         if !rest.is_empty() {
-                            let _ = decode_bot_v0514_schedule_meta(rest, bot)?;
+                            let rest = decode_bot_v0514_schedule_meta(rest, bot)?;
+                            if !rest.is_empty() {
+                                let (can_orch, _after) = postcard::take_from_bytes::<bool>(rest)
+                                    .map_err(crate::ipc::Error::Codec)?;
+                                bot.can_orchestrate_bots = can_orch;
+                            }
                         }
                     }
                     Self::Bots(bots) => {
@@ -3014,6 +3596,14 @@ impl BotRpcResponse {
                                 tail = decode_bot_v0514_schedule_meta(tail, bot)?;
                             }
                         }
+                        if !tail.is_empty() {
+                            for bot in bots.iter_mut() {
+                                let (can_orch, next) = postcard::take_from_bytes::<bool>(tail)
+                                    .map_err(crate::ipc::Error::Codec)?;
+                                bot.can_orchestrate_bots = can_orch;
+                                tail = next;
+                            }
+                        }
                     }
                     Self::ImportedExternalBots { imported, .. } => {
                         for _ in imported.iter() {
@@ -3022,6 +3612,14 @@ impl BotRpcResponse {
                         if !tail.is_empty() {
                             for bot in imported.iter_mut() {
                                 tail = decode_bot_v0514_schedule_meta(tail, bot)?;
+                            }
+                        }
+                        if !tail.is_empty() {
+                            for bot in imported.iter_mut() {
+                                let (can_orch, next) = postcard::take_from_bytes::<bool>(tail)
+                                    .map_err(crate::ipc::Error::Codec)?;
+                                bot.can_orchestrate_bots = can_orch;
+                                tail = next;
                             }
                         }
                     }
@@ -3120,12 +3718,18 @@ impl BotRpcResponse {
     }
 }
 
+/// Postcard variant discriminant for [`BotRpcRequest::CreateBot`] (0-indexed variant 2).
+pub(crate) const CREATE_BOT_REQUEST_TAG: u8 = 2;
 /// Postcard variant discriminant for [`BotRpcRequest::UpdateBot`] (0-indexed variant 3).
 pub(crate) const UPDATE_BOT_REQUEST_TAG: u8 = 3;
 /// Postcard variant discriminant for [`BotRpcRequest::CreateItem`] (0-indexed variant 14).
 pub(crate) const CREATE_ITEM_REQUEST_TAG: u8 = 14;
 /// Postcard variant discriminant for [`BotRpcRequest::UpdateItem`] (0-indexed variant 15).
 pub(crate) const UPDATE_ITEM_REQUEST_TAG: u8 = 15;
+/// Postcard variant discriminant for [`BotRpcRequest::CreateBotV2`] (0-indexed variant 35).
+pub(crate) const CREATE_BOT_V2_REQUEST_TAG: u8 = 35;
+/// Postcard variant discriminant for [`BotRpcRequest::ImportExternalBotCopy`] (0-indexed variant 89).
+pub(crate) const IMPORT_EXTERNAL_BOT_COPY_REQUEST_TAG: u8 = 89;
 /// Postcard variant discriminant for [`BotRpcRequest::WithCapabilities`] (0-indexed variant 95).
 pub(crate) const WITH_CAPABILITIES_REQUEST_TAG: u8 = 95;
 
@@ -3158,15 +3762,41 @@ impl BotRpcRequest {
         };
         let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
         match inner {
+            Self::CreateBot(params) if params.can_orchestrate_bots.is_some() => {
+                body.extend(
+                    postcard::to_stdvec(&params.can_orchestrate_bots)
+                        .map_err(crate::ipc::Error::Codec)?,
+                );
+            }
+            Self::CreateBotV2(params) | Self::ImportExternalBotCopy { params, .. }
+                if params.base.can_orchestrate_bots.is_some()
+                    || params.can_orchestrate_bots.is_some() =>
+            {
+                body.extend(
+                    postcard::to_stdvec(&(
+                        params.base.can_orchestrate_bots,
+                        params.can_orchestrate_bots,
+                    ))
+                    .map_err(crate::ipc::Error::Codec)?,
+                );
+            }
             Self::UpdateBot(params)
                 if params
                     .schedules
                     .as_ref()
-                    .is_some_and(|list| list.iter().any(schedule_has_v0514_meta)) =>
+                    .is_some_and(|list| list.iter().any(schedule_has_v0514_meta))
+                    || params.can_orchestrate_bots.is_some() =>
             {
-                if let Some(ref schedules) = params.schedules {
-                    let meta = collect_schedule_v0514_meta(schedules);
-                    body.extend(postcard::to_stdvec(&meta).map_err(crate::ipc::Error::Codec)?);
+                let meta = params
+                    .schedules
+                    .as_deref()
+                    .map_or_else(Vec::new, collect_schedule_v0514_meta);
+                body.extend(postcard::to_stdvec(&meta).map_err(crate::ipc::Error::Codec)?);
+                if params.can_orchestrate_bots.is_some() {
+                    body.extend(
+                        postcard::to_stdvec(&params.can_orchestrate_bots)
+                            .map_err(crate::ipc::Error::Codec)?,
+                    );
                 }
             }
             Self::CreateItem(params) if params.waiting_reason.is_some() => {
@@ -3221,21 +3851,72 @@ impl BotRpcRequest {
                 postcard::Error::DeserializeBadEncoding,
             ));
         }
-        if body.first() == Some(&UPDATE_BOT_REQUEST_TAG) {
+        if body.first() == Some(&CREATE_BOT_REQUEST_TAG) {
             let (mut req, tail) =
                 postcard::take_from_bytes::<Self>(body).map_err(crate::ipc::Error::Codec)?;
             if !tail.is_empty() {
-                let (meta, rest) = postcard::take_from_bytes::<ScheduleV0514Meta>(tail)
+                let (can_orch, rest) = postcard::take_from_bytes::<Option<bool>>(tail)
                     .map_err(crate::ipc::Error::Codec)?;
                 if !rest.is_empty() {
                     return Err(crate::ipc::Error::Codec(
                         postcard::Error::DeserializeBadEncoding,
                     ));
                 }
-                if let Self::UpdateBot(params) = &mut req
-                    && let Some(ref mut schedules) = params.schedules
-                {
-                    apply_schedule_v0514_meta(schedules, meta);
+                if let Self::CreateBot(params) = &mut req {
+                    params.can_orchestrate_bots = can_orch;
+                }
+            }
+            return Ok(req);
+        }
+        if matches!(
+            body.first().copied(),
+            Some(CREATE_BOT_V2_REQUEST_TAG | IMPORT_EXTERNAL_BOT_COPY_REQUEST_TAG)
+        ) {
+            let (mut req, tail) =
+                postcard::take_from_bytes::<Self>(body).map_err(crate::ipc::Error::Codec)?;
+            if !tail.is_empty() {
+                let ((base_orch, v2_orch), rest) =
+                    postcard::take_from_bytes::<(Option<bool>, Option<bool>)>(tail)
+                        .map_err(crate::ipc::Error::Codec)?;
+                if !rest.is_empty() {
+                    return Err(crate::ipc::Error::Codec(
+                        postcard::Error::DeserializeBadEncoding,
+                    ));
+                }
+                match &mut req {
+                    Self::CreateBotV2(params) | Self::ImportExternalBotCopy { params, .. } => {
+                        params.base.can_orchestrate_bots = base_orch;
+                        params.can_orchestrate_bots = v2_orch;
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(req);
+        }
+        if body.first() == Some(&UPDATE_BOT_REQUEST_TAG) {
+            let (mut req, tail) =
+                postcard::take_from_bytes::<Self>(body).map_err(crate::ipc::Error::Codec)?;
+            if !tail.is_empty() {
+                let (meta, rest) = postcard::take_from_bytes::<ScheduleV0514Meta>(tail)
+                    .map_err(crate::ipc::Error::Codec)?;
+                let (can_orch, after) = if rest.is_empty() {
+                    (None, rest)
+                } else {
+                    postcard::take_from_bytes::<Option<bool>>(rest)
+                        .map_err(crate::ipc::Error::Codec)?
+                };
+                if !after.is_empty() {
+                    return Err(crate::ipc::Error::Codec(
+                        postcard::Error::DeserializeBadEncoding,
+                    ));
+                }
+                if let Self::UpdateBot(params) = &mut req {
+                    if let Some(ref mut schedules) = params.schedules {
+                        apply_schedule_v0514_meta(schedules, meta);
+                    }
+                    if can_orch.is_some() {
+                        params.can_orchestrate_bots = can_orch;
+                    }
                 }
             }
             return Ok(req);

@@ -13561,6 +13561,7 @@ mod orchestration_delivery_tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: Some("# Rewind Bot\nPreserve binding across rewind.".to_owned()),
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot from CreateBot");
@@ -14662,6 +14663,7 @@ mod spawn_observability_tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             },
             1_000,
         )?;
@@ -15051,6 +15053,7 @@ mod spawn_observability_tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
             )),
         ) else {

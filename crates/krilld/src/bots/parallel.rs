@@ -85,6 +85,18 @@ impl BotsManager {
         item: Option<BotItem>,
         work: &NewWork<'_>,
     ) -> Result<BotItem, BotStartError> {
+        self.open_lane_with_context(registry, bot, home, item, work, None)
+    }
+
+    fn open_lane_with_context(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        home: &JournalSessionRecord,
+        item: Option<BotItem>,
+        work: &NewWork<'_>,
+        context: Option<&str>,
+    ) -> Result<BotItem, BotStartError> {
         let ts = now_ms();
         self.close_old_lanes(registry, &bot.id, ts);
         let runner = BotConfig {
@@ -144,7 +156,7 @@ impl BotsManager {
                 last_routed: None,
             });
         });
-        self.queue_message(sid, work.message, None);
+        self.queue_message(sid, work.message, context);
         registry.notify_orch();
         Ok(item)
     }
@@ -449,6 +461,9 @@ impl BotsManager {
         }
         if failed && let Ok(item) = updated {
             self.notify_bot_item_needs_you_push(registry, &item, now_ms());
+            self.on_delegation_item_needs_you(registry, &item, Some(&text));
+        } else if done && let Ok(item) = updated {
+            self.on_delegation_item_completed(registry, &item, (!text.is_empty()).then_some(&text));
         }
     }
 
@@ -470,7 +485,7 @@ impl BotsManager {
         } else {
             prompt.options.iter().map(|o| o.label.clone()).collect()
         };
-        self.update_lane_item(
+        if let Ok(item) = self.update_lane_item(
             registry,
             &daemon(),
             &UpdateBotItemParams {
@@ -483,8 +498,13 @@ impl BotsManager {
                 }],
                 ..item_patch(lane)
             },
-        )
-        .ok();
+        ) {
+            self.on_delegation_item_needs_you(
+                registry,
+                &item,
+                (!question.is_empty()).then_some(&question),
+            );
+        }
     }
 
     /// Passes the owner's answer on an item to its work: to the prompt it is blocked on, or as its
@@ -563,6 +583,7 @@ impl BotsManager {
                     ..item_patch(&lane)
                 },
             )?;
+            self.on_delegation_item_canceled(registry, &item, Some(note));
             (item, self.runtime.take_queued_turns(lane_sid, |_, _| true))
         };
         self.interrupt_turn(lane_sid);

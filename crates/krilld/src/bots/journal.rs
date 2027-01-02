@@ -413,8 +413,12 @@ impl JournalItemRecord {
             JournalItemKind::ContextRollover => DIVIDER_CONTEXT_ROLLOVER.to_owned(),
             JournalItemKind::HarnessSwitch => DIVIDER_HARNESS_SWITCH.to_owned(),
             JournalItemKind::Notice => {
-                if self.tool_name.starts_with(DIVIDER_TOOL_PREFIX) {
-                    self.tool_name.clone()
+                if self.tool_name.starts_with(DIVIDER_TOOL_PREFIX)
+                    || self
+                        .tool_name
+                        .starts_with(krill_proto::bots::CHAT_DELEGATION_ROW_PREFIX)
+                {
+                    clamp_utf8_bytes(&self.tool_name, MAX_TEXT).to_owned()
                 } else {
                     DIVIDER_NOTICE.to_owned()
                 }

@@ -7,6 +7,7 @@
 pub mod chat_log;
 pub mod composio;
 pub mod connectors;
+pub(crate) mod delegations;
 pub mod events;
 pub mod google;
 pub mod groups;
@@ -18,6 +19,7 @@ pub mod mcp_oauth;
 pub mod memory_history;
 pub mod memory_tidy;
 pub(crate) mod native_import;
+mod orchestrator;
 mod parallel;
 #[cfg(test)]
 #[cfg(unix)]
@@ -94,6 +96,7 @@ pub struct BotsManager {
     tool_relay: Arc<BotToolRelay>,
     pub(crate) runtime: Arc<BotRuntime>,
     groups: Arc<GroupCoordinator>,
+    delegations: Arc<delegations::DelegationStore>,
     scheduler_state: Arc<SchedulerStateStore>,
     connectors: OnceLock<Arc<ConnectorManager>>,
     google_poller: OnceLock<Arc<GoogleTriggerChecker>>,
@@ -221,6 +224,7 @@ impl BotsManager {
             Arc::clone(&structured),
         ));
         let groups = Arc::new(GroupCoordinator::new(bots_root.clone()));
+        let delegations = Arc::new(delegations::DelegationStore::new(bots_root.clone()));
         let scheduler_state = Arc::new(SchedulerStateStore::new(bots_root));
 
         let manager = Arc::new(Self {
@@ -234,6 +238,7 @@ impl BotsManager {
             tool_relay,
             runtime,
             groups,
+            delegations,
             scheduler_state,
             connectors: OnceLock::new(),
             google_poller: OnceLock::new(),
@@ -440,6 +445,17 @@ impl BotsManager {
             self.report_pending_restart_cuts(&cut_turns);
         }
         self.report_cut_lanes(registry, boot_ts);
+        let dead_delegations = self
+            .delegations
+            .reconcile_live_sessions(|sid| self.has_work(sid), boot_ts)
+            .unwrap_or_default();
+        if !dead_delegations.is_empty() {
+            tracing::warn!(
+                count = dead_delegations.len(),
+                "marked interrupted bot delegations as failed on boot"
+            );
+            registry.notify_orch();
+        }
     }
 
     fn report_pending_restart_cuts(&self, cuts: &[RestartCutTurn]) {
@@ -2349,10 +2365,12 @@ impl BotsManager {
                 } else {
                     journal::JournalItemKind::Permission
                 };
-                if let Some(lane) = self.runtime.parallel_lane(session_id)
-                    && let Some(reg) = self.registry_weak().upgrade()
-                {
-                    self.ask_for_lane(&reg, &lane, &req);
+                if let Some(ref reg) = self.registry_weak().upgrade() {
+                    if let Some(lane) = self.runtime.parallel_lane(session_id) {
+                        self.ask_for_lane(reg, &lane, &req);
+                    } else {
+                        self.on_delegation_session_needs_you(reg, session_id, &req);
+                    }
                 }
                 let input = journal::JournalItemInput {
                     item_key: format!("prompt:{}", req.request_id),
@@ -2498,6 +2516,7 @@ impl BotsManager {
 
                 // Hand off staged-switch auto-commit and queued-turn drain OFF the driver's stdout
                 // reader thread so we never deadlock joining or awaiting the current driver.
+                let delegation_error_copy = error_text.clone();
                 if let Some(bot_id) = completed_bot {
                     let has_staged = self
                         .journal
@@ -2515,6 +2534,16 @@ impl BotsManager {
                         };
                         (lane, outcome)
                     });
+                    if lane_turn.is_none()
+                        && let Some(reg) = self.registry_weak().upgrade()
+                    {
+                        self.on_delegation_session_turn_finished(
+                            &reg,
+                            session_id,
+                            is_error,
+                            delegation_error_copy.as_deref(),
+                        );
+                    }
                     if has_staged || has_queued || lane_turn.is_some() {
                         self.in_background("bot-post-turn", move |mgr, reg| {
                             let is_lane = lane_turn.is_some();
@@ -2580,6 +2609,8 @@ impl BotsManager {
                                     mgr.start_waiting_lanes(reg, &bot_id);
                                 }
                             });
+                        } else {
+                            self.on_delegation_session_exited(&reg, session_id, err_text);
                         }
                     }
                     if !matches!(
@@ -2979,6 +3010,7 @@ impl BotsManager {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
                 ts,
             )
@@ -6008,6 +6040,56 @@ impl BotsManager {
                 exclude_session_id,
                 ts,
             )),
+            BotRpcRequest::DelegateBotTask {
+                from_bot_id,
+                from_session_id,
+                to_bot,
+                title,
+                prompt,
+            } => {
+                let effective_from_bot = caller_bot
+                    .as_ref()
+                    .map(|(id, _)| id.clone())
+                    .or(from_bot_id);
+                let effective_from_sid =
+                    caller_bot.as_ref().map(|(_, sid)| *sid).or(from_session_id);
+                match self.delegate_bot_task(
+                    registry,
+                    effective_from_bot.as_ref(),
+                    effective_from_sid,
+                    &to_bot,
+                    title,
+                    &prompt,
+                ) {
+                    Ok(delegation) => BotRpcResponse::BotDelegation(Box::new(delegation)),
+                    Err(err) => BotRpcResponse::Error(err),
+                }
+            }
+            BotRpcRequest::ListBotDelegations {
+                bot_id,
+                active_only,
+                limit,
+            } => match self.delegations.list(bot_id.as_ref(), active_only, limit) {
+                Ok(list) => BotRpcResponse::BotDelegations(list),
+                Err(err) => BotRpcResponse::Error(err.to_string()),
+            },
+            BotRpcRequest::GetBotDelegation { delegation_id } => {
+                match self.delegations.get(&delegation_id) {
+                    Ok(Some(delegation)) => BotRpcResponse::BotDelegation(Box::new(delegation)),
+                    Ok(None) => {
+                        BotRpcResponse::Error(format!("delegation not found: {delegation_id}"))
+                    }
+                    Err(err) => BotRpcResponse::Error(err.to_string()),
+                }
+            }
+            BotRpcRequest::ReadBotChat {
+                bot_id,
+                session_id,
+                limit,
+            } => match self.read_bot_chat(registry, &bot_id, session_id, limit) {
+                Ok(transcript) => BotRpcResponse::BotChatTranscript(Box::new(transcript)),
+                Err(err) => BotRpcResponse::Error(err),
+            },
             BotRpcRequest::ResetBotChat { bot_id, session_id } => {
                 match self.runtime.reset_chat(
                     registry,
@@ -9476,13 +9558,44 @@ fn authorize_bot_session_rpc(
         }
         // Self-scoped read: only a bot's owner-private non-group session (`Home`/`Chat`,
         // unlinked, no `group_key`) may inspect its own recent owner-private chats.
+        // Bots with `can_orchestrate_bots = true` may also inspect other bots' recent chats
+        // from their owner-private session.
         BotRpcRequest::ListBotRecentChats { bot_id, .. } => {
-            if bot_id != caller_bot {
-                deny("cannot read another bot's recent chats")
-            } else if !caller_is_owner_private {
+            if !caller_is_owner_private {
                 deny("only owner-private bot sessions can read recent chats")
+            } else if bot_id == caller_bot || caller_can_orchestrate_bots(store, caller_bot) {
+                Ok(())
+            } else {
+                deny("cannot read another bot's recent chats")
+            }
+        }
+        BotRpcRequest::ReadBotChat { bot_id, .. } => {
+            if !caller_is_owner_private {
+                deny("only owner-private bot sessions can read chat transcripts")
+            } else if bot_id == caller_bot || caller_can_orchestrate_bots(store, caller_bot) {
+                Ok(())
+            } else {
+                deny("cannot read another bot's chat transcript")
+            }
+        }
+        BotRpcRequest::DelegateBotTask { from_bot_id, .. } => {
+            if !caller_is_owner_private {
+                deny("only owner-private bot sessions can delegate tasks")
+            } else if !caller_can_orchestrate_bots(store, caller_bot) {
+                deny("bot does not have can_orchestrate_bots permission")
+            } else if from_bot_id.as_ref().is_some_and(|id| id != caller_bot) {
+                deny("bot cannot spoof DelegateBotTask sender")
             } else {
                 Ok(())
+            }
+        }
+        BotRpcRequest::ListBotDelegations { .. } | BotRpcRequest::GetBotDelegation { .. } => {
+            if !caller_is_owner_private {
+                deny("only owner-private bot sessions can view delegations")
+            } else if caller_can_orchestrate_bots(store, caller_bot) {
+                Ok(())
+            } else {
+                deny("bot does not have can_orchestrate_bots permission")
             }
         }
 
@@ -9647,8 +9760,10 @@ fn updates_only_schedules(params: &UpdateBotParams) -> bool {
         look_around,
         memory_tidy,
         mcp_tools,
+        can_orchestrate_bots,
     } = params;
     name.is_none()
+        && can_orchestrate_bots.is_none()
         && description.is_none()
         && emoji.is_unchanged()
         && avatar.is_unchanged()
@@ -9852,7 +9967,19 @@ const fn bot_rpc_variant_name(req: &BotRpcRequest) -> &'static str {
         BotRpcRequest::FollowUpBotItem { .. } => "FollowUpBotItem",
         BotRpcRequest::StopBotItemWorker { .. } => "StopBotItemWorker",
         BotRpcRequest::RerouteBotItem { .. } => "RerouteBotItem",
+        BotRpcRequest::DelegateBotTask { .. } => "DelegateBotTask",
+        BotRpcRequest::ListBotDelegations { .. } => "ListBotDelegations",
+        BotRpcRequest::GetBotDelegation { .. } => "GetBotDelegation",
+        BotRpcRequest::ReadBotChat { .. } => "ReadBotChat",
     }
+}
+
+fn caller_can_orchestrate_bots(store: &BotStore, caller_bot: &BotId) -> bool {
+    store
+        .get_bot(caller_bot)
+        .ok()
+        .flatten()
+        .is_some_and(|b| b.can_orchestrate_bots)
 }
 
 /// Validates outbound reply attachment file paths before any connector touches disk,
@@ -10473,6 +10600,7 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
                 let had_decision = ask_decision.is_some();
+                let ask_question_text = ask_decision.as_ref().map(|d| d.question.clone());
                 let was_needs_you = reg.has_web_push_subscriptions()
                     && mgr
                         .items
@@ -10536,7 +10664,12 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                     mgr.maybe_post_slack_question_card(&item);
                     if !was_needs_you || had_decision {
                         mgr.notify_bot_item_needs_you_push(&reg, &item, ts);
+                        mgr.on_delegation_item_needs_you(&reg, &item, ask_question_text.as_deref());
                     }
+                } else if item.status == krill_proto::bots::BotItemStatus::Done {
+                    mgr.on_delegation_item_completed(&reg, &item, item.close_note.as_deref());
+                } else if item.status == krill_proto::bots::BotItemStatus::Canceled {
+                    mgr.on_delegation_item_canceled(&reg, &item, item.close_note.as_deref());
                 }
                 reg.notify_orch();
                 let raw = serde_json::to_string(&item).map_err(|e| e.to_string())?;
@@ -10964,8 +11097,153 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
                 )?;
                 Ok(json!({ "external_ref": ext_ref }).to_string())
             }
+            "bot_delegate" => {
+                let caller_is_owner_private = ctx
+                    .session_id
+                    .is_some_and(|sid| mgr.runtime.is_owner_private_session(&ctx.bot_id, sid));
+                if !caller_is_owner_private {
+                    return Err(
+                        "permission denied: only owner-private bot sessions can delegate tasks"
+                            .to_owned(),
+                    );
+                }
+                if !caller_can_orchestrate_bots(&mgr.store, &ctx.bot_id) {
+                    return Err(
+                        "permission denied: bot does not have can_orchestrate_bots permission"
+                            .to_owned(),
+                    );
+                }
+                let to_bot = arguments
+                    .get("to_bot")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required 'to_bot'".to_owned())?;
+                let prompt = arguments
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required 'prompt'".to_owned())?;
+                let title = arguments
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let delegation = mgr.delegate_bot_task(
+                    &reg,
+                    Some(&ctx.bot_id),
+                    ctx.session_id,
+                    to_bot,
+                    title,
+                    prompt,
+                )?;
+                serde_json::to_string(&delegation).map_err(|e| e.to_string())
+            }
+            "bot_delegations_list" => {
+                let caller_is_owner_private = ctx
+                    .session_id
+                    .is_some_and(|sid| mgr.runtime.is_owner_private_session(&ctx.bot_id, sid));
+                if !caller_is_owner_private {
+                    return Err(
+                        "permission denied: only owner-private bot sessions can view delegations"
+                            .to_owned(),
+                    );
+                }
+                if !caller_can_orchestrate_bots(&mgr.store, &ctx.bot_id) {
+                    return Err(
+                        "permission denied: bot does not have can_orchestrate_bots permission"
+                            .to_owned(),
+                    );
+                }
+                if let Some(id) = arguments
+                    .get("delegation_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let d = mgr
+                        .delegations
+                        .get(id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("delegation not found: {id}"))?;
+                    return serde_json::to_string(&d).map_err(|e| e.to_string());
+                }
+                let active_only = arguments
+                    .get("active_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let limit = arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let list = mgr
+                    .delegations
+                    .list(None, active_only, limit)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string(&list).map_err(|e| e.to_string())
+            }
+            "bot_chat_read" => {
+                let caller_is_owner_private = ctx
+                    .session_id
+                    .is_some_and(|sid| mgr.runtime.is_owner_private_session(&ctx.bot_id, sid));
+                if !caller_is_owner_private {
+                    return Err(
+                        "permission denied: only owner-private bot sessions can read chat transcripts"
+                            .to_owned(),
+                    );
+                }
+                if !caller_can_orchestrate_bots(&mgr.store, &ctx.bot_id) {
+                    return Err(
+                        "permission denied: bot does not have can_orchestrate_bots permission"
+                            .to_owned(),
+                    );
+                }
+                let bot_query = arguments
+                    .get("bot")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required 'bot'".to_owned())?;
+                let target_bot = mgr
+                    .store
+                    .resolve_bot(bot_query)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("bot not found: {bot_query}"))?;
+                let session_id = arguments
+                    .get("session_id")
+                    .and_then(Value::as_u64)
+                    .map(SessionId);
+                let limit = arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let transcript = mgr.read_bot_chat(&reg, &target_bot.id, session_id, limit)?;
+                let mut payload = serde_json::to_value(&transcript).map_err(|e| e.to_string())?;
+                if session_id.is_none()
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    let recent = mgr.runtime.list_recent_chats(
+                        &mgr.store,
+                        &reg,
+                        &target_bot.id,
+                        Some(transcript.session_id),
+                        ts,
+                    );
+                    obj.insert(
+                        "recent_chats".to_owned(),
+                        serde_json::to_value(recent).unwrap_or(Value::Null),
+                    );
+                }
+                serde_json::to_string(&payload).map_err(|e| e.to_string())
+            }
             other => Err(format!("unknown built-in tool: {other}")),
         }
+    }
+
+    fn can_orchestrate_bots(&self, bot_id: &BotId) -> bool {
+        self.manager
+            .upgrade()
+            .is_some_and(|mgr| caller_can_orchestrate_bots(&mgr.store, bot_id))
     }
 }
 
@@ -11201,6 +11479,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1000,
             )
@@ -11255,6 +11534,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
                 2000,
             )
@@ -11289,6 +11569,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1000,
             )
@@ -11431,6 +11712,7 @@ mod tests {
                 workspace: None,
                 template_id: Some("pr-review".to_owned()),
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => Some(*b),
@@ -11472,6 +11754,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 }))
             ),
             BotRpcResponse::Bot(ref b) if b.name == "Support Helper v2"
@@ -11766,6 +12049,7 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                 )),
             },
@@ -11800,6 +12084,7 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                 )),
             },
@@ -11850,6 +12135,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => Some(*b),
@@ -12048,6 +12334,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -12067,6 +12354,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -12234,6 +12522,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -12282,6 +12571,7 @@ mod tests {
             look_around: None,
             memory_tidy: None,
             mcp_tools: None,
+            can_orchestrate_bots: None,
         };
         let call = |params: UpdateBotParams| {
             mgr.handle_rpc_for_peer(
@@ -12381,6 +12671,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -12478,6 +12769,7 @@ mod tests {
             workspace: None,
             template_id: None,
             initial_soul: None,
+            can_orchestrate_bots: None,
         })));
         client.write_all(&create_req.encode().unwrap()).unwrap();
         let (k, body) = ipc::read_frame(&mut client).unwrap().unwrap();
@@ -12652,6 +12944,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -12790,6 +13083,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -12859,6 +13153,7 @@ mod tests {
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected updated Bot");
@@ -12933,6 +13228,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -12969,6 +13265,7 @@ mod tests {
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected updated Bot");
@@ -13133,6 +13430,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         );
         assert!(
@@ -13154,6 +13452,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -13179,6 +13478,7 @@ mod tests {
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         );
         assert!(
@@ -13333,6 +13633,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
                 2_000,
             )
@@ -13421,6 +13722,7 @@ mod tests {
                         workspace: None,
                         template_id: None,
                         initial_soul: None,
+                        can_orchestrate_bots: None,
                     },
                     1_000,
                 )
@@ -13686,6 +13988,7 @@ mod tests {
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         );
         if let BotRpcResponse::Bot(updated_bot) = switched {
@@ -13757,6 +14060,7 @@ mod tests {
             workspace: None,
             template_id: None,
             initial_soul: None,
+            can_orchestrate_bots: None,
         };
         let bot_a = mgr.store.create_bot(create_params("Alpha"), 1_000).unwrap();
         let bot_b = mgr.store.create_bot(create_params("Beta"), 1_001).unwrap();
@@ -13873,6 +14177,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -13985,6 +14290,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -14076,6 +14382,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         );
         let BotRpcResponse::Bot(bot) = resp else {
@@ -14102,6 +14409,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         );
         assert!(
@@ -14133,6 +14441,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected BotRpcResponse::Bot");
@@ -14249,6 +14558,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -14517,6 +14827,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("CreateBot should succeed");
@@ -14689,6 +15000,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -14784,6 +15096,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected created bot");
@@ -14812,6 +15125,7 @@ mod tests {
                 memory_tidy: None,
                 schedules: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("provider switch must succeed instead of failing with stale claude model");
@@ -14844,6 +15158,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected created bot");
@@ -14889,6 +15204,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 })),
             ) else {
                 panic!("create bot");
@@ -15082,6 +15398,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -15250,6 +15567,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 })),
             ) else {
                 panic!("expected Bot");
@@ -15475,6 +15793,7 @@ mod tests {
                     workspace: Some(workspace.to_string_lossy().into_owned()),
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -15494,6 +15813,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_100,
             )
@@ -15661,6 +15981,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -15696,6 +16017,7 @@ mod tests {
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected updated bot");
@@ -15772,6 +16094,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected created bot");
@@ -15798,6 +16121,7 @@ mod tests {
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             }))
         };
 
@@ -15881,6 +16205,7 @@ mod tests {
                     workspace: Some(parent_root.to_string_lossy().into_owned()),
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -16024,6 +16349,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -16158,6 +16484,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -16239,6 +16566,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
                 2_000,
             )
@@ -16323,6 +16651,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -16362,6 +16691,7 @@ mod tests {
             memory_tidy: None,
             schedules: None,
             mcp_tools: None,
+            can_orchestrate_bots: None,
         };
         mgr.store.update_bot(patch_paused(true), now_ms()).unwrap();
         let paused_resp = mgr.handle_rpc(
@@ -16521,6 +16851,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -16575,6 +16906,7 @@ mod tests {
             look_around: None,
             memory_tidy: None,
             mcp_tools: Some(tools),
+            can_orchestrate_bots: None,
         };
 
         let BotRpcResponse::Bot(updated) = mgr.handle_rpc(
@@ -16756,6 +17088,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -17094,6 +17427,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 })),
             ) else {
                 panic!("expected Bot");
@@ -17519,6 +17853,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -17683,6 +18018,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -17785,6 +18121,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => b,
@@ -17813,6 +18150,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 })),
             ),
             BotRpcResponse::Bot(_)
@@ -17850,6 +18188,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 })),
             ),
             BotRpcResponse::Bot(_)
@@ -17934,6 +18273,7 @@ mod tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 })),
             ),
             BotRpcResponse::Bot(_)
@@ -18213,6 +18553,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -18535,6 +18876,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -18891,6 +19233,7 @@ mod tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -18975,6 +19318,7 @@ mod tests {
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -19112,6 +19456,7 @@ mod tests {
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -19276,6 +19621,7 @@ for raw in sys.stdin:
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -19473,6 +19819,7 @@ for raw in sys.stdin:
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("CreateBot failed");
@@ -19695,6 +20042,7 @@ for raw in sys.stdin:
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -19921,6 +20269,7 @@ for raw in sys.stdin:
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -19953,6 +20302,7 @@ for raw in sys.stdin:
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -20185,6 +20535,7 @@ for raw in sys.stdin:
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -20322,6 +20673,7 @@ for raw in sys.stdin:
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot from UpdateBot");
@@ -20415,6 +20767,7 @@ for raw in sys.stdin:
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -20661,6 +21014,7 @@ for raw in sys.stdin:
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 })),
             ) else {
                 panic!("expected Bot for {provider}");
@@ -20846,6 +21200,7 @@ for raw in sys.stdin:
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 })),
             ) else {
                 panic!("expected Bot for {provider}");
@@ -21060,6 +21415,7 @@ for raw in sys.stdin:
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -21439,6 +21795,7 @@ for raw in sys.stdin:
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -21666,6 +22023,7 @@ for raw in sys.stdin:
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -21888,6 +22246,7 @@ for raw in sys.stdin:
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot on pause");
@@ -21950,6 +22309,7 @@ for raw in sys.stdin:
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot on unpause");
@@ -21998,6 +22358,7 @@ for raw in sys.stdin:
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -22017,6 +22378,7 @@ for raw in sys.stdin:
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -22112,6 +22474,7 @@ for raw in sys.stdin:
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -22131,6 +22494,7 @@ for raw in sys.stdin:
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
