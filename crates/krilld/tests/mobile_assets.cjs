@@ -267,4 +267,12 @@ test('bot chat layout fits a 390px phone, keeps thumb targets and clears the hom
       .map((m) => m[1]),
   )];
   assert.deepEqual(missingVars, [], `undefined CSS custom properties without fallback: ${missingVars.join(', ')}`);
+  // Scroll-teleport guards: group chat feed must disable browser scroll-anchoring to avoid double jumps,
+  // and large chat cards must not use content-visibility:auto inside overflow-anchor:none feeds.
+  assert.match(rule('.bot-group-messages'), /overflow-anchor:none/);
+  assert.doesNotMatch(
+    css,
+    /\.chat-feed\.is-large-feed[^{]*\{[^}]*content-visibility:\s*auto/,
+    'chat cards inside overflow-anchor:none feeds must not use content-visibility:auto',
+  );
 });

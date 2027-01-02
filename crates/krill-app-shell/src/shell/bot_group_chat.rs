@@ -233,7 +233,7 @@ pub(super) struct GroupTimelineCache {
     pub(super) rendered_rows: std::cell::Cell<usize>,
 }
 
-const GROUP_LIST_OVERDRAW: gpui::Pixels = gpui::px(320.);
+const GROUP_LIST_OVERDRAW: gpui::Pixels = gpui::px(960.);
 /// Maximum concurrent member `ChatPoll` IPC calls per group-room poll (`P1-3`).
 const MAX_GROUP_MEMBER_POLL_CONCURRENCY: usize = 4;
 
@@ -1806,8 +1806,7 @@ impl Shell {
                             && !state.loading_earlier
                             && !state.load_earlier_scroll.is_active()
                         {
-                            if !state.follow_paused || state.is_following_tail() {
-                                state.follow_paused = false;
+                            if !state.follow_paused && state.is_following_tail() {
                                 state.scroll_to_bottom();
                             } else {
                                 state.follow_paused = true;
@@ -3958,6 +3957,35 @@ impl Shell {
                 let old_len = old_rows.len();
                 let new_len = next_rows.len();
                 if let Some(list) = &room_state.timeline.list_state {
+                    let was_following = list.is_following_tail();
+                    let old_top = list.logical_scroll_top();
+                    let viewport = list.viewport_bounds();
+                    // Snapshot the top row (and visible message pivots) so prepend / peer-row
+                    // interleaves keep the exact screen Y position with zero jump.
+                    let top_anchor = (!was_following).then(|| {
+                        let direct = old_rows
+                            .get(old_top.item_ix)
+                            .and_then(GroupTimelineRow::first_message_id)
+                            .map(|id| (id.to_owned(), old_top.offset_in_item));
+                        let mut pivots: Vec<(String, gpui::Pixels)> = Vec::new();
+                        if viewport.size.height > gpui::px(0.) {
+                            for (ix, row) in old_rows.iter().enumerate().skip(old_top.item_ix) {
+                                let Some(bounds) = list.bounds_for_item(ix) else {
+                                    break;
+                                };
+                                if bounds.top() >= viewport.bottom() {
+                                    break;
+                                }
+                                if let Some(id) = row.first_message_id() {
+                                    pivots.push((id.to_owned(), bounds.top() - viewport.top()));
+                                }
+                                if pivots.len() >= 12 {
+                                    break;
+                                }
+                            }
+                        }
+                        (direct, pivots)
+                    });
                     let old_first_id = old_rows.iter().find_map(GroupTimelineRow::first_message_id);
                     let prepended_anchor = old_first_id.and_then(|anchor| {
                         let old_idx = old_rows
@@ -3969,15 +3997,7 @@ impl Shell {
                         (new_idx > old_idx).then_some((old_idx, new_idx))
                     });
                     if let Some((old_idx, new_idx)) = prepended_anchor {
-                        let old_top = list.logical_scroll_top();
                         list.splice(0..old_idx, new_idx);
-                        let delta = new_idx - old_idx;
-                        if !list.is_following_tail() {
-                            list.scroll_to(gpui::ListOffset {
-                                item_ix: old_top.item_ix.saturating_add(delta),
-                                offset_in_item: old_top.offset_in_item,
-                            });
-                        }
                     } else if new_len >= old_len && old_len > 0 {
                         let prefix_same = old_rows
                             .iter()
@@ -4005,6 +4025,29 @@ impl Shell {
                             list.set_follow_mode(gpui::FollowMode::Tail);
                         }
                     }
+                    if let Some((direct, pivots)) = top_anchor {
+                        let find_row_by_id = |id: &str| {
+                            next_rows
+                                .iter()
+                                .position(|r| r.first_message_id() == Some(id))
+                        };
+                        if let Some((id, off)) = direct
+                            && let Some(new_ix) = find_row_by_id(&id)
+                        {
+                            let cur = list.logical_scroll_top();
+                            if cur.item_ix != new_ix || cur.offset_in_item != off {
+                                list.scroll_to(gpui::ListOffset {
+                                    item_ix: new_ix,
+                                    offset_in_item: off,
+                                });
+                            }
+                        } else if let Some((new_ix, screen_y)) = pivots
+                            .into_iter()
+                            .find_map(|(id, sy)| find_row_by_id(&id).map(|ix| (ix, sy)))
+                        {
+                            list.scroll_to_item_at_screen_offset(new_ix, screen_y);
+                        }
+                    }
                 } else {
                     let list = gpui::ListState::new(
                         new_len,
@@ -4012,6 +4055,40 @@ impl Shell {
                         GROUP_LIST_OVERDRAW,
                     );
                     list.set_follow_mode(gpui::FollowMode::Tail);
+                    let scroll_owner = cx.weak_entity();
+                    let scroll_key = key.clone();
+                    list.set_scroll_handler(move |ev, _, cx| {
+                        let should_load = ev.visible_range.start <= 6;
+                        let is_following = ev.is_following_tail;
+                        scroll_owner
+                            .update(cx, |this, cx| {
+                                let (changed, trigger_earlier) = if let Some(state) =
+                                    this.bot_ui.group_chat.rooms.get_mut(&scroll_key)
+                                {
+                                    let next_paused = !is_following;
+                                    let ch = state.follow_paused != next_paused;
+                                    if !state.loading_earlier
+                                        && !state.load_earlier_scroll.is_active()
+                                    {
+                                        state.follow_paused = next_paused;
+                                    }
+                                    let can_load = should_load
+                                        && !is_following
+                                        && !state.loading_earlier
+                                        && state.room.as_ref().is_some_and(|r| r.has_earlier);
+                                    (ch, can_load)
+                                } else {
+                                    (false, false)
+                                };
+                                if trigger_earlier {
+                                    this.load_earlier_group_messages(scroll_key.clone(), cx);
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                    });
                     room_state.timeline.list_state = Some(list);
                     room_state.initial_scrolled.set(true);
                 }
@@ -4047,8 +4124,6 @@ impl Shell {
         let row_key = key.clone();
         let members_arc = std::sync::Arc::new(members.to_vec());
         let active_turns_arc = std::sync::Arc::new(active_turns.to_vec());
-        let wheel_key = key.clone();
-        let wheel_list = list_state.clone();
         let dismiss_key = key.clone();
 
         div()
@@ -4082,14 +4157,6 @@ impl Shell {
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(move |this, _, _, _| {
-                if let Some(state) = this.bot_ui.group_chat.rooms.get_mut(&wheel_key)
-                    && !state.loading_earlier
-                    && !state.load_earlier_scroll.is_active()
-                {
-                    state.follow_paused = !wheel_list.is_following_tail();
-                }
-            }))
             .child(
                 gpui::list(list_state, move |row_ix, _, cx| {
                     let Some(row) = rows.get(row_ix).cloned() else {
@@ -6818,5 +6885,78 @@ mod tests {
                 "pagination response arriving after poll_gen bump must be discarded"
             );
         });
+    }
+
+    #[gpui::test]
+    fn group_timeline_list_scroll_up_and_prepend_keeps_anchor_screen_y(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct GroupVarView(gpui::ListState, std::rc::Rc<std::cell::RefCell<Vec<f32>>>);
+        impl gpui::Render for GroupVarView {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                let heights = self.1.clone();
+                gpui::list(self.0.clone(), move |ix, _, _| {
+                    let h = heights.borrow().get(ix).copied().unwrap_or(60.0);
+                    gpui::div().h(gpui::px(h)).w_full().into_any_element()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let window_cx = cx.add_empty_window();
+        let state = gpui::ListState::new(120, gpui::ListAlignment::Bottom, GROUP_LIST_OVERDRAW);
+        state.set_follow_mode(gpui::FollowMode::Tail);
+
+        let heights = std::rc::Rc::new(std::cell::RefCell::new(
+            (0u16..120)
+                .map(|i| 50.0 + f32::from((i * 37) % 180))
+                .collect(),
+        ));
+        let view =
+            window_cx.update(|_, cx| cx.new(|_| GroupVarView(state.clone(), heights.clone())));
+        window_cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(360.), gpui::px(480.)),
+            |_, _| view.clone().into_any_element(),
+        );
+
+        // Large upward scroll across unmeasured rows stays continuous and disengages follow.
+        window_cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(180.), gpui::px(240.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(1_000.))),
+            ..Default::default()
+        });
+        window_cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(360.), gpui::px(480.)),
+            |_, _| view.clone().into_any_element(),
+        );
+        assert!(!state.is_following_tail());
+        let anchor_ix = state.logical_scroll_top().item_ix;
+        let anchor_y_before = state.bounds_for_item(anchor_ix).unwrap().top();
+
+        // Prepend earlier group messages; anchor row screen Y must not move.
+        {
+            let mut h = heights.borrow_mut();
+            let mut prefix: Vec<f32> = (0u8..30).map(|i| 70.0 + f32::from(i % 4) * 25.0).collect();
+            prefix.append(&mut *h);
+            *h = prefix;
+        }
+        state.splice(0..0, 30);
+        window_cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(360.), gpui::px(480.)),
+            |_, _| view.clone().into_any_element(),
+        );
+        assert_eq!(
+            state.bounds_for_item(anchor_ix + 30).unwrap().top(),
+            anchor_y_before
+        );
+        assert!(!state.is_following_tail());
     }
 }
