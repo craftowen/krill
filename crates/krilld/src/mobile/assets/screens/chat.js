@@ -1646,7 +1646,7 @@ persistDbTimer = null;
 if (!persistDbDirty) return;
 persistDbDirty = false;
 const sc = resolveChatDbScope();
-if (!sc || !entry.bound || !entry.loaded) return;
+if (!sc || !entry.bound || !entry.loaded || !chatCacheEnabled()) return;
 const now = Date.now();
 if (M.localDb) {
 let trunc = 0;
@@ -1723,8 +1723,8 @@ clearTimeout(id);
 };
 const chatIcon = (name) => svgIcon(name, ctx.icon);
 const dbScope = resolveChatDbScope();
-if (dbScope && !entry.loaded && !entry.items.length) {
-if (chatCacheEnabled() && M.chatStorage?.peek) {
+if (dbScope && chatCacheEnabled() && !entry.loaded && !entry.items.length) {
+if (M.chatStorage?.peek) {
 const chatHit = M.chatStorage.peek(dbScope.scope, sessionId);
 if (chatHit) hydrateEntryFromLocalDb(chatHit, true);
 }
@@ -10443,6 +10443,7 @@ return;
 if (!res)
 throw new Error(t("Transcript changed. Return to latest and retry."));
 if (!res.bound && entry.clearing) return;
+let clearedNow = false;
 if (
 typeof res.cleared_at_ms === "number" &&
 res.cleared_at_ms > (entry.clearedAtMs || 0)
@@ -10451,7 +10452,9 @@ applyCrossClientClear(res.cleared_at_ms, res.agent);
 epoch = earlierEpoch;
 clearEpoch = entry.clearEpoch || 0;
 start = 0;
+clearedNow = true;
 if (!res.bound && !(res.items || []).length) return;
+if (res.page_start === 0) latest = true;
 }
 if (
 !res.bound &&
@@ -10478,7 +10481,7 @@ const canRecover = !!(entry.items.length || entry.latestRecovery);
 if (
 !latest &&
 !entry.noTail &&
-(res.reset || changed || (!res.bound && canRecover))
+(res.reset || changed || (clearedNow && res.page_start !== 0) || (!res.bound && canRecover))
 ) {
 requestLatest();
 pg = pushGen;
@@ -10811,24 +10814,19 @@ refreshStatus();
 if (shouldPollBotChatState()) refreshBotChatState(true).catch(() => {});
 schedule();
 };
-if (dbScope && chatCacheEnabled() && typeof M.chatStorage?.read === "function" && !entry.loaded && !entry.items.length) {
-Promise.resolve()
-.then(() => M.chatStorage.read(dbScope.scope, sessionId))
-.then((hit) => {
-if (!disposed && !entry.loaded && !entry.items.length && hydrateEntryFromLocalDb(hit, true)) {
-lastSuccess = entry.lastSuccess || 0;
-renderItems();
-updateStatus();
-}
-})
-.catch(() => {})
-.finally(() => {
-startInitialPoll();
-});
-} else {
-if (dbScope && M.localDb && !entry.loaded && !entry.items.length) {
+if (dbScope && chatCacheEnabled() && !entry.loaded && !entry.items.length) {
+const readClearEpoch = entry.clearEpoch || 0;
+const canHydrate = () =>
+!disposed &&
+active() &&
+chatCacheEnabled() &&
+(entry.clearEpoch || 0) === readClearEpoch &&
+!entry.loaded &&
+!entry.items.length;
+const fallbackLocalDb = () => {
+if (!canHydrate() || !M.localDb) return;
 M.localDb.ready(dbScope.hostId, dbScope.scope).then(() => {
-if (disposed || entry.loaded || entry.items.length) return;
+if (!canHydrate()) return;
 const lateHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessionId));
 if (hydrateEntryFromLocalDb(lateHit)) {
 lastSuccess = entry.lastSuccess || 0;
@@ -10837,7 +10835,34 @@ renderItems();
 updateStatus();
 }
 }).catch(() => {});
+};
+if (typeof M.chatStorage?.read === "function") {
+let settled = false;
+const hydrateTimer = scheduleShortTimer(() => {
+if (!settled) { settled = true; startInitialPoll(); }
+}, 120);
+Promise.resolve()
+.then(() => M.chatStorage.read(dbScope.scope, sessionId))
+.then((hit) => {
+if (!canHydrate()) return;
+if (hit && hydrateEntryFromLocalDb(hit, true)) {
+lastSuccess = entry.lastSuccess || 0;
+renderItems();
+updateStatus();
+return;
 }
+fallbackLocalDb();
+})
+.catch(() => { fallbackLocalDb(); })
+.finally(() => {
+clearShortTimer(hydrateTimer);
+if (!settled) { settled = true; startInitialPoll(); }
+});
+} else {
+fallbackLocalDb();
+startInitialPoll();
+}
+} else {
 startInitialPoll();
 }
 return {

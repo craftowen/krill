@@ -180,8 +180,8 @@ M.screens.settings=(root,ctx)=>{
   ccChk.type='checkbox';ccChk.checked=state.preferences.chatLocalCache!==false;ccChk.dataset.prefKey='chatLocalCache';ccChk.dataset.focusKey='preference-chatLocalCache';ccChk.setAttribute('aria-label',t('Local chat cache'));
   ccCopy.append(el('span',t('Local chat cache')),el('small',t('Store recent chats on this device for instant loading'),'muted'));
   ccRow.append(ccCopy,ccChk);
-  ccChk.addEventListener('change',()=>{const next=ccChk.checked;ctx.savePreferences({chatLocalCache:next});if(!next)M.chatStorage?.clear?.();},{signal:ctx.signal});
-  const ccClearRow=el('div',undefined,'setting-row'),ccClearBtn=button(t('Clear chat cache'),async()=>{await M.chatStorage?.clear?.();ctx.toast?.(t('Chat cache cleared'));},'secondary small');
+  ccChk.addEventListener('change',()=>{const next=ccChk.checked;ctx.savePreferences({chatLocalCache:next});if(!next){M.chatStorage?.clear?.();M.localDb?.clearKind?.('chat');}},{signal:ctx.signal});
+  const ccClearRow=el('div',undefined,'setting-row'),ccClearBtn=button(t('Clear chat cache'),async()=>{await Promise.all([M.chatStorage?.clear?.(),M.localDb?.clearKind?.('chat')]);ctx.toast?.(t('Chat cache cleared'));},'secondary small');
   ccClearBtn.dataset.focusKey='clear-chat-cache';ccClearRow.append(el('span',t('Cached chat history')),ccClearBtn);
   controls.append(ccRow,ccClearRow);
   list.append(controls);

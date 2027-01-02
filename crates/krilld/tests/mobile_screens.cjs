@@ -9254,9 +9254,9 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
    assert.deepEqual(zlib.gunzipSync(gz),fs.readFileSync(path.join(assetRoot,rel)),`${rel}.gz matches plain asset`);
    totalGz+=gz.length;
   }
-  assert(totalGz<=512000,`embedded gzip total ${totalGz} must be <= 512000 bytes`);
+  assert(totalGz<=514048,`embedded gzip total ${totalGz} must be <= 514048 bytes`);
 
-  console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/512000 bytes`);
+  console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/514048 bytes`);
  }
  await groupScrollFollowAndTouchRegressions();
  await s60MobileStabilityRegressions();
@@ -10181,10 +10181,36 @@ async function botsIdlePrewarmAndLazyTerminal(){
  const prevLen=timers.length;
  ctxBox.sched({...ctx1,signal:new AbortController().signal,state:{...ctx1.state,preferences:{chatLocalCache:false}}},[{host:{id:'h1'}}]);
  assert.equal(timers.length,prevLen,'chatLocalCache:false disables idle prewarming');
- // 2. session.js calls ctx.loadTerminal() when M.terminal is missing.
+ // 2. session.js checks typeof M.terminal?.mount === "function" when lazily loading terminal.js.
  const sessSrc=fs.readFileSync(path.join(assetsDir,'screens/session.js'),'utf8');
  assert(sessSrc.includes('ctx.loadTerminal()'),'session.js lazily loads terminal.js when M.terminal is absent');
- console.log('PASS botsIdlePrewarmAndLazyTerminal: 800ms idle, top 3, fresh skip, priority:low, abort cancel, chatLocalCache guard, terminal lazy load');
+ assert.equal((sessSrc.match(/typeof M\.terminal\?\.mount !== "function"/g)||[]).length,2,'attach and attachSecondary verify mount is a function');
+ assert.equal((sessSrc.match(/typeof M\.terminal\?\.mount === "function"/g)||[]).length,2,'post-load callbacks verify mount is a function to avoid recursion');
+ // 3. Prefetch stops mid-loop when chatLocalCache flips false, does not bump prefetchedAt on abort/hidden, falls back on cleared_at_ms, and skips redundant disk write on 0 delta items.
+ const ac3=new AbortController(),rpc3=[],saved3=[];
+ const ctx3={signal:ac3.signal,state:{preferences:{chatLocalCache:true},chatCache:new Map(),connection:{phase:'ready'}},getConnections:()=>[{id:'h1',active:true,connection:{phase:'ready'},cached:false}]};
+ ctxBox._bucket.prefetchedAt=0;
+ ctxBox.M.chatStorage.read=async()=>{ctx3.state.preferences.chatLocalCache=false;return null;};
+ ctxBox.sched(ctx3,[{host:{id:'h1'}}]);
+ await timers.at(-1).fn();
+ assert.equal(ctxBox._bucket.prefetchedAt,0,'mid-loop chatLocalCache=false aborts without setting prefetchedAt');
+ // cleared_at_ms advance triggers latest:true fallback.
+ ctx3.state.preferences.chatLocalCache=true;ctxBox._bucket.prefetchedAt=0;
+ ctxBox.M.chatStorage.read=async(_sc,sid)=>sid===101?{bound:true,offset:20,generation:'g1',clearedAtMs:100,at:now-60000,items:[{id:'old'}]}:null;
+ ctxBox.rpcHost=async(_ctx,_hid,req)=>{rpc3.push(req);if(req.session===101&&req.offset===20)return {bound:true,generation:'g1',cleared_at_ms:200,next_offset:5,items:[]};return {bound:true,generation:'g1',cleared_at_ms:200,next_offset:5,items:[{id:'fresh'}]};};
+ ctxBox.savePrefetchedChatToDb=(_c,_b,sid,res,_off,_prev,fromDisk)=>saved3.push({sid,res,fromDisk});
+ ctxBox.sched(ctx3,[{host:{id:'h1'}}]);
+ await timers.at(-1).fn();
+ assert(rpc3.some(r=>r.session===101&&r.offset===0&&r.latest===true),'cleared_at_ms triggers offset:0 latest:true fallback');
+ // savePrefetchedChatToDb skips write when incoming is empty + same offset + fromDisk=true.
+ const writes=[];
+ const saveBox={M:{localDb:{get:()=>null,set:()=>writes.push('local')},chatStorage:{write:()=>writes.push('chat')}},Date:{now:()=>now},Array,Set,Map,Number,Boolean,String,Math,JSON};
+ const saveStart=botsSrc.indexOf('function savePrefetchedChatToDb('),saveEnd=botsSrc.indexOf('function isHostConnReady(',saveStart);
+ vm.createContext(saveBox);
+ vm.runInContext(botsSrc.slice(saveStart,saveEnd)+'\nglobalThis.save=savePrefetchedChatToDb;',saveBox);
+ saveBox.save({state:{preferences:{chatLocalCache:true}},getConnections:()=>[]},{persistable:true,hostId:'h1',scope:'sc1'},101,{bound:true,generation:'g1',next_offset:20,items:[]},20,{bound:true,offset:20,generation:'g1',items:[{id:'a'}]},true);
+ assert.equal(writes.length,0,'0 delta items with matching offset from disk skips redundant writes');
+ console.log('PASS botsIdlePrewarmAndLazyTerminal: 800ms idle, top 3, fresh skip, priority:low, abort cancel, chatLocalCache guard, cleared_at_ms fallback, redundant write skip, terminal typeof guard');
 }
 // The timer also keeps Node alive: with only unref'd timers left it would exit 0 halfway through.
 if(require.main===module){const watchdog=setTimeout(()=>{console.error('Screen checks did not settle');process.exit(1);},60000);main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));}

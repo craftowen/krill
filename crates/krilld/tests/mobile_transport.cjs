@@ -4094,3 +4094,79 @@ test("priority RPC queue orders high ahead of normal/low reads, keeps FIFO, and 
   await c2;
   h.transport.close();
 });
+test("bidirectional mutation barrier prevents high reads from overtaking earlier normal/low mutations", async () => {
+  const h = harness();
+  const { pending, socket } = await h.start(4);
+  h.response(socket, { sessions: [] });
+  await pending;
+  const base = socket.sent.length;
+  // Hold pump with an initial mutation so queued requests accumulate in priority lanes.
+  const hold = h.transport.rpc({ action: "bots.update", bot_id: "hold" });
+  await flush();
+  const preRead = h.transport.rpc({ action: "bots.avatars.read", bot_ids: ["a"] }); // low, seq before mut1
+  const mut1 = h.transport.rpc({ action: "bots.update", bot_id: "m1" }); // normal mutation
+  const postHigh1 = h.transport.rpc({ action: "chat_poll", session: 1 }); // high read AFTER mut1
+  const postHigh2 = h.transport.rpc({ action: "chat_subscribe", session: 1 }); // high read AFTER mut1
+  const mut2 = h.transport.rpc({ action: "set_model", session: 1, model: "x" }); // normal mutation
+  const postHigh3 = h.transport.rpc({ action: "chat_poll", session: 2 }); // high read AFTER mut2
+  await flush();
+  assert.equal(socket.sent.length, base + 1, "only holding mutation dispatched");
+  const decode = (idx) => Buffer.from(socket.sent[base + idx]).toString("utf8");
+  h.response(socket, { ok: true });
+  await hold;
+  await flush();
+  // Only preRead (low, seq < mut1) may run ahead of mut1; postHigh1/2/3 must NOT overtake mut1.
+  assert.equal(socket.sent.length, base + 2, "only pre-mutation read dispatches before mut1");
+  assert(decode(1).includes('"bots.avatars.read"'), "earlier low read runs before later normal mutation");
+  h.response(socket, { ok: true });
+  await preRead;
+  await flush();
+  assert.equal(socket.sent.length, base + 3, "mut1 runs before later high reads");
+  assert(decode(2).includes('"bot_id":"m1"'), "normal mutation runs before post-mutation high reads");
+  h.response(socket, { ok: true });
+  await mut1;
+  await flush();
+  // Now postHigh1 and postHigh2 (both before mut2) pipeline in FIFO before mut2; postHigh3 waits for mut2.
+  assert.equal(socket.sent.length, base + 5, "high reads between mut1 and mut2 dispatch before mut2");
+  assert(decode(3).includes('"chat_poll"') && decode(3).includes('"session":1'));
+  assert(decode(4).includes('"chat_subscribe"'));
+  h.response(socket, { ok: true });
+  h.response(socket, { ok: true });
+  await Promise.all([postHigh1, postHigh2]);
+  await flush();
+  assert.equal(socket.sent.length, base + 6, "mut2 dispatches before postHigh3");
+  assert(decode(5).includes('"set_model"'));
+  h.response(socket, { ok: true });
+  await mut2;
+  await flush();
+  assert.equal(socket.sent.length, base + 7, "postHigh3 dispatches only after mut2 finishes");
+  assert(decode(6).includes('"session":2'));
+  h.response(socket, { ok: true });
+  await postHigh3;
+  // Also verify a mutation queued behind a low read blocks a later high read from jumping ahead.
+  const hold2 = h.transport.rpc({ action: "bots.update", bot_id: "hold2" });
+  await flush();
+  const lowFirst = h.transport.rpc({ action: "bots.avatars.read", bot_ids: ["first"] });
+  const lowMut = h.transport.rpc({ action: "bots.update", bot_id: "lowm" }, { priority: "low" });
+  const lateHigh = h.transport.rpc({ action: "chat_poll", session: 7 });
+  await flush();
+  const b2 = socket.sent.length - 1;
+  h.response(socket, { ok: true });
+  await hold2;
+  await flush();
+  assert.equal(socket.sent.length, b2 + 2, "high read cannot overtake mutation buried behind low read");
+  assert(Buffer.from(socket.sent[b2 + 1]).toString("utf8").includes('"first"'));
+  h.response(socket, { ok: true });
+  await lowFirst;
+  await flush();
+  assert.equal(socket.sent.length, b2 + 3);
+  assert(Buffer.from(socket.sent[b2 + 2]).toString("utf8").includes('"lowm"'));
+  h.response(socket, { ok: true });
+  await lowMut;
+  await flush();
+  assert.equal(socket.sent.length, b2 + 4);
+  assert(Buffer.from(socket.sent[b2 + 3]).toString("utf8").includes('"session":7'));
+  h.response(socket, { ok: true });
+  await lateHigh;
+  h.transport.close();
+});

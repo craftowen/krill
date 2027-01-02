@@ -17,7 +17,8 @@
  const identity=(host,auth)=>auth?.device_id&&auth?.credential?{host,device:auth.device_id,scope:JSON.stringify([host,auth.device_id,MkCrypto.hex(MkCrypto.sha256(MkCrypto.enc.encode(auth.credential)))])}:null;
  function createLocalDb({indexedDB,timeout=1500,now=()=>Date.now()}={}){
   try{indexedDB??=globalThis.indexedDB;}catch{}
-  const mem=new Map(),warmed=new Map(),warmListeners=new Set();let conn=null,opening=null,closed=false,disabled=false,backoffUntil=0;
+  const mem=new Map(),warmed=new Map(),warmListeners=new Set(),kindEpochs=new Map();let conn=null,opening=null,closed=false,disabled=false,backoffUntil=0;
+  const kEpoch=k=>kindEpochs.get(k)||0;
   const keyOf=(scope,kind,id)=>`${scope}\0${kind}\0${id}`;
   const isFresh=r=>r&&typeof r.at==='number'&&r.at<=now()&&now()-r.at<TTL;
   const remember=r=>{let evicted=false;mem.delete(r.k);mem.set(r.k,r);while(mem.size>LOCAL_LIMIT){mem.delete(mem.keys().next().value);evicted=true;}return evicted;};
@@ -36,10 +37,10 @@
    if(!host||!scope)return Promise.resolve(0);
    if(warmed.has(scope))return warmed.get(scope);
    const p=(async()=>{
-    let loaded=0;
+    let loaded=0;const ep=new Map(kindEpochs);
     const res=await tx('readonly',store=>{
      const req=typeof store.index==='function'?store.index('host').openCursor(host):store.openCursor();
-     req.onsuccess=()=>{const c=req.result;if(!c)return;const r=c.value;if(r&&r.host===host&&r.scope===scope&&isFresh(r)&&!mem.has(r.k)){remember(r);loaded++;}c.continue();};
+     req.onsuccess=()=>{const c=req.result;if(!c)return;const r=c.value;if(r&&r.host===host&&r.scope===scope&&isFresh(r)&&!mem.has(r.k)&&kEpoch(r.kind)===(ep.get(r.kind)||0)){remember(r);loaded++;}c.continue();};
     });
     if(!res){if(warmed.get(scope)===p)warmed.delete(scope);return 0;}
     if(loaded>0)for(const fn of warmListeners)try{fn(host,scope);}catch{}
@@ -76,31 +77,45 @@
    const k=keyOf(scope,kind,String(id));mem.delete(k);
    return tx('readwrite',store=>{store.delete(k);}).then(Boolean);
   }
+  const delWhere=(match,idxHost)=>{
+   for(const [k,r] of [...mem])if(match(r))mem.delete(k);
+   return tx('readwrite',store=>{const cur=idxHost&&typeof store.index==='function'?store.index('host').openCursor(idxHost):store.openCursor();cur.onsuccess=()=>{const c=cur.result;if(!c)return;const r=c.value;if(!isFresh(r)||match(r))c.delete();c.continue();};}).then(Boolean);
+  };
   function purgeHost(host,keepScope=null){
    if(!host)return Promise.resolve(false);
-   for(const [k,r] of mem)if(r.host===host&&r.scope!==keepScope)mem.delete(k);
    for(const s of [...warmed.keys()])if(s!==keepScope){try{if(JSON.parse(s)[0]===host)warmed.delete(s);}catch{}}
-   return tx('readwrite',store=>{const cur=store.openCursor();cur.onsuccess=()=>{const c=cur.result;if(!c)return;const r=c.value;if(!isFresh(r)||(r.host===host&&r.scope!==keepScope))c.delete();c.continue();};}).then(Boolean);
+   return delWhere(r=>r.host===host&&r.scope!==keepScope,host);
   }
-  function clear(){mem.clear();warmed.clear();return tx('readwrite',store=>store.clear()).then(Boolean);}
-  return {warm,ready:(host,scope)=>warm(host,scope),get,set,del,purgeHost,clear,onWarm(fn){warmListeners.add(fn);return ()=>warmListeners.delete(fn);},close(){closed=true;conn?.close();warmListeners.clear();}};
+  function clearKind(kind){if(!kind)return Promise.resolve(false);kindEpochs.set(kind,kEpoch(kind)+1);return delWhere(r=>r.kind===kind);}
+  function clear(){mem.clear();warmed.clear();kindEpochs.clear();return tx('readwrite',store=>store.clear()).then(Boolean);}
+  return {warm,ready:(host,scope)=>warm(host,scope),get,set,del,purgeHost,clearKind,clear,hosts:()=>[...new Set([...mem.values()].map(r=>r.host))],onWarm(fn){warmListeners.add(fn);return ()=>warmListeners.delete(fn);},close(){closed=true;conn?.close();warmListeners.clear();}};
  }
  const sharedLocalDb=createLocalDb();
  M.localDb=sharedLocalDb;
  const CHAT_DB='krill-mobile-chat-cache',CHAT_STORE='transcripts',CHAT_TTL=7*86400000,CHAT_LIMIT=50,CHAT_MAX_BYTES=32*1024*1024,CHAT_ITEM_MAX_BYTES=256*1024;
  const utf8Len=s=>{try{return typeof TextEncoder!=='undefined'?new TextEncoder().encode(s).length:s.length*2;}catch{return s.length*2;}};
- function createChatStorage({indexedDB,timeout=1500,now=()=>Date.now(),maxSessions=CHAT_LIMIT,maxBytes=CHAT_MAX_BYTES,ttl=CHAT_TTL,maxItemBytes=CHAT_ITEM_MAX_BYTES}={}){
+ function createChatStorage({indexedDB,timeout=1500,now=()=>Date.now(),maxSessions=CHAT_LIMIT,maxBytes=CHAT_MAX_BYTES,ttl=CHAT_TTL,maxItemBytes=CHAT_ITEM_MAX_BYTES,broadcast=true}={}){
   try{indexedDB??=globalThis.indexedDB;}catch{}
-  const mem=new Map();let conn=null,opening=null,closed=false,disabled=false,backoffUntil=0,totalBytes=0;
+  const mem=new Map(),keyEpoch=new Map();let conn=null,opening=null,closed=false,disabled=false,backoffUntil=0,totalBytes=0,globalEpoch=0,channel;
+  try{if(broadcast&&globalThis.BroadcastChannel)channel=new BroadcastChannel(CHAT_DB);}catch{}
+  const announce=m=>{try{channel?.postMessage(m);}catch{}};
+  const bumpKey=k=>keyEpoch.set(k,(keyEpoch.get(k)||0)+1);
   const keyOf=(scope,sid)=>`${scope}\0${sid}`;
   const hostOf=(scope,host)=>{if(typeof host==='string'&&host)return host;try{const p=JSON.parse(scope);return typeof p?.[0]==='string'?p[0]:'';}catch{return '';}};
   const isFresh=r=>r&&typeof r.at==='number'&&r.at<=now()&&now()-r.at<ttl;
   const dropMem=k=>{const prev=mem.get(k);if(!prev)return false;mem.delete(k);totalBytes-=prev.bytes||0;if(totalBytes<0)totalBytes=0;return true;};
   const touchMem=r=>{dropMem(r.key);mem.set(r.key,r);totalBytes+=r.bytes||0;};
   const evictMem=()=>{const expired=[],evicted=[];for(const [k,r] of mem)if(!isFresh(r))expired.push(k);for(const k of expired){dropMem(k);evicted.push(k);}while(mem.size>maxSessions||totalBytes>maxBytes){const old=mem.keys().next().value;if(old===undefined)break;dropMem(old);evicted.push(old);}return evicted;};
+  const DROP=/^(?:_retainedBytes|credentials?|secret|client_secret|passwd|password|auth(?:orization)?|api_?key|cookie|private_key|(?:access|refresh|auth|id|session)?_?token)$/i;
+  const strip=(v,d=0,seen)=>{
+   if(!v||typeof v!=='object')return v;if(d>16)return;
+   seen||=new WeakSet();if(seen.has(v))return;seen.add(v);
+   const o=Array.isArray(v)?v.map(x=>strip(x,d+1,seen)):Object.fromEntries(Object.entries(v).flatMap(([k,val])=>{if(DROP.test(k))return[];const sv=strip(val,d+1,seen);return sv===undefined?[]:[[k,sv]];}));
+   seen.delete(v);return o;
+  };
   const sanitizeItem=it=>{
    if(!it||typeof it!=='object'||Array.isArray(it))return null;
-   const c={...it};delete c._retainedBytes;delete c.credential;delete c.token;delete c.secret;delete c.auth;
+   const c=strip(it);if(!c||typeof c!=='object'||Array.isArray(c))return null;
    let s='';try{s=JSON.stringify(c);}catch{return null;}
    if(utf8Len(s)>maxItemBytes){
     for(const f of ['text','translated_text','output','content'])if(typeof c[f]==='string'&&c[f].length>4000)c[f]=c[f].slice(0,4000);
@@ -115,7 +130,7 @@
    if(!scope||rawSid===undefined||rawSid===null||rawSid==='')return null;
    const sid=typeof rawSid==='number'&&Number.isSafeInteger(rawSid)&&rawSid>0?rawSid:String(rawSid);
    const host=hostOf(scope,input.host);if(!host)return null;
-   const pages=Array.isArray(input.pages)?input.pages.filter(p=>p&&typeof p==='object'&&!Array.isArray(p)&&Number.isSafeInteger(p.start)&&Number.isSafeInteger(p.next)&&p.start>=0&&p.next>=0&&p.start!==p.next).slice(-4):[];
+   const pages=Array.isArray(input.pages)?input.pages.filter(p=>p&&typeof p==='object'&&!Array.isArray(p)&&Number.isSafeInteger(p.start)&&Number.isSafeInteger(p.next)&&p.start>=0&&p.next>=0&&p.start!==p.next).slice(-4).map(p=>({start:p.start,next:p.next})):[];
    const rawItems=Array.isArray(input.items)?input.items:[];
    const items=[];let bytes=0;const cap=Math.max(1024,maxBytes);
    for(let i=rawItems.length-1;i>=0;i--){
@@ -159,17 +174,18 @@
   async function read(scope,sid){
    if(!scope||sid===undefined||sid===null||sid==='')return null;
    const hit=peek(scope,sid);if(hit)return hit;
-   const k=keyOf(scope,sid);
+   const k=keyOf(scope,sid),g0=globalEpoch,k0=keyEpoch.get(k)||0;
    const res=await tx('readonly',(store,set)=>{const req=store.get(k);req.onsuccess=()=>set(req.result||null);});
+   if(closed||globalEpoch!==g0||(keyEpoch.get(k)||0)!==k0)return null;
    const r=res?.val;
    if(!r||r.key!==k||r.scope!==scope||!isFresh(r))return null;
    const touched={...r,at:now()};touchMem(touched);evictMem();
-   if(now()>=backoffUntil)tx('readwrite',store=>{try{store.put(touched);}catch{}}).catch(()=>{});
+   if(now()>=backoffUntil)tx('readwrite',store=>{if(closed||globalEpoch!==g0||(keyEpoch.get(k)||0)!==k0)return;try{store.put(touched);}catch{}}).catch(()=>{});
    return touched;
   }
   function write(input){
    const rec=sanitize(input);if(!rec)return Promise.resolve(false);
-   touchMem(rec);const evicted=evictMem();
+   bumpKey(rec.key);touchMem(rec);const evicted=evictMem();
    if(now()<backoffUntil)return Promise.resolve(false);
    return tx('readwrite',store=>{
     store.put(rec);
@@ -181,21 +197,24 @@
     };
    }).then(res=>{if(!res||res.quota){backoffUntil=now()+60000;if(res?.quota)disabled=false;return false;}return true;});
   }
-  function remove(scope,sid){
+  function remove(scope,sid,send=true){
    if(!scope||sid===undefined||sid===null||sid==='')return Promise.resolve(false);
-   const k=keyOf(scope,sid);dropMem(k);
+   const k=keyOf(scope,sid);bumpKey(k);dropMem(k);if(send)announce({type:'chat_remove',scope,sid});
    return tx('readwrite',store=>{store.delete(k);}).then(r=>!!r&&!r.quota);
   }
-  function purgeHost(host,keepScope=null){
+  const delWhere=(match,idxHost)=>{
+   globalEpoch++;for(const [k,r] of [...mem])if(match(r))dropMem(k);
+   return tx('readwrite',store=>{const cur=idxHost&&typeof store.index==='function'?store.index('host').openCursor(idxHost):store.openCursor();cur.onsuccess=()=>{const c=cur.result;if(!c)return;const r=c.value;if(!isFresh(r)||match(r))c.delete();c.continue();};}).then(r=>!!r&&!r.quota);
+  };
+  function purgeHost(host,keepScope=null,send=true){
    if(!host)return Promise.resolve(false);
-   for(const [k,r] of [...mem])if(r.host===host&&r.scope!==keepScope)dropMem(k);
-   return tx('readwrite',store=>{
-    const cur=typeof store.index==='function'?store.index('host').openCursor(host):store.openCursor();
-    cur.onsuccess=()=>{const c=cur.result;if(!c)return;const r=c.value;if(!isFresh(r)||(r.host===host&&r.scope!==keepScope))c.delete();c.continue();};
-   }).then(r=>!!r&&!r.quota);
+   if(send)announce({type:'chat_purge',host,keepScope});
+   return delWhere(r=>r.host===host&&r.scope!==keepScope,host);
   }
-  function clear(){mem.clear();totalBytes=0;return tx('readwrite',store=>store.clear()).then(r=>!!r&&!r.quota);}
-  return {peek,read,write,remove,purgeHost,clear,close(){closed=true;conn?.close();},get size(){return mem.size;},get bytes(){return totalBytes;}};
+  const pruneScopes=allowed=>delWhere(r=>!allowed.has(r.scope));
+  function clear(send=true){globalEpoch++;keyEpoch.clear();mem.clear();totalBytes=0;if(send)announce({type:'chat_clear'});return tx('readwrite',store=>store.clear()).then(r=>!!r&&!r.quota);}
+  if(channel)channel.onmessage=e=>{const m=e.data;if(m?.type==='chat_clear')clear(false);else if(m?.type==='chat_purge'&&typeof m.host==='string')purgeHost(m.host,m.keepScope??null,false);else if(m?.type==='chat_remove'&&typeof m.scope==='string')remove(m.scope,m.sid,false);};
+  return {peek,read,write,remove,purgeHost,pruneScopes,clear,hosts:()=>[...new Set([...mem.values()].map(r=>r.host))],close(){closed=true;conn?.close();try{channel?.close();}catch{}},get size(){return mem.size;},get bytes(){return totalBytes;}};
  }
  const sharedChatStorage=createChatStorage();
  M.chatStorage=sharedChatStorage;
@@ -226,8 +245,8 @@
   function purgeLegacy(host){try{const book=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null'),raw=JSON.parse(storage?.getItem(LEGACY)||'null'),auth=book?.hosts?.find(h=>h.id===host);if(book?.active===host&&raw?.device===auth?.device_id||[...identities.values()].some(id=>id.host===host&&id.device===raw?.device))storage?.removeItem(LEGACY);}catch{}}
   function invalidate(host,keep=null,send=true){let retired=false;for(const [scope,id] of identities)if(id.host===host&&scope!==keep){retired=true;bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;memory.delete(scope);}purgeSeed(host,keep);if(keep===null||retired)purgeLegacy(host);sharedLocalDb.purgeHost(host,keep);chatStorage?.purgeHost?.(host,keep);for(const fn of listeners)try{fn(host,keep);}catch{}if(send)announce({type:'invalidate',host,keep});return prune(host,keep);}
   if(channel)channel.onmessage=event=>{const m=event.data;if(m?.type==='invalidate'&&typeof m.host==='string')invalidate(m.host,m.keep,false);else if(m?.type==='changed'&&typeof m.scope==='string'){bump(m.scope);memory.delete(m.scope);}};
-  const authChanged=()=>{let hosts;try{hosts=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null')?.hosts;}catch{}if(!Array.isArray(hosts))hosts=[];const allowed=new Set(hosts.map(h=>identity(h.id,h)?.scope));for(const [scope,record] of identities)if(!allowed.has(scope))invalidate(record.host,hosts.find(h=>h.id===record.host)?identity(record.host,hosts.find(h=>h.id===record.host))?.scope:null,false);};
-  const storageEvent=e=>{if(e.key===null||e.key==='krill-mobile-hosts-v1')authChanged();};globalThis.addEventListener?.('storage',storageEvent);
+  const authChanged=()=>{let hosts;try{hosts=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null')?.hosts;}catch{}const byHost=new Map(),allowed=new Set(),seen=new Set();for(const h of Array.isArray(hosts)?hosts:[]){const sc=h?.id&&identity(h.id,h)?.scope||null;if(h?.id)byHost.set(h.id,sc);if(sc)allowed.add(sc);}const inv=(h,k)=>{if(!seen.has(h)){seen.add(h);invalidate(h,k,false);}};for(const [sc,r] of identities)if(!allowed.has(sc))inv(r.host,byHost.get(r.host)??null);try{for(let i=(storage?.length||0)-1;i>=0;i--){const k=storage.key(i),h=k?.startsWith(SEED_PREFIX)?k.slice(SEED_PREFIX.length):'';if(!h||seen.has(h))continue;let sc=null;try{sc=JSON.parse(storage.getItem(k)||'null')?.scope||null;}catch{}const keep=byHost.get(h)??null;if(!byHost.has(h)||sc!==keep)inv(h,keep);}}catch{}for(const m of [sharedLocalDb,chatStorage])for(const h of m?.hosts?.()||[])if(!byHost.has(h))inv(h,null);chatStorage?.pruneScopes?.(allowed);};
+  const storageEvent=e=>{if(e.key===null||e.key==='krill-mobile-hosts-v1')authChanged();if(e.key===null){sharedLocalDb.clear();chatStorage?.clear?.(false);}else if(e.key==='krill-mobile-ui-v1')try{if(JSON.parse(storage?.getItem(e.key)||'null')?.chatLocalCache===false){if(M.store?.preferences)M.store.preferences.chatLocalCache=false;sharedLocalDb.clearKind?.('chat');chatStorage?.clear?.(false);}}catch{}};globalThis.addEventListener?.('storage',storageEvent);
   return {identity,metadata,onInvalidate(fn){listeners.add(fn);return ()=>listeners.delete(fn);},
    bind(host,auth){const id=identity(host,auth);if(!id)return null;let stopped=false,epoch=0;identities.set(id.scope,id);let lifetime=lifetimes.get(id.scope);if(!lifetime?.active){lifetime={active:true};lifetimes.set(id.scope,lifetime);}const start=revision(id.scope);if(!revisions.has(id.scope))revisions.set(id.scope,start);
     // Remove older auth generations; this read never grants server permissions.

@@ -714,9 +714,10 @@ if (!gv || typeof gv !== "object") return null;
 const msgs = Array.isArray(gv.messages) ? gv.messages.slice(-40) : [];
 return { ...gv, messages: msgs };
 }
-function savePrefetchedChatToDb(ctx, bucket, sid, res, reqOffset = 0, prevChatOverride = null) {
+function savePrefetchedChatToDb(ctx, bucket, sid, res, reqOffset = 0, prevChatOverride = null, fromDisk = false) {
 if (!res || !res.bound) return;
-const prev = prevChatOverride || (bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(sid)) : null);
+const cacheOn = ctx.state?.preferences?.chatLocalCache !== false;
+const prev = prevChatOverride || (bucket.persistable && cacheOn ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(sid)) : null);
 const cleared = typeof res.cleared_at_ms === "number" && res.cleared_at_ms > (prev?.clearedAtMs || 0);
 const start = typeof res.page_start === "number" ? res.page_start : (res.reset || cleared ? 0 : (Number.isSafeInteger(reqOffset) && reqOffset >= 0 ? reqOffset : 0));
 const rawItems = Array.isArray(res.items) ? res.items : [];
@@ -758,9 +759,10 @@ lastSuccess: now,
 ...(trunc ? { truncated: 1 } : {}),
 at: now,
 };
-if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "chat", String(sid), snap);
-if (bucket.persistable && ctx.state?.preferences?.chatLocalCache !== false && M.chatStorage?.write) {
-M.chatStorage.write({
+const unchanged = !incoming.length && !res.reset && !cleared && prev?.bound && prev.offset === snap.offset && (!res.generation || !prev.generation || prev.generation === res.generation);
+if (bucket.persistable && cacheOn && !(unchanged && fromDisk)) {
+M.localDb?.set?.(bucket.hostId, bucket.scope, "chat", String(sid), snap);
+M.chatStorage?.write?.({
 scope: bucket.scope,
 host: bucket.hostId,
 sessionId: sid,
@@ -803,19 +805,20 @@ const match = hostId ? conns.find((h) => h?.id === hostId) : (conns.find((h) => 
 return Boolean(match && match.connection?.phase === "ready" && !match.cached);
 }
 function scheduleBotsPrefetch(ctx, hostOutcomes) {
-if (ctx.signal?.aborted || globalThis.document?.hidden || typeof setTimeout !== "function") return;
-if (ctx.state?.preferences?.chatLocalCache === false) return;
+const cacheOn = () => ctx.state?.preferences?.chatLocalCache !== false;
+if (ctx.signal?.aborted || globalThis.document?.hidden || typeof setTimeout !== "function" || !cacheOn()) return;
 const timer = setTimeout(async () => {
-if (ctx.signal?.aborted || globalThis.document?.hidden) return;
-if (ctx.state?.preferences?.chatLocalCache === false) return;
+if (ctx.signal?.aborted || globalThis.document?.hidden || !cacheOn()) return;
 const now = Date.now();
 for (const outcome of hostOutcomes || []) {
-if (ctx.signal?.aborted || globalThis.document?.hidden) break;
+if (ctx.signal?.aborted || globalThis.document?.hidden || !cacheOn()) break;
 const hid = outcome?.host?.id ?? null;
 if (!isHostConnReady(ctx, hid)) continue;
 const bucket = botsCacheBucket(ctx, hid);
 if (!bucket?.hub || bucket.prefetching || now - (bucket.prefetchedAt || 0) < 30000) continue;
 bucket.prefetching = true;
+let completed = true;
+const canRun = () => !ctx.signal?.aborted && !globalThis.document?.hidden && isHostConnReady(ctx, hid) && cacheOn();
 try {
 const hBots = (bucket.hub.bots || []).filter((b) => b && !b.paused);
 const hSessions = bucket.hub.sessions || [];
@@ -831,7 +834,7 @@ return needs + work + ts;
 };
 const topBots = [...hBots].sort((a, b) => scoreBot(b) - scoreBot(a)).slice(0, 3);
 for (const b of topBots) {
-if (ctx.signal?.aborted || globalThis.document?.hidden || !isHostConnReady(ctx, hid)) break;
+if (!canRun()) { completed = false; break; }
 const bSess = hSessions.filter((s) => s.bot_id === b.id);
 const homeSid = pickDefaultBotSession(bSess, bucket.activeSessions.get(b.id));
 if (!Number.isSafeInteger(homeSid) || homeSid <= 0) continue;
@@ -839,7 +842,7 @@ const memEntry = ctx.state?.chatCache?.get?.(homeSid) || null;
 const diskHit = bucket.persistable && M.chatStorage?.read
 ? await M.chatStorage.read(bucket.scope, homeSid).catch(() => null)
 : null;
-if (ctx.signal?.aborted || globalThis.document?.hidden || !isHostConnReady(ctx, hid)) break;
+if (!canRun()) { completed = false; break; }
 const prevLocal = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(homeSid)) : null;
 const prevChat = (memEntry?.loaded && memEntry.items?.length ? memEntry : null) || diskHit || prevLocal;
 const cachedAt = Number(prevChat?.lastSuccess || prevChat?.at || 0);
@@ -852,25 +855,31 @@ session: homeSid,
 offset: prevOff,
 ...(prevOff ? {} : { latest: true }),
 }, { priority: "low" });
-if (ctx.signal?.aborted || globalThis.document?.hidden) break;
+if (!canRun()) { completed = false; break; }
 const genChanged = Boolean(prevChat?.generation && res?.generation && prevChat.generation !== res.generation);
-if (prevOff > 0 && res && (res.reset || genChanged || !res.bound)) {
+const clearedChanged = typeof res?.cleared_at_ms === "number" && res.cleared_at_ms > (prevChat?.clearedAtMs || 0);
+if (prevOff > 0 && res && (res.reset || genChanged || clearedChanged || !res.bound)) {
 res = await rpcHost(ctx, hid, {
 action: "chat_poll",
 session: homeSid,
 offset: 0,
 latest: true,
 }, { priority: "low" });
-if (ctx.signal?.aborted || globalThis.document?.hidden) break;
-savePrefetchedChatToDb(ctx, bucket, homeSid, res, 0, null);
+if (!canRun()) { completed = false; break; }
+if (clearedChanged && res && !res.bound && !(res.items || []).length && bucket.persistable) {
+M.chatStorage?.remove?.(bucket.scope, homeSid);
+M.localDb?.del?.(bucket.hostId, bucket.scope, "chat", String(homeSid));
 } else {
-savePrefetchedChatToDb(ctx, bucket, homeSid, res, prevOff, prevChat);
+savePrefetchedChatToDb(ctx, bucket, homeSid, res, 0, null, false);
+}
+} else {
+savePrefetchedChatToDb(ctx, bucket, homeSid, res, prevOff, prevChat, prevChat === diskHit && !!diskHit);
 }
 } catch {
-if (ctx.signal?.aborted) break;
+if (ctx.signal?.aborted) { completed = false; break; }
 }
 }
-bucket.prefetchedAt = Date.now();
+if (completed) bucket.prefetchedAt = Date.now();
 } finally {
 bucket.prefetching = false;
 }

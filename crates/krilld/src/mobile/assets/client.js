@@ -1881,22 +1881,26 @@ reconnectWaiters.add(fail);
 });
 }
 function pickRpcQueueIdx() {
-let best = -1;
+let mIdx = -1, mSeq = Infinity;
 for (let i = 0; i < 3; i++) {
-if (rpcQueues[i].length) {
-best = i;
-break;
+const q = rpcQueues[i];
+for (let j = 0; j < q.length; j++) {
+const t = q[j];
+if (t.mutation && t.seq < mSeq) {
+mSeq = t.seq;
+mIdx = i;
 }
 }
-if (best < 0) return -1;
-const cand = rpcQueues[best][0];
-if (cand.mutation) {
-for (let i = best + 1; i < 3; i++) {
-const head = rpcQueues[i][0];
-if (head && head.seq < cand.seq) return i;
 }
+if (mIdx < 0) {
+for (let i = 0; i < 3; i++) if (rpcQueues[i].length) return i;
+return -1;
 }
-return best;
+for (let i = 0; i < 3; i++) {
+const h = rpcQueues[i][0];
+if (h && h.seq < mSeq) return i;
+}
+return mIdx;
 }
 function scheduleRpcPump() {
 if (rpcPumpQueued) return;
