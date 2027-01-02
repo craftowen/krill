@@ -87,7 +87,119 @@
  }
  const sharedLocalDb=createLocalDb();
  M.localDb=sharedLocalDb;
- function create({indexedDB,storage,timeout=1500,now=()=>Date.now(),broadcast=true}={}){
+ const CHAT_DB='krill-mobile-chat-cache',CHAT_STORE='transcripts',CHAT_TTL=7*86400000,CHAT_LIMIT=50,CHAT_MAX_BYTES=32*1024*1024,CHAT_ITEM_MAX_BYTES=256*1024;
+ const utf8Len=s=>{try{return typeof TextEncoder!=='undefined'?new TextEncoder().encode(s).length:s.length*2;}catch{return s.length*2;}};
+ function createChatStorage({indexedDB,timeout=1500,now=()=>Date.now(),maxSessions=CHAT_LIMIT,maxBytes=CHAT_MAX_BYTES,ttl=CHAT_TTL,maxItemBytes=CHAT_ITEM_MAX_BYTES}={}){
+  try{indexedDB??=globalThis.indexedDB;}catch{}
+  const mem=new Map();let conn=null,opening=null,closed=false,disabled=false,backoffUntil=0,totalBytes=0;
+  const keyOf=(scope,sid)=>`${scope}\0${sid}`;
+  const hostOf=(scope,host)=>{if(typeof host==='string'&&host)return host;try{const p=JSON.parse(scope);return typeof p?.[0]==='string'?p[0]:'';}catch{return '';}};
+  const isFresh=r=>r&&typeof r.at==='number'&&r.at<=now()&&now()-r.at<ttl;
+  const dropMem=k=>{const prev=mem.get(k);if(!prev)return false;mem.delete(k);totalBytes-=prev.bytes||0;if(totalBytes<0)totalBytes=0;return true;};
+  const touchMem=r=>{dropMem(r.key);mem.set(r.key,r);totalBytes+=r.bytes||0;};
+  const evictMem=()=>{const expired=[],evicted=[];for(const [k,r] of mem)if(!isFresh(r))expired.push(k);for(const k of expired){dropMem(k);evicted.push(k);}while(mem.size>maxSessions||totalBytes>maxBytes){const old=mem.keys().next().value;if(old===undefined)break;dropMem(old);evicted.push(old);}return evicted;};
+  const sanitizeItem=it=>{
+   if(!it||typeof it!=='object'||Array.isArray(it))return null;
+   const c={...it};delete c._retainedBytes;delete c.credential;delete c.token;delete c.secret;delete c.auth;
+   let s='';try{s=JSON.stringify(c);}catch{return null;}
+   if(utf8Len(s)>maxItemBytes){
+    for(const f of ['text','translated_text','output','content'])if(typeof c[f]==='string'&&c[f].length>4000)c[f]=c[f].slice(0,4000);
+    try{s=JSON.stringify(c);}catch{return null;}
+    if(utf8Len(s)>maxItemBytes)return null;
+   }
+   return c;
+  };
+  const sanitize=(input)=>{
+   const scope=typeof input?.scope==='string'&&input.scope?input.scope:'';
+   const rawSid=input?.sessionId;
+   if(!scope||rawSid===undefined||rawSid===null||rawSid==='')return null;
+   const sid=typeof rawSid==='number'&&Number.isSafeInteger(rawSid)&&rawSid>0?rawSid:String(rawSid);
+   const host=hostOf(scope,input.host);if(!host)return null;
+   const pages=Array.isArray(input.pages)?input.pages.filter(p=>p&&typeof p==='object'&&!Array.isArray(p)&&Number.isSafeInteger(p.start)&&Number.isSafeInteger(p.next)&&p.start>=0&&p.next>=0&&p.start!==p.next).slice(-4):[];
+   const rawItems=Array.isArray(input.items)?input.items:[];
+   const items=[];let bytes=0;const cap=Math.max(1024,maxBytes);
+   for(let i=rawItems.length-1;i>=0;i--){
+    const c=sanitizeItem(rawItems[i]);if(!c)continue;
+    const n=utf8Len(JSON.stringify(c));
+    if(bytes+n>cap&&items.length)break;
+    if(bytes+n>cap)continue;
+    bytes+=n;items.push(c);
+   }
+   items.reverse();
+   const rec={
+    key:keyOf(scope,sid),scope,host,sessionId:sid,
+    at:typeof input.at==='number'&&Number.isFinite(input.at)&&input.at<=now()?input.at:now(),
+    agent:typeof input.agent==='string'?input.agent:'',
+    bound:!!input.bound,
+    offset:typeof input.offset==='number'&&Number.isFinite(input.offset)&&input.offset>=0?input.offset:0,
+    generation:typeof input.generation==='string'?input.generation:'',
+    ...(typeof input.clearedAtMs==='number'&&Number.isFinite(input.clearedAtMs)?{clearedAtMs:input.clearedAtMs}:{}),
+    pages,items,bytes:0,
+   };
+   rec.bytes=utf8Len(JSON.stringify(rec));
+   return rec.bytes<=cap?rec:null;
+  };
+  function open(){
+   if(closed||disabled||!indexedDB)return Promise.resolve(null);if(conn)return Promise.resolve(conn);if(opening)return opening;
+   opening=new Promise(resolve=>{let done=false,req;const finish=(db,permanent=false)=>{if(done){db?.close();return;}done=true;clearTimeout(tmr);if(!db&&permanent)disabled=true;conn=db;resolve(db);},tmr=setTimeout(()=>finish(null,false),timeout);
+    try{req=indexedDB.open(CHAT_DB,1);req.onupgradeneeded=()=>{const db=req.result;if(!db.objectStoreNames.contains(CHAT_STORE)){const st=db.createObjectStore(CHAT_STORE,{keyPath:'key'});st.createIndex('scope','scope',{unique:false});st.createIndex('host','host',{unique:false});st.createIndex('at','at',{unique:false});}};
+     req.onsuccess=()=>{const db=req.result;db.onversionchange=()=>{db.close();conn=null;disabled=true;};db.onclose=()=>{if(conn===db)conn=null;};if(closed)db.close();finish(closed?null:db,false);};req.onerror=req.onblocked=()=>finish(null,true);
+    }catch{finish(null,true);}
+   }).finally(()=>opening=null);return opening;
+  }
+  async function tx(mode,run){const db=await open();if(!db||closed)return null;return new Promise(resolve=>{let done=false,t,val=null,quota=false;const finish=r=>{if(done)return;done=true;clearTimeout(tmr);resolve(quota?{quota:true}:r);},tmr=setTimeout(()=>{try{t?.abort();}catch{}finish(null);},timeout);
+   try{t=db.transaction(CHAT_STORE,mode);t.oncomplete=()=>finish({val});t.onerror=()=>{if(t.error?.name==='QuotaExceededError')quota=true;finish(null);};t.onabort=()=>{if(t.error?.name==='QuotaExceededError')quota=true;finish(null);};run(t.objectStore(CHAT_STORE),v=>val=v);}catch(e){if(e?.name==='QuotaExceededError')quota=true;finish(null);}
+  });}
+  function peek(scope,sid){
+   if(!scope||sid===undefined||sid===null||sid==='')return null;
+   const k=keyOf(scope,sid),r=mem.get(k);
+   if(!r||r.scope!==scope||!isFresh(r)){if(r)dropMem(k);return null;}
+   touchMem(r);return r;
+  }
+  async function read(scope,sid){
+   if(!scope||sid===undefined||sid===null||sid==='')return null;
+   const hit=peek(scope,sid);if(hit)return hit;
+   const k=keyOf(scope,sid);
+   const res=await tx('readonly',(store,set)=>{const req=store.get(k);req.onsuccess=()=>set(req.result||null);});
+   const r=res?.val;
+   if(!r||r.key!==k||r.scope!==scope||!isFresh(r))return null;
+   const touched={...r,at:now()};touchMem(touched);evictMem();
+   if(now()>=backoffUntil)tx('readwrite',store=>{try{store.put(touched);}catch{}}).catch(()=>{});
+   return touched;
+  }
+  function write(input){
+   const rec=sanitize(input);if(!rec)return Promise.resolve(false);
+   touchMem(rec);const evicted=evictMem();
+   if(now()<backoffUntil)return Promise.resolve(false);
+   return tx('readwrite',store=>{
+    store.put(rec);
+    for(const k of evicted)try{store.delete(k);}catch{}
+    const cur=store.openCursor();const rows=[];
+    cur.onsuccess=()=>{const c=cur.result;if(c){const v=c.value;if(!isFresh(v))c.delete();else rows.push([v.key,Number(v.at)||0,Number(v.bytes)||0]);c.continue();return;}
+     rows.sort((a,b)=>a[1]-b[1]);let sum=rows.reduce((s,x)=>s+x[2],0),cnt=rows.length;
+     for(const [ok,,ob] of rows){if(cnt<=maxSessions&&sum<=maxBytes)break;if(ok===rec.key)continue;store.delete(ok);cnt--;sum-=ob;}
+    };
+   }).then(res=>{if(!res||res.quota){backoffUntil=now()+60000;if(res?.quota)disabled=false;return false;}return true;});
+  }
+  function remove(scope,sid){
+   if(!scope||sid===undefined||sid===null||sid==='')return Promise.resolve(false);
+   const k=keyOf(scope,sid);dropMem(k);
+   return tx('readwrite',store=>{store.delete(k);}).then(r=>!!r&&!r.quota);
+  }
+  function purgeHost(host,keepScope=null){
+   if(!host)return Promise.resolve(false);
+   for(const [k,r] of [...mem])if(r.host===host&&r.scope!==keepScope)dropMem(k);
+   return tx('readwrite',store=>{
+    const cur=typeof store.index==='function'?store.index('host').openCursor(host):store.openCursor();
+    cur.onsuccess=()=>{const c=cur.result;if(!c)return;const r=c.value;if(!isFresh(r)||(r.host===host&&r.scope!==keepScope))c.delete();c.continue();};
+   }).then(r=>!!r&&!r.quota);
+  }
+  function clear(){mem.clear();totalBytes=0;return tx('readwrite',store=>store.clear()).then(r=>!!r&&!r.quota);}
+  return {peek,read,write,remove,purgeHost,clear,close(){closed=true;conn?.close();},get size(){return mem.size;},get bytes(){return totalBytes;}};
+ }
+ const sharedChatStorage=createChatStorage();
+ M.chatStorage=sharedChatStorage;
+ function create({indexedDB,storage,chatStorage=sharedChatStorage,timeout=1500,now=()=>Date.now(),broadcast=true}={}){
   try{indexedDB??=globalThis.indexedDB;}catch{}try{storage??=globalThis.localStorage;}catch{}
   const memory=new Map(),revisions=new Map(),identities=new Map(),lifetimes=new Map(),listeners=new Set();let connection=null,opening=null,closed=false,disabled=false,channel,writeBackoffUntil=0;
   try{if(broadcast&&globalThis.BroadcastChannel)channel=new BroadcastChannel(DB);}catch{}
@@ -112,7 +224,7 @@
   function legacy(id){try{const raw=JSON.parse(storage?.getItem(LEGACY)||'null'),book=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null'),auth=book?.hosts?.find(h=>h.id===id.host);if(book?.active===id.host&&identity(id.host,auth)?.scope===id.scope&&raw?.device===id.device)return {schema:VERSION,...id,at:now(),data:metadata(raw.data)};}catch{}return null;}
   async function prune(host,keep=null){return transaction('readwrite',store=>{const request=store.openCursor();request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;const row=cursor.value;if(!fresh(row)||row.host===host&&row.scope!==keep)cursor.delete();cursor.continue();};});}
   function purgeLegacy(host){try{const book=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null'),raw=JSON.parse(storage?.getItem(LEGACY)||'null'),auth=book?.hosts?.find(h=>h.id===host);if(book?.active===host&&raw?.device===auth?.device_id||[...identities.values()].some(id=>id.host===host&&id.device===raw?.device))storage?.removeItem(LEGACY);}catch{}}
-  function invalidate(host,keep=null,send=true){let retired=false;for(const [scope,id] of identities)if(id.host===host&&scope!==keep){retired=true;bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;memory.delete(scope);}purgeSeed(host,keep);if(keep===null||retired)purgeLegacy(host);sharedLocalDb.purgeHost(host,keep);for(const fn of listeners)try{fn(host,keep);}catch{}if(send)announce({type:'invalidate',host,keep});return prune(host,keep);}
+  function invalidate(host,keep=null,send=true){let retired=false;for(const [scope,id] of identities)if(id.host===host&&scope!==keep){retired=true;bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;memory.delete(scope);}purgeSeed(host,keep);if(keep===null||retired)purgeLegacy(host);sharedLocalDb.purgeHost(host,keep);chatStorage?.purgeHost?.(host,keep);for(const fn of listeners)try{fn(host,keep);}catch{}if(send)announce({type:'invalidate',host,keep});return prune(host,keep);}
   if(channel)channel.onmessage=event=>{const m=event.data;if(m?.type==='invalidate'&&typeof m.host==='string')invalidate(m.host,m.keep,false);else if(m?.type==='changed'&&typeof m.scope==='string'){bump(m.scope);memory.delete(m.scope);}};
   const authChanged=()=>{let hosts;try{hosts=JSON.parse(storage?.getItem('krill-mobile-hosts-v1')||'null')?.hosts;}catch{}if(!Array.isArray(hosts))hosts=[];const allowed=new Set(hosts.map(h=>identity(h.id,h)?.scope));for(const [scope,record] of identities)if(!allowed.has(scope))invalidate(record.host,hosts.find(h=>h.id===record.host)?identity(record.host,hosts.find(h=>h.id===record.host))?.scope:null,false);};
   const storageEvent=e=>{if(e.key===null||e.key==='krill-mobile-hosts-v1')authChanged();};globalThis.addEventListener?.('storage',storageEvent);
@@ -137,10 +249,10 @@
     };
    },removeHost:host=>invalidate(host),
    close(){closed=true;connection?.close();channel?.close();globalThis.removeEventListener?.('storage',storageEvent);listeners.clear();},
-   async clear(){for(const scope of revisions.keys()){bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;}memory.clear();try{for(let i=storage.length-1;i>=0;i--){const key=storage.key(i);if(key?.startsWith(SEED_PREFIX))storage.removeItem(key);}storage.removeItem(LEGACY);storage.removeItem('krill-mobile-repo-icons-v1');}catch{}sharedLocalDb.clear();const result=await transaction('readwrite',store=>store.clear());return !!result;}
+   async clear(){for(const scope of revisions.keys()){bump(scope);if(lifetimes.has(scope))lifetimes.get(scope).active=false;}memory.clear();try{for(let i=storage.length-1;i>=0;i--){const key=storage.key(i);if(key?.startsWith(SEED_PREFIX))storage.removeItem(key);}storage.removeItem(LEGACY);storage.removeItem('krill-mobile-repo-icons-v1');}catch{}sharedLocalDb.clear();chatStorage?.clear?.();const result=await transaction('readwrite',store=>store.clear());return !!result;}
   };
  }
- M.storage={create,createLocalDb,identity,metadata};
+ M.storage={create,createLocalDb,createChatStorage,identity,metadata};
  // Persistent offline send queue with strict zero-duplicate boot recovery.
  const OUTBOX_KEY='krill-mobile-outbox-v1',OUTBOX_PER_HOST=32,OUTBOX_MAX_HOSTS=8,OUTBOX_MAX_BYTES=32*1024;
  const outboxByteLen=s=>{const str=String(s||'');if(typeof TextEncoder!=='undefined')return new TextEncoder().encode(str).length;try{return encodeURIComponent(str).replace(/%[0-9A-Fa-f]{2}/g,'x').length;}catch{return str.length*3;}};

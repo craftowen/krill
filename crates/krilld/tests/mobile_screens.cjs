@@ -9263,6 +9263,7 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
  await botMobileVariantARegressions();
  await variantEBotUiRegressions();
  await botRerouteActions();
+ await botsIdlePrewarmAndLazyTerminal();
 }
 async function groupScrollFollowAndTouchRegressions(){
  const botsSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/bots.js'),'utf8');
@@ -10124,6 +10125,66 @@ async function variantEBotUiRegressions(){
  assert(f.calls.some(c=>c.action==='bots.connectors.test'&&c.source==='github'),'Variant E: Test inside Configure sheet calls bots.connectors.test');
  f.abort.abort();
  console.log('PASS Variant E bot UI regressions: bot-strip removed, back button preserved, headerMetaBtn 1-tap Work, 1-line chip bar + inline expand/decision, Settings hero card 1-tap chips + switches + automations');
+}
+async function botsIdlePrewarmAndLazyTerminal(){
+ const assetsDir=path.join(__dirname,'../src/mobile/assets');
+ const botsSrc=fs.readFileSync(path.join(assetsDir,'screens/bots.js'),'utf8');
+ // 1. Bots list idle prewarming: 800ms delay, top 3 active bots, skips <30s cache, priority:'low', aborts cleanly.
+ const fnStart=botsSrc.indexOf('function isHostConnReady(');
+ const fnEnd=botsSrc.indexOf('function invalidateBotsCache(',fnStart);
+ const rpcLog=[],savedChat=[],timers=[];
+ let now=100000;
+ const ctxBox={
+  M:{chatStorage:{read:async()=>null,write:async r=>savedChat.push(r)},localDb:{get:()=>null,set:()=>{}}},
+  botsCacheBucket:()=>ctxBox._bucket,
+  pickDefaultBotSession:(list)=>list[0]?.session_id||null,
+  savePrefetchedChatToDb:(_ctx,_b,sid,res)=>{savedChat.push({sid,res});},
+  rpcHost:async(_ctx,_hid,req,opts)=>{rpcLog.push({req,opts});return {bound:true,generation:'g1',next_offset:10,items:[{id:'p1',text:'prewarmed'}]};},
+  Date:{now:()=>now},
+  setTimeout:(fn,ms)=>{const t={fn,ms,cleared:false,unref(){}};timers.push(t);return t;},
+  clearTimeout:(t)=>{if(t)t.cleared=true;},
+  document:{hidden:false},
+  Array,Set,Map,Number,Boolean,String,Math,Promise,JSON,
+ };
+ ctxBox._bucket={
+  hostId:'h1',scope:'sc1',persistable:true,prefetching:false,prefetchedAt:0,activeSessions:new Map(),
+  hub:{
+   bots:[
+    {id:'b1',updated_at_ms:5000},{id:'b2',updated_at_ms:4000},{id:'b3',updated_at_ms:3000},{id:'b4',updated_at_ms:2000},
+   ],
+   items:[],
+   sessions:[
+    {bot_id:'b1',session_id:101,live:true,last_activity_at_ms:5000},
+    {bot_id:'b2',session_id:102,live:true,last_activity_at_ms:4000},
+    {bot_id:'b3',session_id:103,live:true,last_activity_at_ms:3000},
+    {bot_id:'b4',session_id:104,live:true,last_activity_at_ms:2000},
+   ],
+  },
+ };
+ vm.createContext(ctxBox);
+ vm.runInContext(botsSrc.slice(fnStart,fnEnd)+'\nglobalThis.sched=scheduleBotsPrefetch;',ctxBox);
+ const ac1=new AbortController();
+ const ctx1={signal:ac1.signal,state:{preferences:{chatLocalCache:true},chatCache:new Map([[102,{loaded:true,items:[{id:'x'}],lastSuccess:now-5000,offset:50,bound:true}]]),connection:{phase:'ready'}},getConnections:()=>[{id:'h1',active:true,connection:{phase:'ready'},cached:false}]};
+ ctxBox.sched(ctx1,[{host:{id:'h1'}}]);
+ assert.equal(timers[0].ms,800,'idle prewarm waits 800ms');
+ await timers[0].fn();
+ assert.deepEqual(rpcLog.map(x=>x.req.session),[101,103],'top 3 only, skips fresh <30s session 102');
+ assert(rpcLog.every(x=>x.opts?.priority==='low'),'all prewarm RPCs use priority:low');
+ assert.equal(savedChat.length,2,'prewarmed chats persisted');
+ // Abort cancels pending timer immediately.
+ const ac2=new AbortController();
+ ctxBox._bucket.prefetchedAt=0;rpcLog.length=0;
+ ctxBox.sched({...ctx1,signal:ac2.signal},[{host:{id:'h1'}}]);
+ ac2.abort();
+ assert.equal(timers.at(-1).cleared,true,'abort cancels 800ms idle prewarm timer');
+ // chatLocalCache:false skips scheduling.
+ const prevLen=timers.length;
+ ctxBox.sched({...ctx1,signal:new AbortController().signal,state:{...ctx1.state,preferences:{chatLocalCache:false}}},[{host:{id:'h1'}}]);
+ assert.equal(timers.length,prevLen,'chatLocalCache:false disables idle prewarming');
+ // 2. session.js calls ctx.loadTerminal() when M.terminal is missing.
+ const sessSrc=fs.readFileSync(path.join(assetsDir,'screens/session.js'),'utf8');
+ assert(sessSrc.includes('ctx.loadTerminal()'),'session.js lazily loads terminal.js when M.terminal is absent');
+ console.log('PASS botsIdlePrewarmAndLazyTerminal: 800ms idle, top 3, fresh skip, priority:low, abort cancel, chatLocalCache guard, terminal lazy load');
 }
 // The timer also keeps Node alive: with only unref'd timers left it would exit 0 halfway through.
 if(require.main===module){const watchdog=setTimeout(()=>{console.error('Screen checks did not settle');process.exit(1);},60000);main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));}

@@ -217,6 +217,7 @@ function fixture(options = {}) {
   if (options.voice) sandbox.KrillMobile.voice = options.voice;
   if (options.botsUi) sandbox.KrillMobile.botsUi = options.botsUi;
   if (options.localDb) sandbox.KrillMobile.localDb = options.localDb;
+  if (options.chatStorage) sandbox.KrillMobile.chatStorage = options.chatStorage;
   if (options.outbox) sandbox.KrillMobile.outbox = options.outbox;
   if (options.extraCtx) Object.assign(ctx, options.extraCtx);
   if (options.orchestration) state.snapshot.orchestration = options.orchestration;
@@ -918,7 +919,7 @@ async function renderBudgets() {
   await flush();
   cache.dispose();
   cache.state.chatCache.clear();
-  for (let n = 0; n < 20; n++)
+  for (let n = 0; n < 30; n++)
     cache.state.chatCache.set(n, { items: [], retainedBytes: 100 });
   cache.state.drafts.set(0, "unsent");
   cache.state.chatCache.get(1).photo = { status: "ready" };
@@ -927,9 +928,9 @@ async function renderBudgets() {
   cache.state.chatCache.get(4).live = { items: [], offset: 1 };
   cache.state.chatCache.get(5).questionDraft = { selected: [1] };
   cache.M.chat.pruneCache(cache.state);
-  assert.equal(cache.state.chatCache.size, 8);
+  assert.equal(cache.state.chatCache.size, 24);
   for (const n of [0, 1, 2, 3, 4, 5]) assert(cache.state.chatCache.has(n));
-  cache.state.chatCache.set(99, { retainedBytes: 9 * 1024 * 1024 });
+  cache.state.chatCache.set(99, { retainedBytes: 25 * 1024 * 1024 });
   cache.M.chat.pruneCache(cache.state);
   assert(
     !cache.state.chatCache.has(99),
@@ -4979,6 +4980,7 @@ async function main() {
   await botChatCards();
   await botParallelSends();
   await botWorkRows();
+  await chatStorageHydrateAndDeltaSync();
 }
 
 async function agyStartupAndModelApplyUx() {
@@ -13878,6 +13880,81 @@ async function botWorkRows() {
   assert.equal(opened.at(-1), "i5");
   old.dispose();
   console.log("PASS bot work rows: owner bubbles, status and answer cards, merge and split on the right rows only");
+}
+async function chatStorageHydrateAndDeltaSync() {
+  const rpcCalls = [];
+  const written = [];
+  const stored = {
+    key: "scope-test\0" + "7",
+    scope: "scope-test",
+    host: "h1",
+    sessionId: 7,
+    at: Date.now() - 1000,
+    agent: "claude",
+    bound: true,
+    offset: 120,
+    generation: "gen-1",
+    pages: [{ start: 0, next: 120 }],
+    items: [{ id: "c1", kind: "assistant", text: "Cached hello" }],
+  };
+  let nextPollReply = {
+    bound: true,
+    generation: "gen-1",
+    page_start: 120,
+    next_offset: 140,
+    agent: "claude",
+    items: [{ id: "c2", kind: "assistant", text: "Delta world" }],
+  };
+  const f = fixture({
+    capabilities: { chat_tail: true },
+    chatStorage: {
+      peek: () => null,
+      read: async (scope, sid) => (scope === "scope-test" && sid === 7 ? stored : null),
+      write: async (rec) => { written.push(rec); return true; },
+      remove: async () => true,
+    },
+    extraCtx: {
+      getConnections: () => [{ id: "h1", active: true, cacheScope: "scope-test" }],
+    },
+    handler: async (req) => {
+      rpcCalls.push(req);
+      if (req.action === "chat_poll") return nextPollReply;
+      return {};
+    },
+  });
+  await flush();
+  await flush();
+  const findByClass = (node, cls) => {
+    if (!node) return null;
+    if (String(node.className || "").split(/\s+/).includes(cls)) return node;
+    for (const c of node.children || []) {
+      const hit = findByClass(c, cls);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const firstPoll = rpcCalls.find((r) => r.action === "chat_poll");
+  assert(firstPoll, "chat_poll runs after async chatStorage hydration");
+  assert.equal(firstPoll.offset, 120, "hydrated chat sends offset delta poll");
+  assert.equal(firstPoll.latest, undefined, "hydrated chat omits latest:true on first poll");
+  assert.equal(findByClass(f.root, "chat-skeleton").hidden, true, "skeleton stays hidden after IDB hydration");
+  assert(findByClass(f.root, "chat-feed").textContent.includes("Cached hello"), "cached message rendered immediately");
+  assert(findByClass(f.root, "chat-feed").textContent.includes("Delta world"), "delta message appended");
+  // Trigger debounce flush (200ms timer) and verify chatStorage.write received updated transcript.
+  for (const [k, fn] of [...f.timers]) { f.timers.delete(k); (typeof fn === "function" ? fn : fn?.fn)?.(); }
+  await flush();
+  assert(written.length >= 1, "debounced chatStorage.write persists updated transcript");
+  assert.equal(written.at(-1).offset, 140, "persisted offset reflects latest delta");
+  // Generation mismatch / reset triggers automatic latest:true fallback and refreshes cache.
+  rpcCalls.length = 0;
+  nextPollReply = { bound: true, generation: "gen-2", reset: true, page_start: 0, next_offset: 10, agent: "claude", items: [{ id: "r1", kind: "assistant", text: "Fresh tail" }] };
+  await f.entry.pollNow();
+  await flush();
+  const polls = rpcCalls.filter((r) => r.action === "chat_poll");
+  assert(polls.some((r) => r.latest === true), "generation mismatch falls back to latest:true");
+  assert(findByClass(f.root, "chat-feed").textContent.includes("Fresh tail"), "fresh tail replaces stale cache");
+  f.dispose();
+  console.log("PASS chatStorage instant restore + offset delta poll + generation mismatch fallback");
 }
 main().catch((error) => {
   console.error(error);

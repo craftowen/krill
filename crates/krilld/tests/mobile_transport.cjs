@@ -4020,14 +4020,14 @@ test("fast reads pipeline in FIFO order while mutations act as strict barriers",
   const mut = h.transport.rpc({ action: "prompt", session: 1, text: "hi" });
   const r5 = h.transport.rpc({ action: "command_catalog", session: 1 });
   await flush();
-  // All 4 concurrent fast reads dispatch immediately in 1 RTT; mutation and post-mutation read wait.
+  // All 4 concurrent fast reads dispatch immediately in priority order (high: chat_poll, normal: hub/composer, low: avatars); mutation and post-mutation read wait.
   assert.equal(socket.sent.length, base + 4, "4 concurrent fast reads pipeline before 1st reply");
-  h.response(socket, { tag: "hub" });
-  h.response(socket, { tag: "avatars" });
   h.response(socket, { tag: "poll" });
+  h.response(socket, { tag: "hub" });
+  h.response(socket, { tag: "composer" });
   await flush();
   assert.equal(socket.sent.length, base + 4, "mutation waits until all prior pipelined reads finish");
-  h.response(socket, { tag: "composer" });
+  h.response(socket, { tag: "avatars" });
   assert.deepEqual(
     (await Promise.all([r1, r2, r3, r4])).map((r) => r.tag),
     ["hub", "avatars", "poll", "composer"],
@@ -4040,5 +4040,57 @@ test("fast reads pipeline in FIFO order while mutations act as strict barriers",
   assert.equal(socket.sent.length, base + 6, "post-mutation read dispatches once mutation settles");
   h.response(socket, { tag: "commands" });
   assert.equal((await r5).tag, "commands");
+  h.transport.close();
+});
+test("priority RPC queue orders high ahead of normal/low reads, keeps FIFO, and preserves rpcLatest", async () => {
+  const h = harness();
+  const { pending, socket } = await h.start(4);
+  h.response(socket, { sessions: [] });
+  await pending;
+  const base = socket.sent.length;
+  // Block dispatch with a mutation so all queued requests accumulate before the pump runs.
+  const hold = h.transport.rpc({ action: "bots.update", bot_id: "b1" });
+  await flush();
+  const low1 = h.transport.rpc({ action: "bots.avatars.read", bot_ids: ["1"] });
+  const norm1 = h.transport.rpc({ action: "bots.workspace", bot_id: "1" });
+  const lowExplicit = h.transport.rpc({ action: "chat_poll", session: 99 }, { priority: "low" });
+  const high1 = h.transport.rpc({ action: "chat_poll", session: 1 });
+  const norm2 = h.transport.rpc({ action: "bots.hub" });
+  const high2 = h.transport.rpc({ action: "chat_subscribe", session: 1 });
+  await flush();
+  assert.equal(socket.sent.length, base + 1, "only holding mutation in flight");
+  h.response(socket, { ok: true });
+  await hold;
+  await flush();
+  assert.equal(socket.sent.length, base + 7, "all 6 queued reads dispatch in priority order");
+  const decodeSent = (idx) => {
+    const s = Buffer.from(socket.sent[base + idx]).toString("utf8");
+    if (s.includes('"chat_poll"') && s.includes('"session":1')) return "high1";
+    if (s.includes('"chat_subscribe"')) return "high2";
+    if (s.includes('"bots.workspace"')) return "norm1";
+    if (s.includes('"bots.hub"')) return "norm2";
+    if (s.includes('"bots.avatars.read"')) return "low1";
+    if (s.includes('"chat_poll"') && s.includes('"session":99')) return "lowExplicit";
+    return s;
+  };
+  assert.deepEqual(
+    [1, 2, 3, 4, 5, 6].map(decodeSent),
+    ["high1", "high2", "norm1", "norm2", "low1", "lowExplicit"],
+    "high (FIFO) -> normal (FIFO) -> low (FIFO), explicit priority overrides default",
+  );
+  for (let i = 0; i < 6; i++) h.response(socket, { i });
+  await Promise.all([low1, norm1, lowExplicit, high1, norm2, high2]);
+  // Verify rpcLatest coalescing still works under the priority queue.
+  const hold2 = h.transport.rpc({ action: "bots.update", bot_id: "b2" });
+  await flush();
+  const c1 = h.transport.rpcLatest("ws", { action: "bots.workspace", bot_id: "old" });
+  const c2 = h.transport.rpcLatest("ws", { action: "bots.workspace", bot_id: "new" });
+  assert.equal(c1, c2);
+  h.response(socket, { ok: true });
+  await hold2;
+  await flush();
+  assert(Buffer.from(socket.sent.at(-1)).includes(Buffer.from('"bot_id":"new"')));
+  h.response(socket, { ok: true });
+  await c2;
   h.transport.close();
 });
