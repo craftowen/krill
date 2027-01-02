@@ -475,7 +475,54 @@ async function main(){
   assert.equal(orcaWide.sheetOpen,true,`tapping unified pill opens Chat options dialog (${JSON.stringify(orcaWide)})`);
   assert.equal(orcaWide.sheetKind,'options',`unified pill sheet opens in options kind (${JSON.stringify(orcaWide)})`);
   assert(orcaWide.optionsRows>=1,`Chat options sheet renders drill-down rows (${JSON.stringify(orcaWide)})`);
-  console.log('PASS Chromium 390x844, 320x568 & 1024x768 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Orca parity, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit, bulk work-process toggle, C1-C4 scroll-teleport guards, 320px/1024px unified composer pill + Chat options sheet, single-row search <mark> highlight & blocked dot mask');
+  // Touch-guard regression: userTouching survives partial multitouch lift, resets on last finger, blur, visibilitychange, and setVisible(false).
+  const touchGuards=await evaluate(`
+   state.chatCache.clear();
+   const recs=Array.from({length:40},(_,i)=>({id:"t"+i,kind:"assistant",text:"Row "+i+" ".repeat(20)}));
+   ctx.rpc=async q=>q.action==="chat_poll"?{generation:"g-touch",agent:"codex",bound:true,page_start:0,next_offset:recs.length,items:recs}:{};
+   const h=KrillMobile.chat.mount(document.querySelector("main"),{ctx,sessionId:7});
+   const f=document.querySelector(".chat-feed");
+   const waitFrames=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+   await waitFrames();
+   f.scrollTop=f.scrollHeight;f.dispatchEvent(new Event("scroll"));
+   const fireTouch=(type,count)=>{const ev=new Event(type,{bubbles:true,cancelable:true});Object.defineProperty(ev,"touches",{value:Array.from({length:count},(_,i)=>({identifier:i,clientX:100+i*10,clientY:200}))});f.dispatchEvent(ev);};
+   // 1) Multi-touch: lifting 1 of 2 fingers keeps userTouching=true (pinLatest suppressed).
+   fireTouch("touchstart",2);
+   fireTouch("touchend",1);
+   const midTop=f.scrollTop-120;
+   f.scrollTop=midTop;
+   h.setVisible(true);
+   window.dispatchEvent(new Event("resize"));
+   const pinnedWhileOneFinger=f.scrollHeight-f.scrollTop-f.clientHeight<=2;
+   // 2) Last finger lifted resets userTouching=false.
+   fireTouch("touchend",0);
+   // 3) Window blur resets stuck touchstart (so next update/resize pins to bottom).
+   fireTouch("touchstart",1);
+   window.dispatchEvent(new Event("blur"));
+   const afterBlurGap=f.scrollHeight-f.scrollTop-f.clientHeight;
+   // 4) setVisible(false) resets stuck touchstart.
+   f.scrollTop=midTop;
+   fireTouch("touchstart",1);
+   h.setVisible(false);
+   h.setVisible(true);
+   await waitFrames();
+   const afterSetVisibleGap=f.scrollHeight-f.scrollTop-f.clientHeight;
+   // 5) visibilitychange hidden resets stuck touchstart.
+   f.scrollTop=midTop;
+   fireTouch("touchstart",1);
+   Object.defineProperty(document,"hidden",{configurable:true,get:()=>true});
+   document.dispatchEvent(new Event("visibilitychange"));
+   Object.defineProperty(document,"hidden",{configurable:true,get:()=>false});
+   document.dispatchEvent(new Event("visibilitychange"));
+   await waitFrames();
+   const afterVisGap=f.scrollHeight-f.scrollTop-f.clientHeight;
+   h.unmount();
+   return {pinnedWhileOneFinger,afterBlurGap,afterSetVisibleGap,afterVisGap};
+  `);
+  assert.equal(touchGuards.pinnedWhileOneFinger,false,'partial multi-touch lift keeps userTouching=true so pinLatest does not snap');
+  assert(touchGuards.afterSetVisibleGap<=2,`setVisible(false) reset clears stuck userTouching (${JSON.stringify(touchGuards)})`);
+  assert(touchGuards.afterVisGap<=2,`visibilitychange hidden reset clears stuck userTouching (${JSON.stringify(touchGuards)})`);
+  console.log('PASS Chromium 390x844, 320x568 & 1024x768 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Orca parity, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit, bulk work-process toggle, C1-C4 scroll-teleport guards, 320px/1024px unified composer pill + Chat options sheet, single-row search <mark> highlight, blocked dot mask & multitouch/blur/visibilitychange guards');
  }finally{for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error('CDP closed'));}socket?.close();await browser('close').catch(()=>{});await new Promise(resolve=>server.close(resolve));}
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

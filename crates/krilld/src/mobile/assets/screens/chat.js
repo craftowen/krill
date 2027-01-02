@@ -2191,8 +2191,12 @@ if (!earlierPending) drainEarlier();
 }
 feed.addEventListener("touchstart", e => {userTouching = true; markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} touchStartX = e.touches?.[0]?.clientX ?? null; touchStartY = e.touches?.[0]?.clientY ?? null; touchHistory = false;}, {passive:true});
 feed.addEventListener("touchmove", e => {markUserScroll(); if (e.touches && e.touches.length !== 1) {touchStartX = touchStartY = null; return;} if (touchStartY !== null && !touchHistory) {const dy = (e.touches?.[0]?.clientY ?? touchStartY) - touchStartY, dx = touchStartX !== null ? Math.abs((e.touches?.[0]?.clientX ?? touchStartX) - touchStartX) : 0; if (dy > 12 && dy > dx) {touchHistory = true; earlierGesture();}}}, {passive:true});
-feed.addEventListener("touchend", () => {userTouching = false; touchStartX = touchStartY = null;}, {passive:true});
-feed.addEventListener("touchcancel", () => {userTouching = false; touchStartX = touchStartY = null;}, {passive:true});
+const resetUserTouching = () => {userTouching = false; touchStartX = touchStartY = null;};
+const onTouchEnd = e => {if (!e?.touches || e.touches.length === 0) resetUserTouching(); else {touchStartX = touchStartY = null;}};
+feed.addEventListener("touchend", onTouchEnd, {passive:true});
+feed.addEventListener("touchcancel", onTouchEnd, {passive:true});
+const onWindowBlur = () => resetUserTouching();
+globalThis.window?.addEventListener?.("blur", onWindowBlur);
 feed.addEventListener("wheel", e => {markUserScroll(); const now = Date.now(), continuing = now - wheelAt < 250; wheelAt = now; if (e.deltaY < 0 && !continuing) earlierGesture();}, {passive:true});
 function followLatest(opts = {}) {
 const preserveHistory = Boolean(opts?.preserveHistory);
@@ -10735,6 +10739,7 @@ schedule();
 }
 function visibilityChanged() {
 if (!isVisible()) {
+resetUserTouching();
 flushEntryToLocalDb();
 earlierEpoch++;
 prefetchedEarlier = null;
@@ -10806,7 +10811,10 @@ echoAnswer,
 setVisible(next) {
 const changed = visible !== !!next;
 visible = !!next;
-if (!visible) clearRootComposerVars();
+if (!visible) {
+resetUserTouching();
+clearRootComposerVars();
+}
 if (changed) visibilityChanged();
 },
 update() {
@@ -10866,10 +10874,12 @@ ctx.rpc({ action: "chat_unsubscribe", session: sessionId }),
 }
 if (panelOpen(replyPanel)) ctx.closeSheet?.();
 entry.mounts = Math.max(0, (entry.mounts || 1) - 1);
+resetUserTouching();
 globalThis.document?.removeEventListener?.(
 "visibilitychange",
 visibilityChanged,
 );
+globalThis.window?.removeEventListener?.("blur", onWindowBlur);
 globalThis.document?.removeEventListener?.("keydown", onDocKeyDown);
 closeActionsSheet();
 unsubscribeKeyboard?.();

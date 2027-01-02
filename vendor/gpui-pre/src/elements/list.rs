@@ -683,10 +683,22 @@ impl ListState {
     }
 
     /// Scroll the list to the given offset
-    pub fn scroll_to(&self, mut scroll_top: ListOffset) {
+    pub fn scroll_to(&self, scroll_top: ListOffset) {
+        self.scroll_to_inner(scroll_top, false);
+    }
+
+    /// Scroll the list to the given offset while preserving any queued
+    /// `pending_scroll_delta` from in-flight inertial wheel input across
+    /// unmeasured regions.
+    pub fn scroll_to_preserving_delta(&self, scroll_top: ListOffset) {
+        self.scroll_to_inner(scroll_top, true);
+    }
+
+    fn scroll_to_inner(&self, mut scroll_top: ListOffset, preserve_pending_delta: bool) {
         let state = &mut *self.0.borrow_mut();
         let item_count = state.items.summary().count;
-        if scroll_top.item_ix >= item_count {
+        let at_end = scroll_top.item_ix >= item_count;
+        if at_end {
             scroll_top.item_ix = item_count;
             scroll_top.offset_in_item = px(0.);
         }
@@ -696,7 +708,9 @@ impl ListState {
         }
 
         state.rebase_pending_scroll(scroll_top);
-        state.pending_scroll_delta = px(0.);
+        if !preserve_pending_delta || at_end {
+            state.pending_scroll_delta = px(0.);
+        }
         state.logical_scroll_top = Some(scroll_top);
     }
 
@@ -705,6 +719,26 @@ impl ListState {
     /// measures preceding items until `screen_y` pixels are consumed, keeping
     /// the anchor item pinned without snapping even across unmeasured rows.
     pub fn scroll_to_item_at_screen_offset(&self, item_ix: usize, screen_y: Pixels) {
+        self.scroll_to_item_at_screen_offset_inner(item_ix, screen_y, false);
+    }
+
+    /// Same as [`Self::scroll_to_item_at_screen_offset`], preserving any
+    /// queued `pending_scroll_delta` so anchor corrections during poll or
+    /// prepend do not cancel inertial scrolling across unmeasured rows.
+    pub fn scroll_to_item_at_screen_offset_preserving_delta(
+        &self,
+        item_ix: usize,
+        screen_y: Pixels,
+    ) {
+        self.scroll_to_item_at_screen_offset_inner(item_ix, screen_y, true);
+    }
+
+    fn scroll_to_item_at_screen_offset_inner(
+        &self,
+        item_ix: usize,
+        screen_y: Pixels,
+        preserve_pending_delta: bool,
+    ) {
         let state = &mut *self.0.borrow_mut();
         let item_count = state.items.summary().count;
         if item_ix >= item_count {
@@ -717,19 +751,40 @@ impl ListState {
             return;
         }
         state.follow_state.stop_following();
-        state.pending_scroll = None;
+        let prev_delta = if preserve_pending_delta {
+            state.pending_scroll_delta
+        } else {
+            px(0.)
+        };
         if screen_y >= px(0.) {
+            state.pending_scroll = None;
             state.logical_scroll_top = Some(ListOffset {
                 item_ix,
                 offset_in_item: px(0.),
             });
-            state.pending_scroll_delta = screen_y;
+            state.pending_scroll_delta = screen_y + prev_delta;
         } else {
+            let mut offset_in_item = -screen_y;
+            let mut cursor = state.items.cursor::<Count>(());
+            cursor.seek(&Count(item_ix), Bias::Right);
+            if let Some(ListItem::Measured { size, .. }) = cursor.item() {
+                offset_in_item = offset_in_item.min(size.height);
+                state.pending_scroll = None;
+            } else {
+                state.pending_scroll = if prev_delta == px(0.) {
+                    Some(PendingScroll::Absolute {
+                        item_ix,
+                        offset: offset_in_item,
+                    })
+                } else {
+                    None
+                };
+            }
             state.logical_scroll_top = Some(ListOffset {
                 item_ix,
-                offset_in_item: -screen_y,
+                offset_in_item,
             });
-            state.pending_scroll_delta = px(0.);
+            state.pending_scroll_delta = prev_delta;
         }
     }
 
@@ -1043,20 +1098,35 @@ impl StateInner {
         }
 
         let item_count = self.items.summary().count;
+        let padding = self.last_padding.unwrap_or_default();
+        let scroll_max =
+            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
         // Prefer the latest committed scroll offset so multiple wheel events
         // within a single frame accumulate cleanly without reverting to the
-        // offset captured during the previous `paint`.
-        let current_offset = match self.logical_scroll_top {
-            Some(offset) if offset.item_ix < item_count => offset,
-            _ => *prepaint_scroll_top,
+        // offset captured during the previous `paint`. For bottom-aligned lists
+        // sitting at tail (or with an invalid/end offset), anchor against
+        // `scroll_max` rather than a stale `prepaint_scroll_top`.
+        let current_offset = if self.alignment == ListAlignment::Bottom
+            && (self.logical_scroll_top.is_none()
+                || self.follow_state.is_following()
+                || matches!(self.logical_scroll_top, Some(offset) if offset.item_ix >= item_count))
+        {
+            let (min_item_ix, min_y) = self
+                .last_unknown_height_before(item_count)
+                .map_or((0, px(0.)), |(u_ix, known_start_y)| {
+                    (u_ix + 1, known_start_y)
+                });
+            self.offset_for_y_from(min_item_ix, min_y, scroll_max)
+        } else {
+            match self.logical_scroll_top {
+                Some(offset) if offset.item_ix < item_count => offset,
+                _ => *prepaint_scroll_top,
+            }
         };
 
         let net_delta_y = delta.y + self.pending_scroll_delta;
         self.pending_scroll_delta = px(0.);
 
-        let padding = self.last_padding.unwrap_or_default();
-        let scroll_max =
-            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
         let current_y = self.scroll_top(&current_offset);
         let target_y = current_y - net_delta_y;
         let leading_unknown = self.last_unknown_height_before(current_offset.item_ix);
@@ -1475,8 +1545,8 @@ impl StateInner {
                 }
                 ListAlignment::Bottom => {
                     let has_trailing_unknown = self
-                        .first_unknown_height_from(top_ix)
-                        .is_some_and(|(u_ix, _)| u_ix >= top_ix + measured_items.len());
+                        .first_unknown_height_from(top_ix + measured_items.len())
+                        .is_some();
                     if (self.follow_state.has_stopped_following()
                         && (top_ix > 0 || raw_offset >= px(0.) || has_trailing_unknown))
                         || has_trailing_unknown
@@ -2049,10 +2119,11 @@ mod test {
     use std::cell::Cell;
     use std::rc::Rc;
 
+    use super::{ListItem, SumTree};
     use crate::{
         self as gpui, AppContext, Bounds, Context, Element, FollowMode, InteractiveElement,
-        IntoElement, ListState, Render, Styled, TestAppContext, Window, canvas, div, list, point,
-        px, size,
+        IntoElement, ListOffset, ListState, Render, Styled, TestAppContext, Window, canvas, div,
+        list, point, px, size,
     };
 
     #[gpui::test]
@@ -3651,5 +3722,230 @@ mod test {
             bounds.top()
         );
         assert!(!state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn test_bottom_aligned_same_frame_wheel_after_reaching_bottom(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(40, crate::ListAlignment::Bottom, px(100.));
+        state.set_follow_mode(FollowMode::Tail);
+
+        struct SimpleView(ListState);
+        impl Render for SimpleView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(50.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let view = cx.update(|_, cx| cx.new(|_| SimpleView(state.clone())));
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert!(state.is_following_tail());
+        assert_eq!(state.logical_scroll_top().item_ix, 40);
+
+        // Scroll up 250px (to item 31) and paint so prepaint_scroll_top is stale above bottom.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(250.))),
+            ..Default::default()
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.logical_scroll_top().item_ix, 31);
+        assert!(!state.is_following_tail());
+
+        // Same frame: (1) big downward wheel reaches bottom (logical_scroll_top = None, Tail),
+        // (2) small upward wheel (50px) must start from bottom (item 36 -> 35), NOT stale item 31.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            ..Default::default()
+        });
+        assert!(state.is_following_tail());
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(50.))),
+            ..Default::default()
+        });
+        assert!(!state.is_following_tail());
+        let top = state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (35, px(0.)));
+
+        // Same frame: scroll down to bottom and down again -> stay following at tail.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+            ..Default::default()
+        });
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-50.))),
+            ..Default::default()
+        });
+        assert!(state.is_following_tail());
+        assert!(state.0.borrow().logical_scroll_top.is_none());
+
+        // After scroll_to_end() from scrolled-up prepaint_scroll_top, same-frame upward wheel
+        // must also start from bottom (item 36 -> 35).
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(250.))),
+            ..Default::default()
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.logical_scroll_top().item_ix, 31);
+        state.scroll_to_end();
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(50.))),
+            ..Default::default()
+        });
+        let top = state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (35, px(0.)));
+    }
+
+    #[gpui::test]
+    fn test_bottom_aligned_has_trailing_unknown_skips_measured_window(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Bottom, px(0.));
+        // Construct items where an unmeasured item sits inside the just-measured window
+        // (index 1 inside 0..4) AND another unmeasured item sits strictly beyond it (index 7).
+        {
+            let mut inner = state.0.borrow_mut();
+            let mut items = SumTree::default();
+            for ix in 0..10 {
+                if ix == 1 || ix == 7 {
+                    items.push(ListItem::Unmeasured { focus_handle: None }, ());
+                } else {
+                    items.push(
+                        ListItem::Measured {
+                            size: size(px(200.), px(40.)),
+                            focus_handle: None,
+                        },
+                        (),
+                    );
+                }
+            }
+            inner.items = items;
+            let top_ix = 0;
+            let measured_len = 4;
+            // Old check queried from `top_ix`, which stopped at index 1 and falsely reported false.
+            let old_buggy = inner
+                .first_unknown_height_from(top_ix)
+                .is_some_and(|(u_ix, _)| u_ix >= top_ix + measured_len);
+            assert!(!old_buggy);
+            // Fixed check queries strictly past the measured window and detects index 7.
+            let fixed = inner
+                .first_unknown_height_from(top_ix + measured_len)
+                .is_some();
+            assert!(fixed);
+        }
+        let _ = cx;
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_item_at_screen_offset_clamps_large_negative_y(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Bottom, px(0.));
+        state.set_follow_mode(FollowMode::Tail);
+
+        struct SimpleView(ListState);
+        impl Render for SimpleView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(50.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let view = cx.update(|_, cx| cx.new(|_| SimpleView(state.clone())));
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        // Measured item 28 has height 50px -> large negative screen_y clamps to 50px immediately.
+        state.scroll_to_item_at_screen_offset(28, px(-5000.));
+        let top = state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (28, px(50.)));
+
+        // Unmeasured item 5 has height 50px -> clamped on the next layout pass.
+        state.scroll_to_item_at_screen_offset(5, px(-5000.));
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        let top = state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (5, px(50.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_preserving_delta_keeps_pending_inertia(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(50, crate::ListAlignment::Bottom, px(0.));
+        state.set_follow_mode(FollowMode::Tail);
+
+        struct SimpleView(ListState);
+        impl Render for SimpleView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(50.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let view = cx.update(|_, cx| cx.new(|_| SimpleView(state.clone())));
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        // Upward scroll into unmeasured region queues pending_scroll_delta.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(120.))),
+            ..Default::default()
+        });
+        let queued = state.0.borrow().pending_scroll_delta;
+        assert!(queued > px(0.), "expected queued upward delta, got {queued:?}");
+
+        let before = state.logical_scroll_top();
+        // Prepend 5 rows and re-anchor with delta preservation.
+        state.splice(0..0, 5);
+        state.scroll_to_preserving_delta(ListOffset {
+            item_ix: before.item_ix + 5,
+            offset_in_item: before.offset_in_item,
+        });
+        assert_eq!(state.0.borrow().pending_scroll_delta, queued);
+
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        // After draw consumes the preserved upward delta, scroll top moved above before + 5.
+        assert!(
+            state.logical_scroll_top().item_ix < before.item_ix + 5,
+            "preserved inertia must move above re-anchored row, got {:?}",
+            state.logical_scroll_top()
+        );
+
+        // Also test pivot preserving helper with positive screen_y.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(500.))),
+            ..Default::default()
+        });
+        let queued2 = state.0.borrow().pending_scroll_delta;
+        assert!(queued2 > px(0.));
+        state.scroll_to_item_at_screen_offset_preserving_delta(30, px(40.));
+        assert_eq!(state.0.borrow().pending_scroll_delta, px(40.) + queued2);
     }
 }

@@ -4036,7 +4036,7 @@ impl Shell {
                         {
                             let cur = list.logical_scroll_top();
                             if cur.item_ix != new_ix || cur.offset_in_item != off {
-                                list.scroll_to(gpui::ListOffset {
+                                list.scroll_to_preserving_delta(gpui::ListOffset {
                                     item_ix: new_ix,
                                     offset_in_item: off,
                                 });
@@ -4045,7 +4045,7 @@ impl Shell {
                             .into_iter()
                             .find_map(|(id, sy)| find_row_by_id(&id).map(|ix| (ix, sy)))
                         {
-                            list.scroll_to_item_at_screen_offset(new_ix, screen_y);
+                            list.scroll_to_item_at_screen_offset_preserving_delta(new_ix, screen_y);
                         }
                     }
                 } else {
@@ -4065,18 +4065,7 @@ impl Shell {
                                 let (changed, trigger_earlier) = if let Some(state) =
                                     this.bot_ui.group_chat.rooms.get_mut(&scroll_key)
                                 {
-                                    let next_paused = !is_following;
-                                    let ch = state.follow_paused != next_paused;
-                                    if !state.loading_earlier
-                                        && !state.load_earlier_scroll.is_active()
-                                    {
-                                        state.follow_paused = next_paused;
-                                    }
-                                    let can_load = should_load
-                                        && !is_following
-                                        && !state.loading_earlier
-                                        && state.room.as_ref().is_some_and(|r| r.has_earlier);
-                                    (ch, can_load)
+                                    apply_group_scroll_event(state, should_load, is_following)
                                 } else {
                                     (false, false)
                                 };
@@ -5682,6 +5671,30 @@ impl Shell {
     }
 }
 
+/// Apply a group timeline scroll event to `state`, returning
+/// `(should_notify, should_load_earlier)`. While an earlier-page fetch or its
+/// scroll stabilization is active, `follow_paused` is held steady and no
+/// redundant notify is requested.
+fn apply_group_scroll_event(
+    state: &mut RoomState,
+    should_load: bool,
+    is_following: bool,
+) -> (bool, bool) {
+    let next_paused = !is_following;
+    let changed = if !state.loading_earlier && !state.load_earlier_scroll.is_active() {
+        let ch = state.follow_paused != next_paused;
+        state.follow_paused = next_paused;
+        ch
+    } else {
+        false
+    };
+    let can_load = should_load
+        && !is_following
+        && !state.loading_earlier
+        && state.room.as_ref().is_some_and(|r| r.has_earlier);
+    (changed, can_load)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6958,5 +6971,337 @@ mod tests {
             anchor_y_before
         );
         assert!(!state.is_following_tail());
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn group_scroll_handler_skips_notify_while_loading_earlier(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (view, cx) =
+            crate::shell::tests::open(cx, crate::shell::tests::state_path("grp-loading-notify"));
+        let key = GroupRoomKey {
+            host: HostId::Local,
+            group_id: "grp-loading-notify".to_owned(),
+            thread_id: Some("thr-1".to_owned()),
+        };
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let notify_cb = Arc::clone(&notify_count);
+
+        cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| {
+                notify_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+        });
+
+        let list_state = view.update(cx, |shell, cx| {
+            let room = sample_room(
+                Some("thr-1"),
+                (0..40)
+                    .map(|i| sample_room_msg(&format!("m-{i}"), "msg body", i))
+                    .collect(),
+                true,
+            );
+            let mut state = RoomState {
+                room: Some(room),
+                loading_earlier: true,
+                follow_paused: false,
+                ..RoomState::default()
+            };
+            let list = gpui::ListState::new(40, gpui::ListAlignment::Bottom, GROUP_LIST_OVERDRAW);
+            list.set_follow_mode(gpui::FollowMode::Tail);
+            let scroll_owner = cx.weak_entity();
+            let scroll_key = key.clone();
+            list.set_scroll_handler(move |ev, _, cx| {
+                let should_load = ev.visible_range.start <= 6;
+                let is_following = ev.is_following_tail;
+                scroll_owner
+                    .update(cx, |this, cx| {
+                        let (changed, _) = if let Some(state) =
+                            this.bot_ui.group_chat.rooms.get_mut(&scroll_key)
+                        {
+                            apply_group_scroll_event(state, should_load, is_following)
+                        } else {
+                            (false, false)
+                        };
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            });
+            state.timeline.list_state = Some(list.clone());
+            shell.bot_ui.group_chat.rooms.insert(key.clone(), state);
+            list
+        });
+
+        let list_view = cx.update(|_, cx| {
+            struct Wrap(gpui::ListState);
+            impl gpui::Render for Wrap {
+                fn render(
+                    &mut self,
+                    _: &mut gpui::Window,
+                    _: &mut gpui::Context<Self>,
+                ) -> impl gpui::IntoElement {
+                    gpui::list(self.0.clone(), |_, _, _| {
+                        gpui::div().h(gpui::px(50.)).w_full().into_any_element()
+                    })
+                    .w_full()
+                    .h_full()
+                }
+            }
+            cx.new(|_| Wrap(list_state.clone()))
+        });
+        cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(300.), gpui::px(200.)),
+            |_, _| list_view.clone().into_any_element(),
+        );
+        notify_count.store(0, Ordering::SeqCst);
+
+        // Scroll upward while loading_earlier = true -> must NOT change follow_paused or notify.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(150.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(120.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(notify_count.load(Ordering::SeqCst), 0);
+        view.read_with(cx, |shell, _| {
+            assert!(!shell.bot_ui.group_chat.rooms[&key].follow_paused);
+        });
+
+        // Once loading_earlier finishes, upward scroll updates follow_paused and notifies.
+        view.update(cx, |shell, _| {
+            shell
+                .bot_ui
+                .group_chat
+                .rooms
+                .get_mut(&key)
+                .unwrap()
+                .loading_earlier = false;
+        });
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(150.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(120.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(notify_count.load(Ordering::SeqCst) >= 1);
+        view.read_with(cx, |shell, _| {
+            assert!(shell.bot_ui.group_chat.rooms[&key].follow_paused);
+        });
+    }
+
+    #[gpui::test]
+    fn list_bottom_aligned_same_frame_wheel_after_bottom_and_scroll_to_end(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct SimpleView(gpui::ListState);
+        impl gpui::Render for SimpleView {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::list(self.0.clone(), |_, _, _| {
+                    gpui::div().h(gpui::px(50.)).w_full().into_any_element()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = gpui::ListState::new(40, gpui::ListAlignment::Bottom, gpui::px(100.));
+        state.set_follow_mode(gpui::FollowMode::Tail);
+        let view = cx.update(|_, cx| cx.new(|_| SimpleView(state.clone())));
+        cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(200.), gpui::px(200.)),
+            |_, _| view.clone().into_any_element(),
+        );
+        assert!(state.is_following_tail());
+        assert_eq!(state.logical_scroll_top().item_ix, 40);
+
+        // Scroll up 250px (item 31) and draw so prepaint_scroll_top is stale above bottom.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(250.))),
+            ..Default::default()
+        });
+        cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(200.), gpui::px(200.)),
+            |_, _| view.clone().into_any_element(),
+        );
+        assert_eq!(state.logical_scroll_top().item_ix, 31);
+
+        // Same frame: big downward wheel hits bottom, then 50px upward wheel moves 36 -> 35.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-400.))),
+            ..Default::default()
+        });
+        assert!(state.is_following_tail());
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(50.))),
+            ..Default::default()
+        });
+        assert!(!state.is_following_tail());
+        let top = state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (35, gpui::px(0.)));
+
+        // Same frame: scroll to bottom and down again stays following tail.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-300.))),
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-50.))),
+            ..Default::default()
+        });
+        assert!(state.is_following_tail());
+
+        // After scroll_to_end() from scrolled-up prepaint_scroll_top, upward wheel starts from 36.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(250.))),
+            ..Default::default()
+        });
+        cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(200.), gpui::px(200.)),
+            |_, _| view.clone().into_any_element(),
+        );
+        state.scroll_to_end();
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(50.))),
+            ..Default::default()
+        });
+        let top = state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (35, gpui::px(0.)));
+    }
+
+    #[gpui::test]
+    fn list_scroll_to_item_at_screen_offset_clamps_negative_y_for_measured_and_unmeasured(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct SimpleView(gpui::ListState);
+        impl gpui::Render for SimpleView {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::list(self.0.clone(), |_, _, _| {
+                    gpui::div().h(gpui::px(50.)).w_full().into_any_element()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = gpui::ListState::new(30, gpui::ListAlignment::Bottom, gpui::px(0.));
+        state.set_follow_mode(gpui::FollowMode::Tail);
+        let view = cx.update(|_, cx| cx.new(|_| SimpleView(state.clone())));
+        cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(200.), gpui::px(200.)),
+            |_, _| view.clone().into_any_element(),
+        );
+
+        // Measured item 28 (50px tall) clamps immediately.
+        state.scroll_to_item_at_screen_offset(28, gpui::px(-5000.));
+        let top = state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (28, gpui::px(50.)));
+
+        // Unmeasured item 5 (50px tall) clamps on the next layout pass.
+        state.scroll_to_item_at_screen_offset(5, gpui::px(-5000.));
+        cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(200.), gpui::px(200.)),
+            |_, _| view.clone().into_any_element(),
+        );
+        let top = state.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (5, gpui::px(50.)));
+    }
+
+    #[gpui::test]
+    fn list_scroll_to_preserving_delta_keeps_pending_inertia_on_prepend(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct SimpleView(gpui::ListState);
+        impl gpui::Render for SimpleView {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::list(self.0.clone(), |_, _, _| {
+                    gpui::div().h(gpui::px(50.)).w_full().into_any_element()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = gpui::ListState::new(50, gpui::ListAlignment::Bottom, gpui::px(0.));
+        state.set_follow_mode(gpui::FollowMode::Tail);
+        let view = cx.update(|_, cx| cx.new(|_| SimpleView(state.clone())));
+        cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(200.), gpui::px(200.)),
+            |_, _| view.clone().into_any_element(),
+        );
+
+        // Scroll up into unmeasured region to queue pending_scroll_delta.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(120.))),
+            ..Default::default()
+        });
+        let before = state.logical_scroll_top();
+        state.splice(0..0, 5);
+        state.scroll_to_preserving_delta(gpui::ListOffset {
+            item_ix: before.item_ix + 5,
+            offset_in_item: before.offset_in_item,
+        });
+        cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(200.), gpui::px(200.)),
+            |_, _| view.clone().into_any_element(),
+        );
+        assert!(
+            state.logical_scroll_top().item_ix < before.item_ix + 5,
+            "preserved inertia must move above re-anchored row, got {:?}",
+            state.logical_scroll_top()
+        );
+
+        // Also check pivot preserving helper adds screen_y onto queued upward delta.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(gpui::px(100.), gpui::px(100.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(500.))),
+            ..Default::default()
+        });
+        state.scroll_to_item_at_screen_offset_preserving_delta(30, gpui::px(40.));
+        cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(200.), gpui::px(200.)),
+            |_, _| view.clone().into_any_element(),
+        );
+        assert!(
+            state.logical_scroll_top().item_ix < 29,
+            "pivot preserving delta must consume both screen_y and queued upward inertia, got {:?}",
+            state.logical_scroll_top()
+        );
     }
 }

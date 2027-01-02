@@ -2899,8 +2899,17 @@ triggerGroupEarlier();
 }
 }
 }, { passive: true });
-groupMsgBox.addEventListener("touchend", () => { groupUserTouching = false; groupMsgTouchX = groupMsgTouchY = null; }, { passive: true });
-groupMsgBox.addEventListener("touchcancel", () => { groupUserTouching = false; groupMsgTouchX = groupMsgTouchY = null; }, { passive: true });
+const resetGroupUserTouching = () => {
+groupUserTouching = false;
+groupMsgTouchX = null;
+groupMsgTouchY = null;
+};
+const onGroupTouchEnd = (e) => {
+if (!e?.touches || e.touches.length === 0) resetGroupUserTouching();
+else { groupMsgTouchX = null; groupMsgTouchY = null; }
+};
+groupMsgBox.addEventListener("touchend", onGroupTouchEnd, { passive: true });
+groupMsgBox.addEventListener("touchcancel", onGroupTouchEnd, { passive: true });
 groupMsgBox.addEventListener("wheel", (e) => {
 const now = Date.now(), continuing = now - groupMsgWheelAt < 250;
 groupMsgWheelAt = now;
@@ -3198,8 +3207,14 @@ const created = (groupView.threads || []).find((th) => !prevIds.has(th.thread_id
 activeThreadId = groupView.active_thread_id || created?.thread_id || groupView.threads?.[0]?.thread_id || null;
 draw();
 syncGroupPolling();
+groupFollowPaused = false;
+groupJumpUnread = false;
 setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+syncGroupJumpBtn();
 } else {
+groupFollowPaused = false;
+groupJumpUnread = false;
+syncGroupJumpBtn();
 await loadGroup(gid, null, hid);
 }
 return;
@@ -3230,7 +3245,10 @@ _optimistic: true,
 };
 if (groupView) {
 renderGroupPanel();
+groupFollowPaused = false;
+groupJumpUnread = false;
 setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+syncGroupJumpBtn();
 }
 let sendRes;
 try {
@@ -3251,8 +3269,13 @@ if (dk) deleteBotDraft(ctx, dk);
 if (rGen !== groupRoomGen) return;
 groupTextarea.value = "";
 sizeGroupInput();
+groupFollowPaused = false;
+groupJumpUnread = false;
 await loadGroup(gid, tid, hid);
+groupFollowPaused = false;
+groupJumpUnread = false;
 setGroupMsgScrollTop(groupMsgBox.scrollHeight);
+syncGroupJumpBtn();
 } finally {
 if (sendSeq === groupSendSeq) {
 groupSending = false;
@@ -3330,12 +3353,21 @@ groupPollTimer?.unref?.();
 };
 ctx.signal.addEventListener("abort", stopGroupPolling, { once: true });
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-const onGroupVis = () => syncGroupPolling();
+const onGroupVis = () => {
+if (document.hidden || document.visibilityState === "hidden") resetGroupUserTouching();
+syncGroupPolling();
+};
 document.addEventListener("visibilitychange", onGroupVis);
 ctx.signal.addEventListener("abort", () => document.removeEventListener("visibilitychange", onGroupVis), { once: true });
 }
+if (typeof globalThis.window !== "undefined" && typeof globalThis.window.addEventListener === "function") {
+const onGroupBlur = () => resetGroupUserTouching();
+globalThis.window.addEventListener("blur", onGroupBlur);
+ctx.signal.addEventListener("abort", () => globalThis.window.removeEventListener("blur", onGroupBlur), { once: true });
+}
 const clearActiveGroup = () => {
 stopGroupPolling();
+resetGroupUserTouching();
 groupStopping = false;
 loadingEarlierGroup = false;
 stoppingGroupMembers.clear();

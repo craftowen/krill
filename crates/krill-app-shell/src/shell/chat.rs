@@ -1654,7 +1654,7 @@ impl ChatList {
                         if current.item_ix != new_ix
                             || current.offset_in_item != anchor.offset_in_item
                         {
-                            self.state.scroll_to(gpui::ListOffset {
+                            self.state.scroll_to_preserving_delta(gpui::ListOffset {
                                 item_ix: new_ix,
                                 offset_in_item: anchor.offset_in_item,
                             });
@@ -1664,7 +1664,7 @@ impl ChatList {
                             .map(|ix| (ix, p.screen_y))
                     }) {
                         self.state
-                            .scroll_to_item_at_screen_offset(pivot_ix, screen_y);
+                            .scroll_to_item_at_screen_offset_preserving_delta(pivot_ix, screen_y);
                     } else if let Some((new_ix, keep_offset)) =
                         resolve_reader_anchor(next, &anchor, false)
                     {
@@ -1675,7 +1675,7 @@ impl ChatList {
                         };
                         let current = self.state.logical_scroll_top();
                         if current.item_ix != new_ix || current.offset_in_item != desired_offset {
-                            self.state.scroll_to(gpui::ListOffset {
+                            self.state.scroll_to_preserving_delta(gpui::ListOffset {
                                 item_ix: new_ix,
                                 offset_in_item: desired_offset,
                             });
