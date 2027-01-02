@@ -771,14 +771,10 @@ impl ListState {
                 offset_in_item = offset_in_item.min(size.height);
                 state.pending_scroll = None;
             } else {
-                state.pending_scroll = if prev_delta == px(0.) {
-                    Some(PendingScroll::Absolute {
-                        item_ix,
-                        offset: offset_in_item,
-                    })
-                } else {
-                    None
-                };
+                state.pending_scroll = Some(PendingScroll::Absolute {
+                    item_ix,
+                    offset: offset_in_item,
+                });
             }
             state.logical_scroll_top = Some(ListOffset {
                 item_ix,
@@ -1312,6 +1308,68 @@ impl StateInner {
             self.logical_scroll_top = Some(scroll_top);
         } else {
             let pending_delta = std::mem::replace(&mut self.pending_scroll_delta, px(0.));
+            if pending_delta != px(0.) && scroll_top.item_ix < self.items.summary().count {
+                // Before consuming `pending_delta`, measure and clamp an unmeasured
+                // `scroll_top.item_ix` with a positive offset (or matching pending
+                // scroll adjustment) to its real height. Otherwise `pending_delta > 0`
+                // deducts phantom height above `item_size.height`, and
+                // `pending_delta < 0` can observe `avail == 0` on stale unclamped
+                // offsets.
+                let pending_matches_top = match &self.pending_scroll {
+                    Some(PendingScroll::Absolute { item_ix, .. }) => {
+                        *item_ix == scroll_top.item_ix
+                    }
+                    Some(PendingScroll::Proportional(pending)) => {
+                        pending.item_ix == scroll_top.item_ix
+                    }
+                    None => false,
+                };
+                if scroll_top.offset_in_item > px(0.) || pending_matches_top {
+                    let mut top_cursor = self.items.cursor::<Count>(());
+                    top_cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
+                    if let Some(item) = top_cursor.item()
+                        && item.size().is_none()
+                    {
+                        let focus_handle = item.focus_handle();
+                        drop(top_cursor);
+                        let mut element = render_item(scroll_top.item_ix, window, cx);
+                        let element_size =
+                            element.layout_as_root(available_item_space, window, cx);
+                        if pending_matches_top
+                            && let Some(pending_scroll) = self.pending_scroll.take()
+                        {
+                            match pending_scroll {
+                                PendingScroll::Absolute { offset, .. } => {
+                                    scroll_top.offset_in_item = offset.min(element_size.height);
+                                }
+                                PendingScroll::Proportional(pending) => {
+                                    scroll_top.offset_in_item =
+                                        Pixels(pending.fraction * element_size.height.0);
+                                }
+                            }
+                        } else {
+                            scroll_top.offset_in_item =
+                                scroll_top.offset_in_item.min(element_size.height);
+                        }
+                        self.logical_scroll_top = Some(scroll_top);
+
+                        let mut splice_cursor = self.items.cursor::<Count>(());
+                        let mut updated =
+                            splice_cursor.slice(&Count(scroll_top.item_ix), Bias::Right);
+                        updated.push(
+                            ListItem::Measured {
+                                size: element_size,
+                                focus_handle,
+                            },
+                            (),
+                        );
+                        splice_cursor.seek(&Count(scroll_top.item_ix + 1), Bias::Right);
+                        updated.append(splice_cursor.suffix(), ());
+                        drop(splice_cursor);
+                        self.items = updated;
+                    }
+                }
+            }
             if pending_delta > px(0.) {
                 // Consume unconsumed upward scroll pixels by measuring preceding
                 // items one by one until the exact pixel distance is satisfied.

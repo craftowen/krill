@@ -7304,4 +7304,187 @@ mod tests {
             state.logical_scroll_top()
         );
     }
+
+    #[gpui::test]
+    fn list_scroll_to_item_at_screen_offset_preserving_delta_clamps_unmeasured_both_directions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct SimpleView(gpui::ListState);
+        impl gpui::Render for SimpleView {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::list(self.0.clone(), |_, _, _| {
+                    gpui::div().h(gpui::px(50.)).w_full().into_any_element()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        // Case 1: Unmeasured + screen_y < 0 (larger than 50px height) + prev_delta > 0 (small: 20px).
+        // Clamping offset_in_item to 50px before consuming +20px must land at (15, 30px), not (15, 4980px).
+        {
+            let cx = cx.add_empty_window();
+            let state = gpui::ListState::new(40, gpui::ListAlignment::Bottom, gpui::px(0.));
+            state.set_follow_mode(gpui::FollowMode::Tail);
+            let view = cx.update(|_, cx| cx.new(|_| SimpleView(state.clone())));
+            cx.draw(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(200.), gpui::px(200.)),
+                |_, _| view.clone().into_any_element(),
+            );
+            state.scroll_to(gpui::ListOffset {
+                item_ix: 25,
+                offset_in_item: gpui::px(0.),
+            });
+            cx.draw(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(200.), gpui::px(200.)),
+                |_, _| view.clone().into_any_element(),
+            );
+            // Queue upward pending_scroll_delta = +20px into unmeasured rows before item 25.
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(gpui::px(100.), gpui::px(100.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(20.))),
+                ..Default::default()
+            });
+            // Item 15 is unmeasured (50px tall); large negative screen_y must clamp before consuming +20px.
+            state.scroll_to_item_at_screen_offset_preserving_delta(15, gpui::px(-5000.));
+            cx.draw(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(200.), gpui::px(200.)),
+                |_, _| view.clone().into_any_element(),
+            );
+            let top = state.logical_scroll_top();
+            assert_eq!(
+                (top.item_ix, top.offset_in_item),
+                (15, gpui::px(30.)),
+                "unmeasured negative screen_y + prev_delta=+20 must clamp to 50px then step up 20px"
+            );
+        }
+
+        // Case 2: Unmeasured + screen_y < 0 (larger than 50px height) + prev_delta > 0 (large: 120px).
+        // Must consume 50px of item 15, 50px of item 14, and 20px of item 13 -> (13, 30px),
+        // with zero phantom height absorbed above 50px.
+        {
+            let cx = cx.add_empty_window();
+            let state = gpui::ListState::new(40, gpui::ListAlignment::Bottom, gpui::px(0.));
+            state.set_follow_mode(gpui::FollowMode::Tail);
+            let view = cx.update(|_, cx| cx.new(|_| SimpleView(state.clone())));
+            cx.draw(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(200.), gpui::px(200.)),
+                |_, _| view.clone().into_any_element(),
+            );
+            state.scroll_to(gpui::ListOffset {
+                item_ix: 25,
+                offset_in_item: gpui::px(0.),
+            });
+            cx.draw(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(200.), gpui::px(200.)),
+                |_, _| view.clone().into_any_element(),
+            );
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(gpui::px(100.), gpui::px(100.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(120.))),
+                ..Default::default()
+            });
+            state.scroll_to_item_at_screen_offset_preserving_delta(15, gpui::px(-5000.));
+            cx.draw(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(200.), gpui::px(200.)),
+                |_, _| view.clone().into_any_element(),
+            );
+            let top = state.logical_scroll_top();
+            assert_eq!(
+                (top.item_ix, top.offset_in_item),
+                (13, gpui::px(30.)),
+                "unmeasured negative screen_y + prev_delta=+120 must not swallow delta as phantom height"
+            );
+        }
+
+        // Case 3: Unmeasured + screen_y < 0 + prev_delta < 0 (downward: -30px).
+        // Compare unmeasured item 20 against already-measured reference with identical inputs,
+        // and verify an in-item offset (-20px) stays inside item 20 without skipping it.
+        {
+            let mut run_downward = |premeasure: bool, screen_y: gpui::Pixels| -> gpui::ListOffset {
+                let cx = cx.add_empty_window();
+                let state = gpui::ListState::new(60, gpui::ListAlignment::Bottom, gpui::px(0.));
+                state.set_follow_mode(gpui::FollowMode::Tail);
+                let view = cx.update(|_, cx| cx.new(|_| SimpleView(state.clone())));
+                cx.draw(
+                    gpui::point(gpui::px(0.), gpui::px(0.)),
+                    gpui::size(gpui::px(200.), gpui::px(200.)),
+                    |_, _| view.clone().into_any_element(),
+                );
+                if premeasure {
+                    state.scroll_to(gpui::ListOffset {
+                        item_ix: 20,
+                        offset_in_item: gpui::px(0.),
+                    });
+                    cx.draw(
+                        gpui::point(gpui::px(0.), gpui::px(0.)),
+                        gpui::size(gpui::px(200.), gpui::px(200.)),
+                        |_, _| view.clone().into_any_element(),
+                    );
+                }
+                state.scroll_to(gpui::ListOffset {
+                    item_ix: 10,
+                    offset_in_item: gpui::px(0.),
+                });
+                cx.draw(
+                    gpui::point(gpui::px(0.), gpui::px(0.)),
+                    gpui::size(gpui::px(200.), gpui::px(200.)),
+                    |_, _| view.clone().into_any_element(),
+                );
+                // Viewport is 200px (items 10..14 measured = 200px); scrolling down -230px
+                // queues pending_scroll_delta = -30px at trailing unknown item 14.
+                cx.simulate_event(gpui::ScrollWheelEvent {
+                    position: gpui::point(gpui::px(100.), gpui::px(100.)),
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-230.))),
+                    ..Default::default()
+                });
+                state.scroll_to_item_at_screen_offset_preserving_delta(20, screen_y);
+                cx.draw(
+                    gpui::point(gpui::px(0.), gpui::px(0.)),
+                    gpui::size(gpui::px(200.), gpui::px(200.)),
+                    |_, _| view.clone().into_any_element(),
+                );
+                state.logical_scroll_top()
+            };
+
+            let unmeasured_clamped = run_downward(false, gpui::px(-5000.));
+            let measured_clamped = run_downward(true, gpui::px(-5000.));
+            assert_eq!(
+                (
+                    unmeasured_clamped.item_ix,
+                    unmeasured_clamped.offset_in_item
+                ),
+                (measured_clamped.item_ix, measured_clamped.offset_in_item),
+                "unmeasured negative screen_y + prev_delta=-30 must match measured clamp behavior"
+            );
+            assert_eq!(
+                (
+                    unmeasured_clamped.item_ix,
+                    unmeasured_clamped.offset_in_item
+                ),
+                (21, gpui::px(30.)),
+                "clamped item 20 bottom (50px) + down 30px must land at (21, 30px)"
+            );
+
+            let unmeasured_partial = run_downward(false, gpui::px(-10.));
+            assert_eq!(
+                (
+                    unmeasured_partial.item_ix,
+                    unmeasured_partial.offset_in_item
+                ),
+                (20, gpui::px(40.)),
+                "in-item offset -10px + down 30px on 50px item must stay inside item 20"
+            );
+        }
+    }
 }

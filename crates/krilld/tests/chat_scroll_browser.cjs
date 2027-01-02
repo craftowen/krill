@@ -496,10 +496,17 @@ async function main(){
    const pinnedWhileOneFinger=f.scrollHeight-f.scrollTop-f.clientHeight<=2;
    // 2) Last finger lifted resets userTouching=false.
    fireTouch("touchend",0);
-   // 3) Window blur resets stuck touchstart (so next update/resize pins to bottom).
+   // 3) Window blur resets stuck touchstart (so next ResizeObserver layout change pins to bottom).
+   f.scrollTop=midTop;
    fireTouch("touchstart",1);
    window.dispatchEvent(new Event("blur"));
+   const composer=document.querySelector(".chat-composer");
+   const prevComposerPadding=composer.style.paddingBottom;
+   composer.style.paddingBottom="24px";
+   await waitFrames();
    const afterBlurGap=f.scrollHeight-f.scrollTop-f.clientHeight;
+   composer.style.paddingBottom=prevComposerPadding;
+   await waitFrames();
    // 4) setVisible(false) resets stuck touchstart.
    f.scrollTop=midTop;
    fireTouch("touchstart",1);
@@ -520,6 +527,7 @@ async function main(){
    return {pinnedWhileOneFinger,afterBlurGap,afterSetVisibleGap,afterVisGap};
   `);
   assert.equal(touchGuards.pinnedWhileOneFinger,false,'partial multi-touch lift keeps userTouching=true so pinLatest does not snap');
+  assert(touchGuards.afterBlurGap<=2,`window blur reset clears stuck userTouching (${JSON.stringify(touchGuards)})`);
   assert(touchGuards.afterSetVisibleGap<=2,`setVisible(false) reset clears stuck userTouching (${JSON.stringify(touchGuards)})`);
   assert(touchGuards.afterVisGap<=2,`visibilitychange hidden reset clears stuck userTouching (${JSON.stringify(touchGuards)})`);
   console.log('PASS Chromium 390x844, 320x568 & 1024x768 chat prefetch, automatic pagination, no manual earlier button, bots/agents 64px scroll layout, Orca parity, stable reader anchor, trusted touch, dictation stability, immediate scroll-to-bottom on submit, bulk work-process toggle, C1-C4 scroll-teleport guards, 320px/1024px unified composer pill + Chat options sheet, single-row search <mark> highlight, blocked dot mask & multitouch/blur/visibilitychange guards');
