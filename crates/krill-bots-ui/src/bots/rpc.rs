@@ -489,6 +489,7 @@ fn wakes_session(req: &BotRpcRequest) -> bool {
             | BotRpcRequest::SendBotParallelTurn { .. }
             | BotRpcRequest::SendBotParallelTurnFollowUp { .. }
             | BotRpcRequest::PromoteQueuedBotPrompt { .. }
+            | BotRpcRequest::DelegateBotTask { .. }
     )
 }
 

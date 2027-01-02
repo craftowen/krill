@@ -1899,6 +1899,7 @@ impl Shell {
                                 look_around: None,
                                 memory_tidy: None,
                                 mcp_tools: None,
+                                can_orchestrate_bots: None,
                             },
                         ));
                         krill_bots_ui::bots::rpc::call_checked(&rpc, &update)?;
@@ -2092,6 +2093,7 @@ impl Shell {
                             look_around: None,
                             memory_tidy: None,
                             mcp_tools: None,
+                            can_orchestrate_bots: None,
                         })),
                     )
                 })

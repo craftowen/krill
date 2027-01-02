@@ -117,6 +117,7 @@ impl Fixture {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -149,6 +150,7 @@ impl Fixture {
                 look_around: None,
                 memory_tidy: None,
                 mcp_tools: None,
+                can_orchestrate_bots: None,
             })),
         );
         assert!(matches!(resp, BotRpcResponse::Bot(_)), "{resp:?}");

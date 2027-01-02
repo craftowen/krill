@@ -4129,6 +4129,7 @@ impl Backend {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
                     params,
@@ -4232,6 +4233,7 @@ impl Backend {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
                     params,
@@ -4311,11 +4313,13 @@ impl Backend {
                         workspace,
                         template_id,
                         initial_soul,
+                        can_orchestrate_bots: None,
                     },
                     slug,
                     avatar_color,
                     skills: clean_skills,
                     events: Vec::new(),
+                    can_orchestrate_bots: None,
                 };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::CreateBotV2(Box::new(
                     params,
@@ -6713,6 +6717,7 @@ impl Backend {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
                     params,
@@ -6809,6 +6814,7 @@ impl Backend {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
                     params,
@@ -6857,6 +6863,7 @@ impl Backend {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
                     params,
@@ -7169,6 +7176,7 @@ impl Backend {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: Some(mcp_tools),
+                    can_orchestrate_bots: None,
                 };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
                     params,
@@ -12433,6 +12441,7 @@ mod revision_tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -13113,6 +13122,7 @@ mod revision_tests {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
             )),
         );
@@ -14023,6 +14033,7 @@ value = "{}"
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
             )),
         ) {
@@ -14152,6 +14163,7 @@ value = "{}"
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
             )),
         ) {
@@ -14293,6 +14305,7 @@ value = "{}"
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
             )),
         ) {
@@ -14656,6 +14669,7 @@ value = "{}"
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -14768,6 +14782,7 @@ value = "{}"
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -15633,6 +15648,7 @@ value = "{}"
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -15777,6 +15793,7 @@ value = "{}"
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
+                    can_orchestrate_bots: None,
                 },
                 unix_ms(),
             )
@@ -15955,6 +15972,7 @@ value = "{}"
                 workspace,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(bot) => *bot,
@@ -17133,6 +17151,7 @@ value = "{}"
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -17270,6 +17289,7 @@ value = "{}"
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -17798,6 +17818,7 @@ value = "{}"
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -18013,6 +18034,7 @@ value = "{}"
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 unix_ms(),
             )
@@ -18579,6 +18601,7 @@ value = "{}"
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");
@@ -18793,6 +18816,7 @@ value = "{}"
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected agy Bot");
@@ -18909,6 +18933,7 @@ value = "{}"
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) {
             BotRpcResponse::Bot(b) => *b,
@@ -19878,6 +19903,7 @@ value = "{}"
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 unix_ms(),
             )

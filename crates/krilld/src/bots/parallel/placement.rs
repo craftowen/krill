@@ -18,6 +18,14 @@ use crate::bots::{BotsManager, MidTurn, PromptOrigin, now_ms, workroom};
 use crate::registry::Registry;
 use crate::session::lock;
 
+/// Where a delegated message was placed after running through the target bot's parallel router.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DelegationPlacement {
+    pub session_id: SessionId,
+    pub item_uid: Option<String>,
+    pub item_number: Option<u32>,
+}
+
 impl BotsManager {
     /// Takes an owner message for a structured session. A free session runs it at once. In a busy
     /// Home [`router`] decides, so a message never waits for a turn it has nothing to do with.
@@ -28,14 +36,127 @@ impl BotsManager {
         session: &JournalSessionRecord,
         message: &str,
     ) -> Result<(), BotStartError> {
+        self.take_routed_message(
+            registry,
+            bot,
+            session,
+            message,
+            None,
+            PromptOrigin::Owner,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Routes a delegated task through the target bot's structured Home placement router while
+    /// keeping `message` clean for routing classification and attaching `context_prefix` only to
+    /// the model payload. Binds `delegation_id` before any turn begins, queues, or spawns a lane.
+    pub(crate) fn take_delegated_message(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session: &JournalSessionRecord,
+        message: &str,
+        context_prefix: &str,
+        delegation_id: &str,
+    ) -> Result<DelegationPlacement, BotStartError> {
+        self.take_routed_message(
+            registry,
+            bot,
+            session,
+            message,
+            Some(context_prefix),
+            PromptOrigin::NonOwner,
+            Some(delegation_id),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "routed placement with optional delegation binding"
+    )]
+    fn take_routed_message(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session: &JournalSessionRecord,
+        message: &str,
+        model_context_prefix: Option<&str>,
+        origin: PromptOrigin,
+        delegation_id: Option<&str>,
+    ) -> Result<DelegationPlacement, BotStartError> {
         let sid = session.session_id;
+        let home_placement = DelegationPlacement {
+            session_id: sid,
+            item_uid: None,
+            item_number: None,
+        };
         if message.starts_with('/') {
-            return self.run_owner_message(registry, bot, sid, message, MidTurn::Queue, None);
+            let mut on_bound = |bound_sid: SessionId, bound_seq: u64| {
+                if let Some(dlg_id) = delegation_id {
+                    self.bind_delegation_target(
+                        registry,
+                        dlg_id,
+                        bound_sid,
+                        Some(bound_seq),
+                        None,
+                        None,
+                        false,
+                    );
+                }
+            };
+            let mut on_rollback = |_rb_sid: SessionId, _rb_seq: u64| {
+                if let Some(dlg_id) = delegation_id {
+                    self.fail_delegation(registry, dlg_id, "delegated turn dispatch failed");
+                }
+            };
+            self.run_routed_message(
+                registry,
+                bot,
+                sid,
+                message,
+                model_context_prefix,
+                MidTurn::Queue,
+                origin,
+                delegation_id,
+                Some(&mut on_bound),
+                Some(&mut on_rollback),
+            )?;
+            return Ok(home_placement);
         }
         if self.runtime.parallel_lane(sid).is_some() {
-            self.send_to_lane(registry, bot, sid, message, None, false);
+            let item = self
+                .runtime
+                .parallel_lane(sid)
+                .and_then(|lane| self.lane_item(&lane));
+            let item_uid = item.as_ref().map(|i| i.uid.clone());
+            let item_number = item.as_ref().and_then(|i| u32::try_from(i.number).ok());
+            if let Some(dlg_id) = delegation_id {
+                self.bind_delegation_target(
+                    registry,
+                    dlg_id,
+                    sid,
+                    None,
+                    item_uid.clone(),
+                    item_number,
+                    false,
+                );
+            }
+            self.send_to_lane_with_delegation(
+                registry,
+                bot,
+                sid,
+                message,
+                model_context_prefix,
+                delegation_id,
+                false,
+            );
             self.start_waiting_lanes(registry, &bot.id);
-            return Ok(());
+            return Ok(DelegationPlacement {
+                session_id: sid,
+                item_uid,
+                item_number,
+            });
         }
         let routed = session.kind == BotSessionKind::Home
             && session.link_id.is_none()
@@ -43,7 +164,16 @@ impl BotsManager {
         if !(routed && self.has_open_lane(&bot.id))
             && let Some(claim) = self.claim_free_session(sid, message)
         {
-            return self.run_claimed_message(registry, bot, claim, message);
+            self.run_claimed_message(
+                registry,
+                bot,
+                claim,
+                message,
+                model_context_prefix,
+                origin,
+                delegation_id,
+            )?;
+            return Ok(home_placement);
         }
 
         let mut unclear = None;
@@ -51,41 +181,96 @@ impl BotsManager {
             let request = self.route_request(bot, session, message);
             let route = router::RuleRouter.route(&request);
             unclear = route.is_none().then_some(request);
-            if route.is_some_and(|route| self.follow_route(registry, bot, session, message, route))
+            if let Some(route) = route
+                && let Some(placed) = self.follow_route_with_context(
+                    registry,
+                    bot,
+                    session,
+                    message,
+                    model_context_prefix,
+                    route,
+                    origin,
+                    delegation_id,
+                )
             {
-                return Ok(());
+                return Ok(placed);
             }
             if let Some(claim) = self.claim_free_session(sid, message) {
-                return self.run_claimed_message(registry, bot, claim, message);
+                self.run_claimed_message(
+                    registry,
+                    bot,
+                    claim,
+                    message,
+                    model_context_prefix,
+                    origin,
+                    delegation_id,
+                )?;
+                return Ok(home_placement);
             }
         }
-        self.journal
-            .set_last_owner_message_at_ms(sid, now_ms())
-            .ok();
-        let seq = self.queue_message(sid, message, None);
+        if origin == PromptOrigin::Owner {
+            self.journal
+                .set_last_owner_message_at_ms(sid, now_ms())
+                .ok();
+        }
+        let seq =
+            self.queue_message_with_delegation(sid, message, model_context_prefix, delegation_id);
+        if let Some(dlg_id) = delegation_id {
+            self.bind_delegation_target(registry, dlg_id, sid, Some(seq), None, None, false);
+        }
         if let Some(request) = unclear {
-            self.judge_in_background(bot, session, seq, request);
+            self.judge_in_background(bot, session, seq, request, model_context_prefix);
         }
         self.resume_queue(sid);
-        Ok(())
+        Ok(home_placement)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "claimed turn dispatch with optional delegation"
+    )]
     fn run_claimed_message(
         &self,
         registry: &Registry,
         bot: &BotConfig,
         claim: TurnClaim,
         message: &str,
+        model_context_prefix: Option<&str>,
+        origin: PromptOrigin,
+        delegation_id: Option<&str>,
     ) -> Result<(), BotStartError> {
         let sid = claim.session_id;
         let mut claim = Some(claim);
-        let sent = self.run_owner_message(
+        let mut on_bound = |bound_sid: SessionId, bound_seq: u64| {
+            claim = None;
+            if let Some(dlg_id) = delegation_id {
+                self.bind_delegation_target(
+                    registry,
+                    dlg_id,
+                    bound_sid,
+                    Some(bound_seq),
+                    None,
+                    None,
+                    false,
+                );
+            }
+        };
+        let mut on_rollback = |_rb_sid: SessionId, _rb_seq: u64| {
+            if let Some(dlg_id) = delegation_id {
+                self.fail_delegation(registry, dlg_id, "delegated turn dispatch failed");
+            }
+        };
+        let sent = self.run_routed_message(
             registry,
             bot,
             sid,
             message,
+            model_context_prefix,
             MidTurn::Queue,
-            Some(&mut |_, _| claim = None),
+            origin,
+            delegation_id,
+            Some(&mut on_bound),
+            Some(&mut on_rollback),
         );
         if sent.is_err() {
             drop(claim);
@@ -103,18 +288,50 @@ impl BotsManager {
         mid_turn: MidTurn,
         on_started: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(), BotStartError> {
-        self.deliver_prompt_structured_with_context_and_hooks(
+        self.run_routed_message(
             registry,
             bot,
             session_id,
             message,
             None,
             mid_turn,
-            None,
-            0,
             PromptOrigin::Owner,
+            None,
             on_started,
             None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared placement dispatch for owner and delegated prompts"
+    )]
+    fn run_routed_message(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session_id: SessionId,
+        message: &str,
+        model_context_prefix: Option<&str>,
+        mid_turn: MidTurn,
+        origin: PromptOrigin,
+        delegation_id: Option<&str>,
+        on_started: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<(), BotStartError> {
+        self.deliver_prompt_structured_with_context_and_hooks(
+            registry,
+            bot,
+            session_id,
+            message,
+            model_context_prefix,
+            mid_turn,
+            None,
+            0,
+            origin,
+            delegation_id,
+            on_started,
+            on_rollback,
         )
         .map(|_| ())
     }
@@ -197,24 +414,33 @@ impl BotsManager {
             .collect()
     }
 
-    /// Puts `message` where `route` says, or behind a work that writes the same folder. `false`
+    /// Puts `message` where `route` says, or behind a work that writes the same folder. `None`
     /// leaves it to Home.
-    fn follow_route(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared placement route execution with optional model context prefix and delegation"
+    )]
+    pub(in crate::bots) fn follow_route_with_context(
         &self,
         registry: &Registry,
         bot: &BotConfig,
         home: &JournalSessionRecord,
         message: &str,
+        model_context_prefix: Option<&str>,
         route: TurnRoute,
-    ) -> bool {
+        origin: PromptOrigin,
+        delegation_id: Option<&str>,
+    ) -> Option<DelegationPlacement> {
         // One at a time, against what runs right now: two writers must not both find the folder free.
         let _order = lock(&self.route_order);
         let route = router::serialize_writes(route, &self.route_request(bot, home, message));
         let sid = home.session_id;
         let show = |path: &str, item_uid: &str| {
-            self.journal
-                .set_last_owner_message_at_ms(sid, now_ms())
-                .ok();
+            if origin == PromptOrigin::Owner {
+                self.journal
+                    .set_last_owner_message_at_ms(sid, now_ms())
+                    .ok();
+            }
             self.show_owner_message(sid, path, item_uid, message);
         };
         let (item_id, join, stop) = match route {
@@ -231,18 +457,31 @@ impl BotsManager {
                     brief: &resolved_brief,
                     writes: write_intent,
                 };
-                let Ok(item) = self.open_lane(registry, bot, home, None, &work) else {
+                let Ok(item) = self.open_lane_with_context(
+                    registry,
+                    bot,
+                    home,
+                    None,
+                    &work,
+                    model_context_prefix,
+                    delegation_id,
+                ) else {
                     tracing::warn!(
                         session = sid.0,
                         "no parallel work was opened; Home takes it"
                     );
-                    return false;
+                    return None;
                 };
+                let lane_sid = self.lane_of(&bot.id, &item.uid).unwrap_or(sid);
                 show("parallel", &item.uid);
                 self.start_waiting_lanes(registry, &bot.id);
-                return true;
+                return Some(DelegationPlacement {
+                    session_id: lane_sid,
+                    item_uid: Some(item.uid),
+                    item_number: u32::try_from(item.number).ok(),
+                });
             }
-            TurnRoute::SpawnParallel { .. } | TurnRoute::DirectHomeQueue => return false,
+            TurnRoute::SpawnParallel { .. } | TurnRoute::DirectHomeQueue => return None,
         };
         let Some(uid) = item_id else {
             let mid_turn = if stop {
@@ -250,26 +489,99 @@ impl BotsManager {
             } else {
                 MidTurn::Join
             };
-            return join
+            let mut on_bound = |bound_sid: SessionId, bound_seq: u64| {
+                if let Some(dlg_id) = delegation_id {
+                    self.bind_delegation_target(
+                        registry,
+                        dlg_id,
+                        bound_sid,
+                        Some(bound_seq),
+                        None,
+                        None,
+                        false,
+                    );
+                }
+            };
+            let mut on_rollback = |_rb_sid: SessionId, _rb_seq: u64| {
+                if let Some(dlg_id) = delegation_id {
+                    self.fail_delegation(registry, dlg_id, "delegated turn dispatch failed");
+                }
+            };
+            return (join
                 && self.runtime.turn_running(sid)
                 && self
-                    .run_owner_message(registry, bot, sid, message, mid_turn, None)
-                    .is_ok();
+                    .run_routed_message(
+                        registry,
+                        bot,
+                        sid,
+                        message,
+                        model_context_prefix,
+                        mid_turn,
+                        origin,
+                        delegation_id,
+                        Some(&mut on_bound),
+                        Some(&mut on_rollback),
+                    )
+                    .is_ok())
+            .then_some(DelegationPlacement {
+                session_id: sid,
+                item_uid: None,
+                item_number: None,
+            });
         };
-        let Some(lane_sid) = self.lane_of(&bot.id, &uid) else {
-            return false;
-        };
+        let lane_sid = self.lane_of(&bot.id, &uid)?;
+        let item_number = self
+            .items
+            .get_item(&uid)
+            .ok()
+            .flatten()
+            .and_then(|i| u32::try_from(i.number).ok());
         if stop && self.has_work(lane_sid) {
             if self
                 .stop_lane(registry, lane_sid, &owner(), STOPPED)
                 .is_err()
             {
-                return false;
+                return None;
             }
             show("steer", &uid);
+            // A plain stop order (`stop: true`) has already stopped the lane work above; bind and
+            // complete the delegation immediately so it never drops and sticks in `Running`.
+            if let Some(dlg_id) = delegation_id {
+                self.rebind_delegation_target(
+                    registry,
+                    dlg_id,
+                    lane_sid,
+                    None,
+                    Some(uid.clone()),
+                    item_number,
+                );
+                let summary = match item_number {
+                    Some(n) => format!("Stopped item #{n} ({STOPPED})"),
+                    None => format!("Stopped work ({STOPPED})"),
+                };
+                self.complete_delegation(registry, dlg_id, &summary);
+            }
         } else {
+            if let Some(dlg_id) = delegation_id {
+                self.rebind_delegation_target(
+                    registry,
+                    dlg_id,
+                    lane_sid,
+                    None,
+                    Some(uid.clone()),
+                    item_number,
+                );
+            }
             show(if join { "steer" } else { "queue" }, &uid);
-            self.send_to_lane(registry, bot, lane_sid, message, None, join);
+            self.send_to_lane_with_delegation(
+                registry,
+                bot,
+                lane_sid,
+                message,
+                model_context_prefix,
+                delegation_id,
+                join,
+            );
             self.runtime.edit_parallel_lane(lane_sid, |lane| {
                 if let Some(lane) = lane {
                     lane.last_routed = Some(message.to_owned());
@@ -277,7 +589,11 @@ impl BotsManager {
             });
             self.start_waiting_lanes(registry, &bot.id);
         }
-        true
+        Some(DelegationPlacement {
+            session_id: lane_sid,
+            item_uid: Some(uid),
+            item_number,
+        })
     }
 
     /// Gives a message the rules could not place a second look while it waits on the Home queue.
@@ -287,9 +603,11 @@ impl BotsManager {
         home: &JournalSessionRecord,
         seq: u64,
         request: RouteRequest,
+        model_context_prefix: Option<&str>,
     ) {
         let router = self.model_router(&home.provider);
         let (bot, home) = (bot.clone(), home.clone());
+        let context_owned = model_context_prefix.map(ToOwned::to_owned);
         self.in_background("bot-route", move |mgr, reg| {
             let asked = Instant::now();
             let Some(route) = router
@@ -307,12 +625,46 @@ impl BotsManager {
             }
             let sid = home.session_id;
             // Empty once Home got to the message first.
-            for message in mgr
+            for turn in mgr
                 .runtime
-                .take_queued_turns(sid, |queued, _| queued == seq)
+                .take_queued_turns_full(sid, |queued, _| queued == seq)
             {
-                if !mgr.follow_route(reg, &bot, &home, &message, route.clone()) {
-                    mgr.queue_message(sid, &message, None);
+                let effective_context = turn.context.as_deref().or(context_owned.as_deref());
+                let origin = if effective_context.is_some() {
+                    PromptOrigin::NonOwner
+                } else {
+                    PromptOrigin::Owner
+                };
+                if mgr
+                    .follow_route_with_context(
+                        reg,
+                        &bot,
+                        &home,
+                        &turn.prompt,
+                        effective_context,
+                        route.clone(),
+                        origin,
+                        turn.delegation_id.as_deref(),
+                    )
+                    .is_none()
+                {
+                    let new_seq = mgr.queue_message_with_delegation(
+                        sid,
+                        &turn.prompt,
+                        effective_context,
+                        turn.delegation_id.as_deref(),
+                    );
+                    if let Some(ref dlg_id) = turn.delegation_id {
+                        mgr.bind_delegation_target(
+                            reg,
+                            dlg_id,
+                            sid,
+                            Some(new_seq),
+                            None,
+                            None,
+                            false,
+                        );
+                    }
                     mgr.resume_queue(sid);
                 }
             }
@@ -412,7 +764,15 @@ impl BotsManager {
             brief: &brief,
             writes: router::write_intent(&turn.prompt),
         };
-        let item = match self.open_lane(registry, &bot, &home, None, &work) {
+        let item = match self.open_lane_with_context(
+            registry,
+            &bot,
+            &home,
+            None,
+            &work,
+            turn.context.as_deref(),
+            turn.delegation_id.as_deref(),
+        ) {
             Ok(item) => item,
             Err(err) => {
                 self.runtime.restore_queued_turn(session_id, idx, turn);

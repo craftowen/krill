@@ -1004,6 +1004,7 @@ fn bot_session_resume_passes_the_bot_instructions_again() {
             workspace: None,
             template_id: None,
             initial_soul: None,
+            can_orchestrate_bots: None,
         }))),
     ) else {
         panic!("create bot");

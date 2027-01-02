@@ -413,8 +413,12 @@ impl JournalItemRecord {
             JournalItemKind::ContextRollover => DIVIDER_CONTEXT_ROLLOVER.to_owned(),
             JournalItemKind::HarnessSwitch => DIVIDER_HARNESS_SWITCH.to_owned(),
             JournalItemKind::Notice => {
-                if self.tool_name.starts_with(DIVIDER_TOOL_PREFIX) {
-                    self.tool_name.clone()
+                if self.tool_name.starts_with(DIVIDER_TOOL_PREFIX)
+                    || self
+                        .tool_name
+                        .starts_with(krill_proto::bots::CHAT_DELEGATION_ROW_PREFIX)
+                {
+                    clamp_utf8_bytes(&self.tool_name, MAX_TEXT).to_owned()
                 } else {
                     DIVIDER_NOTICE.to_owned()
                 }
@@ -2159,6 +2163,23 @@ impl BotChatJournal {
             out.reverse();
             Ok(out)
         })
+    }
+
+    #[cfg(test)]
+    pub fn item_meta_json_for_test(&self, session_id: SessionId, item_key: &str) -> Option<String> {
+        let sid_i64 = u64_to_i64(session_id.0);
+        self.with_conn(|conn| {
+            let meta = conn
+                .query_row(
+                    "SELECT meta_json FROM bot_chat_items WHERE session_id = ?1 AND item_key = ?2",
+                    params![sid_i64, item_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok();
+            Ok(meta)
+        })
+        .ok()
+        .flatten()
     }
 
     /// Reads an O(1)-bounded tail window of non-divider journal rows strictly after

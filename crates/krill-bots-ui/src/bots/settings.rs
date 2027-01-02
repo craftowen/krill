@@ -580,6 +580,7 @@ impl View {
                             look_around: None,
                             memory_tidy: None,
                             mcp_tools: None,
+                            can_orchestrate_bots: None,
                         })),
                     )
                 })
@@ -709,6 +710,7 @@ impl View {
             look_around: None,
             memory_tidy: None,
             mcp_tools: None,
+            can_orchestrate_bots: None,
         };
         let has_extras_change = avatar_color_patch != FieldPatch::Unchanged;
         let extras = UpdateBotExtrasParams {
@@ -1020,6 +1022,7 @@ impl View {
             look_around: None,
             memory_tidy: None,
             mcp_tools: None,
+            can_orchestrate_bots: None,
         };
         let rpc = self.rpc.clone();
         let req_host = self.host.clone();

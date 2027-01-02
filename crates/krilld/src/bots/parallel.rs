@@ -47,17 +47,17 @@ const DENY: &str = "Deny";
 pub(super) const STOPPED: &str = "Stopped by the owner";
 
 /// A message that gets a session of its own.
-struct NewWork<'a> {
-    message: &'a str,
-    title: &'a str,
-    brief: &'a str,
-    writes: bool,
+pub(super) struct NewWork<'a> {
+    pub(super) message: &'a str,
+    pub(super) title: &'a str,
+    pub(super) brief: &'a str,
+    pub(super) writes: bool,
 }
 
 impl BotsManager {
     // ---------- lanes ----------
 
-    fn lane_of(&self, bot_id: &BotId, item_uid: &str) -> Option<SessionId> {
+    pub(super) fn lane_of(&self, bot_id: &BotId, item_uid: &str) -> Option<SessionId> {
         self.runtime
             .parallel_lanes(bot_id)
             .into_iter()
@@ -77,13 +77,30 @@ impl BotsManager {
 
     /// Gives `work` its own chat on whatever agent and folder Home runs on right now, and queues its
     /// message there. It works on `item`, or on a new one.
-    fn open_lane(
+    pub(super) fn open_lane(
         &self,
         registry: &Registry,
         bot: &BotConfig,
         home: &JournalSessionRecord,
         item: Option<BotItem>,
         work: &NewWork<'_>,
+    ) -> Result<BotItem, BotStartError> {
+        self.open_lane_with_context(registry, bot, home, item, work, None, None)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "parallel lane creation with optional delegation binding"
+    )]
+    fn open_lane_with_context(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        home: &JournalSessionRecord,
+        item: Option<BotItem>,
+        work: &NewWork<'_>,
+        context: Option<&str>,
+        delegation_id: Option<&str>,
     ) -> Result<BotItem, BotStartError> {
         let ts = now_ms();
         self.close_old_lanes(registry, &bot.id, ts);
@@ -144,7 +161,17 @@ impl BotsManager {
                 last_routed: None,
             });
         });
-        self.queue_message(sid, work.message, None);
+        self.queue_message_with_delegation(sid, work.message, context, delegation_id);
+        if let Some(dlg_id) = delegation_id {
+            self.rebind_delegation_target(
+                registry,
+                dlg_id,
+                sid,
+                None,
+                Some(item.uid.clone()),
+                u32::try_from(item.number).ok(),
+            );
+        }
         registry.notify_orch();
         Ok(item)
     }
@@ -181,6 +208,23 @@ impl BotsManager {
         context: Option<&str>,
         join: bool,
     ) {
+        self.send_to_lane_with_delegation(registry, bot, lane_sid, message, context, None, join);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "parallel lane dispatch with optional delegation"
+    )]
+    fn send_to_lane_with_delegation(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        lane_sid: SessionId,
+        message: &str,
+        context: Option<&str>,
+        delegation_id: Option<&str>,
+        join: bool,
+    ) {
         let _order = lock(&self.lane_order);
         let joined = join
             && self.runtime.turn_running(lane_sid)
@@ -195,12 +239,13 @@ impl BotsManager {
                     None,
                     0,
                     PromptOrigin::NonOwner,
+                    delegation_id,
                     None,
                     None,
                 )
                 .is_ok();
         if !joined {
-            self.queue_message(lane_sid, message, context);
+            self.queue_message_with_delegation(lane_sid, message, context, delegation_id);
         }
         if router::orders_write(message) {
             self.runtime.edit_parallel_lane(lane_sid, |lane| {
@@ -449,6 +494,9 @@ impl BotsManager {
         }
         if failed && let Ok(item) = updated {
             self.notify_bot_item_needs_you_push(registry, &item, now_ms());
+            self.on_delegation_item_needs_you(registry, &item, Some(&text));
+        } else if done && let Ok(item) = updated {
+            self.on_delegation_item_completed(registry, &item, (!text.is_empty()).then_some(&text));
         }
     }
 
@@ -470,7 +518,7 @@ impl BotsManager {
         } else {
             prompt.options.iter().map(|o| o.label.clone()).collect()
         };
-        self.update_lane_item(
+        if let Ok(item) = self.update_lane_item(
             registry,
             &daemon(),
             &UpdateBotItemParams {
@@ -483,8 +531,13 @@ impl BotsManager {
                 }],
                 ..item_patch(lane)
             },
-        )
-        .ok();
+        ) {
+            self.on_delegation_item_needs_you(
+                registry,
+                &item,
+                (!question.is_empty()).then_some(&question),
+            );
+        }
     }
 
     /// Passes the owner's answer on an item to its work: to the prompt it is blocked on, or as its
@@ -563,6 +616,7 @@ impl BotsManager {
                     ..item_patch(&lane)
                 },
             )?;
+            self.on_delegation_item_canceled(registry, &item, Some(note));
             (item, self.runtime.take_queued_turns(lane_sid, |_, _| true))
         };
         self.interrupt_turn(lane_sid);
@@ -582,13 +636,17 @@ impl BotsManager {
         Some(stopped.map(|_| ()))
     }
 
-    /// Closes the item of a work whose session is about to be removed.
+    /// Closes the item of a work whose session is about to be removed and cancels any active
+    /// delegations targeting it.
     pub(super) fn cancel_removed_lane(&self, session_id: SessionId) {
         if let Some(lane) = self.runtime.parallel_lane(session_id)
-            && self.lane_item(&lane).is_some_and(|i| i.status.is_open())
             && let Some(registry) = self.registry_weak().upgrade()
         {
-            self.set_lane_status(&registry, &lane, BotItemStatus::Canceled, None);
+            if let Some(item) = self.lane_item(&lane).filter(|i| i.status.is_open()) {
+                self.set_lane_status(&registry, &lane, BotItemStatus::Canceled, None);
+                self.on_delegation_item_canceled(&registry, &item, Some("parallel work removed"));
+            }
+            self.on_delegation_session_canceled(&registry, session_id, "parallel work removed");
         }
     }
 
