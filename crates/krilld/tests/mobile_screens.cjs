@@ -1199,7 +1199,7 @@ async function botsScreens(){
   assert(moreItems.includes(reqLabel),`More menu missing ${reqLabel}`);
  }
 
- // Bot Panel sheet (Work / Outputs & docs / Settings) from the thumb bar
+ // Bot Panel sheet (Work / Automations / Settings) from the thumb bar
  await df.find('.bot-panel-btn').action();
  const panelSheet=df.sheets.at(-1);
  assert.equal(panelSheet[0],'Triage Bot');
@@ -1208,11 +1208,11 @@ async function botsScreens(){
  const panelAbort=new AbortController();
  panelSheet[3](panelHost,panelAbort.signal);
  const panelTabs=panelHost.descendants().filter(n=>n.dataset?.botTab);
- assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['chat','items','docs','settings'],'the sheet keeps the same four tabs under the thumb');
+ assert.deepEqual(panelTabs.map(n=>n.dataset.botTab),['chat','items','automations','settings'],'the sheet keeps the same four tabs under the thumb');
  const findInPanel=(lbl)=>panelHost.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')===lbl);
- // Items tab inside Bot Panel (Variant E): compact rows with inline expand + External reply; Automations moved to Settings
+ // Items tab inside Bot Panel (Variant E): compact rows with inline expand + External reply; Automations live in their own tab
  assert(!panelHost.querySelectorAll('.bot-item-card').some(c=>c.querySelector('textarea,input')),'list rows carry no input fields');
- assert(!panelHost.textContent.includes('Nightly triage')&&!panelHost.textContent.includes('Look Around'),'Work tab separates automations to Settings');
+ assert(!panelHost.textContent.includes('Nightly triage')&&!panelHost.textContent.includes('Look Around'),'Work tab separates automations to Automations tab');
  await tap(await openItem(panelHost),'List');
  assert(!seen(panelHost.querySelector('.bot-wr-view'))&&seen(panelHost.querySelector('.bot-item-card')),'List returns from the item to the rows');
  const replyBox=panelHost.querySelector('.bot-reply-card').querySelector('textarea');
@@ -1224,24 +1224,15 @@ async function botsScreens(){
  await findInPanel('Send reply').action();
  assert(df.calls.some(c=>c.action==='bots.reply'&&c.bot_id==='b1'&&c.text==='Ack'));
 
- // Outputs & docs: read-only chat archive (no New chat action), SOUL and MEMORY load by themselves
- await panelTabs.find(n=>n.dataset.botTab==='docs').action();
- assert(!panelHost.textContent.includes('New chat'),'the archive has no + New chat entry point (single chat)');
- assert(panelHost.textContent.includes('Past chat archive'),'historical chats are labeled as archive');
- await df.flush();
- assert(panelHost.textContent.includes('SOUL.md'),'the docs tab loads SOUL.md');
- await findInPanel('Save Soul').action();
- assert(df.calls.some(c=>c.action==='bots.soul.set'&&c.content==='# Soul'));
-
- // Settings tab (Variant E): Automations & Look Around moved here with toggle switches + edit sheet
- await panelTabs.find(n=>n.dataset.botTab==='settings').action();
- assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Settings tab shows automations');
+ // Automations tab: Look Around, schedules with toggle switches + edit sheet
+ await panelTabs.find(n=>n.dataset.botTab==='automations').action();
+ assert(panelHost.textContent.includes('Nightly triage')&&panelHost.textContent.includes('Weekly digest'),'Automations tab shows automations');
  await findInPanel('Run now').action();
  assert(df.calls.some(c=>c.action==='bots.look_around'&&c.bot_id==='b1'));
  await findInPanel('Pause Nightly triage').action();
  assert(df.calls.some(c=>c.action==='bots.schedule.toggle'&&c.bot_id==='b1'&&c.schedule_id==='nightly'&&c.enabled===false));
  const autoRows=panelHost.descendants().filter(n=>String(n.className||'').includes('bot-automation-row'));
- assert(autoRows.length>0,'Settings tab renders schedule automation row');
+ assert(autoRows.length>0,'Automations tab renders schedule automation row');
  const schedEditBtn=autoRows[0].descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Edit');
  assert(schedEditBtn,'schedule automation row exposes Edit button');
  await schedEditBtn.action();
@@ -1250,7 +1241,30 @@ async function botsScreens(){
  const sb=df.ctx.el('div');schedEditSheet[3](sb);
  await sb.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now').action();
  assert(df.calls.some(c=>c.action==='bots.schedule.run'&&c.bot_id==='b1'&&c.schedule_id==='nightly'));
+
+ // Settings tab: no duplicated Automations; Soul & Memory opens its own sheet
  await panelTabs.find(n=>n.dataset.botTab==='settings').action();
+ assert(!panelHost.textContent.includes('Nightly triage')&&!panelHost.textContent.includes('Look Around'),'Settings tab no longer duplicates automations');
+ const docsOpenBtn=findInPanel('Soul & Memory');
+ assert(docsOpenBtn,'Settings tab exposes Soul & Memory sheet trigger');
+ await docsOpenBtn.action();
+ const docsSheetBody=df.ctx.el('div');
+ df.doc.body.append(docsSheetBody);
+ const docsSheetAbort=new AbortController();
+ df.sheets.at(-1)[3](docsSheetBody,docsSheetAbort.signal);
+ await df.flush();
+ assert(docsSheetBody.textContent.includes('SOUL.md'),'Soul & Memory sheet loads SOUL.md');
+ const soulDraft=docsSheetBody.querySelectorAll('textarea').find(n=>n.getAttribute('aria-label')==='Soul');
+ soulDraft.focus();
+ soulDraft.value='# Soul';
+ df.view.update();
+ assert.equal(df.doc.activeElement,soulDraft,'background update preserves SOUL textarea focus (M-12)');
+ assert.equal(soulDraft.value,'# Soul','background update preserves SOUL draft (M-12)');
+ await docsSheetBody.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Save Soul').action();
+ assert(df.calls.some(c=>c.action==='bots.soul.set'&&c.content==='# Soul'));
+ docsSheetAbort.abort();
+ docsSheetBody.remove();
+ await df.flush();
  await findInPanel('Agent').action();
  assert.equal(df.sheets.at(-1)[0],'Agent');
  const agentBody=df.ctx.el('div');
@@ -1393,9 +1407,9 @@ async function botsScreens(){
  await rf.find('.bot-panel-btn').action();
  const rfPanel=rf.ctx.el('div');
  rf.sheets.at(-1)[3](rfPanel);
- await rfPanel.descendants().find(n=>n.dataset?.botTab==='settings').action();
+ await rfPanel.descendants().find(n=>n.dataset?.botTab==='automations').action();
  const runRow=rfPanel.querySelector('.bot-automation-run-row');
- assert(runRow,'failed automation run card renders in Bot Panel Settings tab (Variant E)');
+ assert(runRow,'failed automation run card renders in Bot Panel Automations tab');
  assert(runRow.textContent.includes('Hermes')&&runRow.textContent.includes('0.20.5')&&runRow.textContent.includes('0.23.0'),runRow.textContent);
  assert(!runRow.textContent.includes('this computer'),runRow.textContent);
  // Switching agent in Bot Panel Settings -> Agent sheet performs zero-PTY in-place switch (no forced sheet close or bots.chat.open restart).
@@ -1871,18 +1885,24 @@ async function mobileAuditWave2Regressions(){
   for(const raw of ['signed_out','usage_limit','not_set_up','folder_missing','agent_error']){
    assert(!panelHost.textContent.includes(raw),`M-15: raw enum "${raw}" must not appear in UI`);
   }
-  await panelHost.descendants().find(n=>n.dataset?.botTab==='docs').action();
+  await panelHost.descendants().find(n=>n.tagName==='BUTTON'&&n.getAttribute('aria-label')==='Soul & Memory').action();
+  const docsHost=df.ctx.el('div');
+  df.doc.body.append(docsHost);
+  const docsAbort=new AbortController();
+  df.sheets.at(-1)[3](docsHost,docsAbort.signal);
   await df.flush();
-  const [soulArea,memArea]=panelHost.querySelector('.bot-docs-card').querySelectorAll('textarea');
+  const [soulArea,memArea]=docsHost.querySelector('.bot-docs-card').querySelectorAll('textarea');
   soulArea.focus();soulArea.value='# Edited Soul';emit(soulArea,'input');
   df.view.update();
-  assert.equal(panelHost.querySelector('.bot-docs-card').querySelectorAll('textarea')[0],soulArea,'M-12: SOUL.md textarea reused');
+  assert.equal(docsHost.querySelector('.bot-docs-card').querySelectorAll('textarea')[0],soulArea,'M-12: SOUL.md textarea reused');
   assert.equal(df.doc.activeElement,soulArea,'M-12: SOUL.md textarea keeps focus on draw()');
   assert.equal(soulArea.value,'# Edited Soul');
   memArea.focus();memArea.value='- Edited Fact';emit(memArea,'input');
   df.view.update();
-  assert.equal(panelHost.querySelector('.bot-docs-card').querySelectorAll('textarea')[1],memArea,'M-12: MEMORY.md textarea reused');
+  assert.equal(docsHost.querySelector('.bot-docs-card').querySelectorAll('textarea')[1],memArea,'M-12: MEMORY.md textarea reused');
   assert.equal(df.doc.activeElement,memArea,'M-12: MEMORY.md textarea keeps focus on draw()');
+  docsAbort.abort();
+  docsHost.remove();
   panelAbort.abort();
   panelHost.remove();
   df.abort.abort();
@@ -2620,7 +2640,7 @@ async function sweepW2MobileRegressions(){
   await df.find('.bot-panel-btn').action();
   const autoRoot=df.ctx.el('div');
   df.sheets.at(-1)[3](autoRoot);
-  await autoRoot.descendants().find(n=>n.dataset?.botTab==='settings').action();
+  await autoRoot.descendants().find(n=>n.dataset?.botTab==='automations').action();
   await autoRoot.querySelector('.bot-automation-row').querySelectorAll('button').find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Edit').action();
   const sBody=df.ctx.el('div');df.sheets.at(-1)[3](sBody);
   const runBtn=sBody.querySelectorAll('button').find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run now');
@@ -3214,8 +3234,10 @@ async function mobileI18nAuditRegressions(){
   const settingsTab=koPanel.descendants().find(n=>n.dataset?.botTab==='settings');
   await settingsTab.action();
   assert(koPanel.textContent.includes('매우 높음')&&!koPanel.textContent.includes('xhigh'),'bot.effort localized in Settings');
-  // Verify Automations last_error passes through safeMsg/t inside Settings tab (Variant E)
-  assert(koPanel.textContent.includes('커넥터 워커에서 오류가 발생했습니다'),'run.last_error localized via safeMsg in Settings');
+  // Verify Automations last_error passes through safeMsg/t inside Automations tab
+  const autoTab=koPanel.descendants().find(n=>n.dataset?.botTab==='automations');
+  await autoTab.action();
+  assert(koPanel.textContent.includes('커넥터 워커에서 오류가 발생했습니다'),'run.last_error localized via safeMsg in Automations');
   bf.abort.abort();
 
   // Bot detail item sheet verifies structured Activity timeline events are localized in ko
@@ -4515,7 +4537,7 @@ async function uiMobileAuditRegressions(){
   pBody.scrollTop=280;
   f.view.update();
   assert.equal(pBody.scrollTop,280,'Bug 2b: same-tab background update preserves panelBody.scrollTop');
-  await sheetBody.descendants().find(n=>n.dataset?.botTab==='docs').action();
+  await sheetBody.descendants().find(n=>n.dataset?.botTab==='automations').action();
   assert.equal(pBody.scrollTop,0,'Bug 2b: switching Bot Panel tab resets panelBody.scrollTop to 0');
   pBody.scrollTop=190;
   await f.find('.bot-panel-btn').action();
@@ -5173,7 +5195,7 @@ async function botsSheetUxAuditRegressions(){
  f.sheets.at(-1)[3](pBody,panelAc.signal);
  const scrollBody=pBody.descendants().find(n=>n.className==='bot-panel-body');
  scrollBody.scrollLeft=18;
- await pBody.descendants().find(n=>n.dataset?.botTab==='docs').action();
+ await pBody.descendants().find(n=>n.dataset?.botTab==='automations').action();
  assert.equal(scrollBody.scrollLeft,0,'BC-02: tab switch resets panelBody.scrollLeft to 0');
  await pBody.descendants().find(n=>n.dataset?.botTab==='items').action();
  const closedChip=pBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Include closed');
@@ -5927,22 +5949,25 @@ async function botUxFinishRegressions(){
  await panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Not now').action();
  assert(f.calls.some(c=>c.action==='bots.offers.resolve'&&c.offer_id==='off-1'&&c.created===undefined),'Not now dismisses the offer');
 
- // MOB-1: truncated SOUL.md is read-only and cannot be saved.
- await panel.descendants().find(n=>n.dataset?.botTab==='docs').action();
- await f.flush();
- const soulArea=panel.querySelectorAll('textarea').find(n=>n.getAttribute('aria-label')==='Soul');
- assert.equal(soulArea.readOnly,true,'MOB-1: truncated SOUL.md is read-only');
- assert.equal(panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Save Soul').disabled,true,'MOB-1: Save Soul disabled when truncated');
- assert.equal(panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Save Memory').disabled,false,'untruncated MEMORY.md stays editable');
- // Settings: profile first, Delete Bot last. Soul & Memory moved to its own tab.
+ // MOB-1: truncated SOUL.md is read-only and cannot be saved (opened via Settings -> Soul & Memory sheet).
  await panel.descendants().find(n=>n.dataset?.botTab==='settings').action();
  await f.flush();
  const labels=panel.descendants().filter(n=>n.tagName==='STRONG'||n.tagName==='H2').map(n=>n.textContent);
  assert(labels.indexOf('Bot status')<labels.indexOf('Bot profile'),'Bot status toggle leads Settings hero card (Variant E)');
- assert(labels.indexOf('Automations & schedules')>labels.indexOf('MCP Tools & Composio'),'Automations & schedules live in Settings');
- assert(labels.indexOf('Delete Bot')>labels.indexOf('Automations & schedules'),'Delete Bot sits at the end of Settings');
- assert(!labels.includes('Soul & Memory'),'Settings no longer repeats Soul & Memory');
+ assert(!labels.includes('Automations & schedules'),'Automations & schedules moved to Automations tab');
+ assert(labels.includes('Soul & Memory'),'Settings links to Soul & Memory sheet');
+ assert(labels.indexOf('Delete Bot')>labels.indexOf('MCP Tools & Composio'),'Delete Bot sits at the end of Settings');
  assert.equal(labels.filter(l=>l==='Linked project').length,1,'Linked project row appears once');
+ await panel.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Soul & Memory').action();
+ const docsBody=f.ctx.el('div');
+ const docsAc=new AbortController();
+ f.sheets.at(-1)[3](docsBody,docsAc.signal);
+ await f.flush();
+ const soulArea=docsBody.querySelectorAll('textarea').find(n=>n.getAttribute('aria-label')==='Soul');
+ assert.equal(soulArea.readOnly,true,'MOB-1: truncated SOUL.md is read-only');
+ assert.equal(docsBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Save Soul').disabled,true,'MOB-1: Save Soul disabled when truncated');
+ assert.equal(docsBody.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='Save Memory').disabled,false,'untruncated MEMORY.md stays editable');
+ docsAc.abort();
  f.abort.abort();
  console.log('PASS bot UX finish regressions: MOB-1/2/3/4/7 needs-you answers, fallback choices, send anyway, offers, truncated docs, settings order');
 }
@@ -6014,32 +6039,63 @@ async function a2zPrDMobileBotRegressions(){
  projSheetAc.abort();
  await f.flush();
  assert(f.sheets.length>sheetsBeforeClose,'H-11: closing Linked project sheet re-opens Settings panel');
- // H-05 & H-10(a): readonly_too_large blocks Save Soul; Memory history/undo & Forget fact work
+ // H-05 & H-10(a): readonly_too_large blocks Save Soul; Memory history/undo & Forget fact work via Soul & Memory sheet & return cleanly
  const panel3=f.ctx.el('div');
- f.sheets.at(-1)[3](panel3,new AbortController().signal);
- await panel3.descendants().find(n=>n.dataset?.botTab==='docs').action();
+ const panel3Ac=new AbortController();
+ f.sheets.at(-1)[3](panel3,panel3Ac.signal);
  await f.flush();
- const soulArea=panel3.querySelectorAll('textarea').find(n=>['Soul','소울'].includes(n.getAttribute('aria-label')));
+ const soulOpenBtn=panel3.descendants().find(b=>b.tagName==='BUTTON'&&['Soul & Memory','소울 및 메모리'].includes(b.getAttribute('aria-label')));
+ assert(soulOpenBtn,'H-10(a): Soul & Memory trigger exists in Settings');
+ await soulOpenBtn.action();
+ panel3Ac.abort();
+ const docsBodyKo=f.ctx.el('div');
+ const docsAcKo=new AbortController();
+ f.sheets.at(-1)[3](docsBodyKo,docsAcKo.signal);
+ await f.flush();
+ const soulArea=docsBodyKo.querySelectorAll('textarea').find(n=>['Soul','소울'].includes(n.getAttribute('aria-label')));
  assert.equal(soulArea.readOnly,true,'H-05: readonly_too_large locks SOUL.md read-only');
- const histBtn=panel3.descendants().find(b=>b.tagName==='BUTTON'&&['Memory history','메모리 이력'].includes(b.getAttribute('aria-label')));
+ const histBtn=docsBodyKo.descendants().find(b=>b.tagName==='BUTTON'&&['Memory history','메모리 이력'].includes(b.getAttribute('aria-label')));
  assert(histBtn,'H-10(a): Memory history button exists');
  await histBtn.action();
+ docsAcKo.abort();
  const histBody=f.ctx.el('div');
- f.sheets.at(-1)[3](histBody,new AbortController().signal);
+ const histAc=new AbortController();
+ f.sheets.at(-1)[3](histBody,histAc.signal);
  await f.flush();
  const undoBtn=histBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='되돌리기');
  assert(undoBtn,'H-10(a): Undo button rendered for undoable memory entry');
  await undoBtn.action();
  assert(f.calls.some(c=>c.action==='bots.memory.undo'&&c.entry_id==='e1'),'H-10(a): Undo invokes bots.memory.undo');
- const forgetOpenBtn=panel3.descendants().find(b=>b.tagName==='BUTTON'&&['Forget fact','사실 잊기'].includes(b.getAttribute('aria-label')));
+ const sheetsBeforeHistClose=f.sheets.length;
+ histAc.abort();
+ await f.flush();
+ assert(f.sheets.length>sheetsBeforeHistClose&&f.sheets.at(-1)[0]==='소울 및 메모리','closing Memory history returns to Soul & Memory sheet');
+ const docsBodyKo2=f.ctx.el('div');
+ const docsAcKo2=new AbortController();
+ f.sheets.at(-1)[3](docsBodyKo2,docsAcKo2.signal);
+ await f.flush();
+ const forgetOpenBtn=docsBodyKo2.descendants().find(b=>b.tagName==='BUTTON'&&['Forget fact','사실 잊기'].includes(b.getAttribute('aria-label')));
  assert(forgetOpenBtn,'H-10(a): Forget fact button exists');
  await forgetOpenBtn.action();
+ docsAcKo2.abort();
  const forgetBody=f.ctx.el('div');
- f.sheets.at(-1)[3](forgetBody,new AbortController().signal);
+ const forgetAc=new AbortController();
+ f.sheets.at(-1)[3](forgetBody,forgetAc.signal);
  const forgetRowBtn=forgetBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='잊기');
  assert(forgetRowBtn,'H-10(a): Forget button rendered for memory fact');
  await forgetRowBtn.action();
  assert(f.calls.some(c=>c.action==='bots.memory.forget'&&c.fact==='사실 하나'),'H-10(a): Forget invokes bots.memory.forget');
+ const sheetsBeforeForgetClose=f.sheets.length;
+ forgetAc.abort();
+ await f.flush();
+ assert(f.sheets.length>sheetsBeforeForgetClose&&f.sheets.at(-1)[0]==='소울 및 메모리','closing Forget fact returns to Soul & Memory sheet');
+ const docsBodyKo3=f.ctx.el('div');
+ const docsAcKo3=new AbortController();
+ f.sheets.at(-1)[3](docsBodyKo3,docsAcKo3.signal);
+ const sheetsBeforeDocsClose=f.sheets.length;
+ docsAcKo3.abort();
+ await f.flush();
+ assert(f.sheets.length>sheetsBeforeDocsClose&&f.sheets.at(-1)[0]==='감사봇-한글','closing Soul & Memory returns to Settings panel');
  f.abort.abort();
 
  // H-09: Korean @mention chips show @이름 (not @bot) + Group Edit/Delete wired to bots.groups.{update,delete}
@@ -7235,23 +7291,31 @@ async function wave2bRegressions(){
   assert(itemsTab,'Items tab present');
   await itemsTab.action();await f.flush();
   assert(!panelHost.textContent.includes('Event Rules'),'Work tab does not mix in Event Rules (Variant E)');
+  const autoTab=panelTab('automations');
+  assert(autoTab,'Automations tab present');
+  await autoTab.action();await f.flush();await f.flush();
+  assert(panelHost.textContent.includes('One-shot'),'one-shot badge missing in Automations');
+  assert(panelHost.textContent.includes('Event Rules'),'Event Rules section missing in Automations');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ New schedule'),'Add schedule button missing in Automations');
+  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ Add rule'),'Add event rule button missing in Automations');
   const setTab=panelTab('settings');
   assert(setTab,'Settings tab present');
   await setTab.action();await f.flush();await f.flush();
-  assert(panelHost.textContent.includes('One-shot'),'one-shot badge missing in Settings');
-  assert(panelHost.textContent.includes('Event Rules'),'Event Rules section missing in Settings');
-  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ New schedule'),'Add schedule button missing in Settings');
-  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='+ Add rule'),'Add event rule button missing in Settings');
+  assert(!panelHost.textContent.includes('Event Rules'),'Settings tab omits duplicate Event Rules');
   assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='Configure'),'Connector Configure button missing');
   assert(panelHost.textContent.includes('MCP Tools & Composio'),'MCP Tools section missing');
   assert(panelHost.textContent.includes('New OAuth sign-ins are completed on Krill desktop.'),'honest OAuth note missing');
-  await panelTab('docs').action();await f.flush();await f.flush();
-  assert(panelHost.textContent.includes('memory/deploy.md'),'topic memory row missing');
-  const tidyBtn=panelHost.descendants().find(b=>b.tagName==='BUTTON'&&b.textContent==='Run tidy');
+  await panelHost.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Soul & Memory').action();
+  const docsHost=f.ctx.el('div');const docsAc=new AbortController();
+  f.sheets.at(-1)[3](docsHost,docsAc.signal);
+  await f.flush();await f.flush();
+  assert(docsHost.textContent.includes('memory/deploy.md'),'topic memory row missing');
+  const tidyBtn=docsHost.descendants().find(b=>b.tagName==='BUTTON'&&b.textContent==='Run tidy');
   assert(tidyBtn,'Run tidy button missing');
   await tidyBtn.action();await f.flush();
   assert(calls.some(c=>c.action==='bots.memory.tidy'),'bots.memory.tidy RPC not called');
-  assert(panelHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='Undo tidy'),'Undo tidy button missing');
+  assert(docsHost.descendants().some(b=>b.tagName==='BUTTON'&&b.textContent==='Undo tidy'),'Undo tidy button missing');
+  docsAc.abort();
   f.abort.abort();
  }
  console.log('PASS wave2bRegressions: outbox/boot-recovery/notifications/folders/schedules/events/connectors/MCP/topics/tidy');
@@ -8516,23 +8580,17 @@ async function botThumbNavigation(){
  const show=()=>{const host=f.ctx.el('div'),ac=new AbortController();host.close=()=>ac.abort();f.sheets.at(-1)[3](host,ac.signal);return host;};
  const tabs=root=>root.querySelectorAll('.bot-nav-btn'),current=root=>tabs(root).filter(b=>b.getAttribute('aria-current')==='page').map(b=>b.dataset.botTab);
 
- // One bar under the chat: chat, work with its badge, outputs and settings.
+ // One bar under the chat: chat, work with its badge, automations and settings.
  const bar=f.find('.bot-nav');
  assert.equal(f.find('.bot-workspace').children.at(-1),bar,'the bar is the last thing on the screen, below the composer');
- assert.deepEqual(tabs(f.root).map(b=>[b.dataset.botTab,b.querySelector('.tab-label').textContent]),[['chat','Chat'],['items','Work'],['docs','Outputs & docs'],['settings','Settings']]);
+ assert.deepEqual(tabs(f.root).map(b=>[b.dataset.botTab,b.querySelector('.tab-label').textContent]),[['chat','Chat'],['items','Work'],['automations','Automations'],['settings','Settings']]);
  assert.deepEqual(current(f.root),['chat']);
  const work=f.find('.bot-panel-btn'),badge=work.querySelector('.bot-nav-badge');
  assert.equal(badge.textContent,'1');assert(work.classList.contains('is-ask'));assert.equal(work.getAttribute('aria-label'),'Work 4, 1 need you');
  // The open sheet covers the screen, so it carries the same bar and switches in place.
- await tabs(f.root).find(b=>b.dataset.botTab==='docs').action();
+ await tabs(f.root).find(b=>b.dataset.botTab==='automations').action();
  const sheet=show(),opened=f.sheets.length;await f.flush();
- assert.deepEqual(current(sheet),['docs']);assert.deepEqual(current(f.root),['docs']);
- // Outputs of open and finished work, newest first, each target once; branches and worker ids are not outputs.
- assert(f.calls.some(c=>c.action==='bots.items'&&c.include_closed===true));
- assert.deepEqual(sheet.querySelectorAll('.bot-output').map(n=>n.querySelector('strong').textContent).sort(),['PR #412','chart.png','report.md']);
- emit(sheet.querySelectorAll('.bot-output').find(n=>n.textContent.includes('chart.png')),'click');await f.flush();
- assert.deepEqual(viewed,['/tmp/chart.png'],'an image output opens in the viewer');
- assert(sheet.querySelectorAll('textarea').some(n=>n.value==='# Kept'),'documents sit beside the outputs');
+ assert.deepEqual(current(sheet),['automations']);assert.deepEqual(current(f.root),['automations']);
  for(const id of ['settings','items'])await tabs(sheet).find(b=>b.dataset.botTab===id).action();
  assert.deepEqual(current(sheet),['items']);assert.equal(f.sheets.length,opened,'switching tabs never stacks a sheet');
  await tabs(sheet).find(b=>b.dataset.botTab==='chat').action();assert.equal(closed,1,'Chat closes the sheet');
@@ -8599,9 +8657,168 @@ async function botThumbNavigation(){
  assert(!f.find('.header-sub').textContent.includes('Decisions'),'zero Decisions count is omitted from header meta row');
  assert(f.find('.header-sub').textContent.includes('Running 3')&&f.find('.header-sub').textContent.includes('On hold 1'),'header meta row updates live counts');
  f.abort.abort();
- console.log('PASS bot thumb navigation: four tabs, mission strip filters, one-tap answers with rollback, item detail from the chat and outputs');
+ console.log('PASS bot thumb navigation: four tabs, mission strip filters, one-tap answers with rollback, item detail from the chat and automations tab');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0527BenchMobileScreensRegressions();await v0528PipitoGuardAndUnifiedPillRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();await botThumbNavigation();await botOrchestratorPhase2FixRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function botAutomationsTabRegressions(){
+ const mkBot=(extra={})=>({id:'b-auto',name:'Auto Bot',agent_id:'claude',paused:false,schedules:[{id:'s1',name:'Morning check',cron:'0 9 * * *',enabled:true,prompt:'check'},{id:'s2',name:'Night sync',cron:'0 22 * * *',enabled:true,prompt:'sync'}],...extra});
+ const mkFixture=(opts={})=>{
+  let schedules=opts.schedules??[];
+  let events=opts.events??[{id:'ev1',source:'github',event:'pr_opened',prompt:'Review PR',enabled:true}];
+  let topics=opts.topics??[{topic:'deploy',bytes:42}];
+  let tidyStatus=opts.tidyStatus??{last_run_ms:1700000000000,undoable:true,last_tidy_id:'t1'};
+  let memory='# Memory\n- alpha\n';
+  return fixture('bots',{
+   route:{botId:'b-auto',...(opts.route||{})},
+   state:{
+    snapshot:{
+     capabilities:{bots:true,bots_bundle:true,bots_workspace:true},
+     orchestration:{
+      runs:[{id:'run-1',coordinator_session_id:101,status:'active'}],
+      dispatches:[{id:'disp-1',run_id:'run-1',worker_name:'worker-a',agent:'claude',status:'active'}],
+     },
+    },
+    ui:{search:'',filter:'all',...(opts.ui||{})},
+   },
+   rpc:async(req)=>{
+    if(req.action==='bots.workspace')return {
+     bot:mkBot(),
+     items:[],
+     statuses:[],
+     suggestions:[],
+     offers:[],
+     requests:[],
+     sessions:[
+      {session_id:101,bot_id:'b-auto',live:true,kind:'home',state:'Ready'},
+      {session_id:102,bot_id:'b-auto',live:false,kind:'chat',title:'Old chat',state:'Exited'},
+     ],
+     upcoming:{look_around_last_ms:1700000000000,look_around_next_ms:1700003600000,schedules},
+     events,
+    };
+    if(req.action==='bots.upcoming')return {look_around_last_ms:1700000000000,look_around_next_ms:1700003600000,schedules};
+    if(req.action==='bots.list')return {bots:[mkBot()]};
+    if(req.action==='bots.soul.get')return {content:'# Soul'};
+    if(req.action==='bots.memory.get')return {content:memory};
+    if(req.action==='bots.memory.topics.list')return {topics};
+    if(req.action==='bots.memory.topics.get')return {topic:req.topic,content:'# Deploy notes'};
+    if(req.action==='bots.memory.topics.set'){topics=[...topics.filter(x=>x.topic!==req.topic),{topic:req.topic,bytes:req.content.length}];return {ok:true};}
+    if(req.action==='bots.memory.tidy.status')return {status:tidyStatus};
+    if(req.action==='bots.memory.tidy'){memory='# Memory\n- tidied\n';tidyStatus={last_run_ms:1700001000000,undoable:true,last_tidy_id:'t2'};return {summary:'Tidied 1 duplicate'};}
+    if(req.action==='bots.memory.tidy.undo'){memory='# Memory\n- alpha\n';tidyStatus={last_run_ms:1700000000000,undoable:false};return {content:memory};}
+    return {};
+   },
+  });
+ };
+ // 1. Automations tab badge: failed > 0 (is-ask + failed count + aria-label)
+ {
+  const f=mkFixture({schedules:[{id:'s1',running:true,last_error:'boom'},{id:'s2',last_refusal:'denied'}]});
+  await f.flush();
+  const autoTab=f.root.querySelectorAll('.bot-nav-btn').find(b=>b.dataset.botTab==='automations');
+  const badge=autoTab.querySelector('.tab-badge');
+  assert(autoTab.classList.contains('is-ask'),'failed schedules add is-ask class');
+  assert.equal(badge.hidden,false,'failed schedules show badge');
+  assert.equal(badge.textContent,'2','badge counts failed schedules over running');
+  assert.equal(autoTab.getAttribute('aria-label'),'Automations, 2 failed','aria-label reports failed count');
+  f.abort.abort();
+ }
+ // 2. Automations tab badge: running > 0 without failures (!is-ask + running count + aria-label)
+ {
+  const f=mkFixture({schedules:[{id:'s1',running:true},{id:'s2',running:false}]});
+  await f.flush();
+  const autoTab=f.root.querySelectorAll('.bot-nav-btn').find(b=>b.dataset.botTab==='automations');
+  const badge=autoTab.querySelector('.tab-badge');
+  assert(!autoTab.classList.contains('is-ask'),'running without failure has no is-ask');
+  assert.equal(badge.hidden,false,'running schedule shows badge');
+  assert.equal(badge.textContent,'1','badge shows running count');
+  assert.equal(autoTab.getAttribute('aria-label'),'Automations, 1 running','aria-label reports running count');
+  f.abort.abort();
+ }
+ // 3. Automations tab badge: hidden when 0 failed & 0 running
+ {
+  const f=mkFixture({schedules:[{id:'s1',running:false}]});
+  await f.flush();
+  const autoTab=f.root.querySelectorAll('.bot-nav-btn').find(b=>b.dataset.botTab==='automations');
+  assert(!autoTab.classList.contains('is-ask'),'idle schedules have no is-ask');
+  assert.equal(autoTab.querySelector('.tab-badge').hidden,true,'idle schedules hide badge');
+  assert.equal(autoTab.getAttribute('aria-label'),'Automations','idle aria-label is plain Automations');
+  f.abort.abort();
+ }
+ // 4. route.tab === 'automations' opens Automations tab directly with Look Around, schedules & event rules
+ {
+  const f=mkFixture({route:{tab:'automations'},schedules:[{id:'s1',running:false}]});
+  await f.flush();
+  assert(f.sheets.length>0,'route.tab=automations opens sheet immediately');
+  const host=f.ctx.el('div'),ac=new AbortController();
+  f.sheets.at(-1)[3](host,ac.signal);
+  await f.flush();
+  assert.equal(host.descendants().find(n=>n.dataset?.botTab==='automations').getAttribute('aria-current'),'page','automations tab is current');
+  assert(host.textContent.includes('Look Around')&&host.textContent.includes('Morning check')&&host.textContent.includes('pr_opened'),'Automations tab renders Look Around, schedules, and event rules');
+  ac.abort();f.abort.abort();
+ }
+ // 5. Legacy docs deep link falls back safely to settings tab
+ {
+  const f=mkFixture({ui:{botPendingTab:'docs'}});
+  await f.flush();
+  assert(f.sheets.length>0,'legacy botPendingTab=docs still opens panel sheet');
+  const host=f.ctx.el('div'),ac=new AbortController();
+  f.sheets.at(-1)[3](host,ac.signal);
+  await f.flush();
+  assert.equal(host.descendants().find(n=>n.dataset?.botTab==='settings').getAttribute('aria-current'),'page','legacy docs tab falls back to settings');
+  assert(!host.textContent.includes('Morning check')&&!host.textContent.includes('Look Around'),'settings tab omits automations');
+  ac.abort();f.abort.abort();
+ }
+ // 6. Soul & Memory sheet: topics create/edit + Memory Tidy run/undo + sub-sheet return
+ {
+  const f=mkFixture({ui:{botPendingTab:'settings'}});
+  await f.flush();
+  const host=f.ctx.el('div'),panelAc=new AbortController();
+  f.sheets.at(-1)[3](host,panelAc.signal);
+  await f.flush();
+  await host.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Soul & Memory').action();
+  panelAc.abort();
+  const docsBody=f.ctx.el('div'),docsAc=new AbortController();
+  f.sheets.at(-1)[3](docsBody,docsAc.signal);
+  await f.flush();
+  assert(docsBody.textContent.includes('memory/deploy.md'),'topics list renders inside Soul & Memory sheet');
+  await docsBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Run tidy').action();
+  await f.flush();
+  assert(f.calls.some(c=>c.action==='bots.memory.tidy'),'Run tidy calls bots.memory.tidy');
+  await docsBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='Undo tidy').action();
+  await f.flush();
+  assert(f.calls.some(c=>c.action==='bots.memory.tidy.undo'),'Undo tidy calls bots.memory.tidy.undo');
+  await docsBody.descendants().find(b=>b.tagName==='BUTTON'&&b.getAttribute('aria-label')==='+ New topic').action();
+  docsAc.abort();
+  const topicBody=f.ctx.el('div'),topicAc=new AbortController();
+  f.sheets.at(-1)[3](topicBody,topicAc.signal);
+  const slugIn=topicBody.querySelectorAll('input')[0];
+  const contentIn=topicBody.querySelectorAll('textarea')[0];
+  slugIn.value='ops-notes';contentIn.value='# Ops';
+  emit(topicBody.querySelector('form'),'submit');
+  await f.flush();
+  assert(f.calls.some(c=>c.action==='bots.memory.topics.set'&&c.topic==='ops-notes'&&c.content==='# Ops'),'New topic saves via bots.memory.topics.set');
+  topicAc.abort();
+  await f.flush();
+  assert.equal(f.sheets.at(-1)[0],'Soul & Memory','closing topic sheet returns to Soul & Memory sheet');
+  f.abort.abort();
+ }
+ // 7. Sessions list sheet (via More -> Switch chat) includes dormant archive and orchestration worker tree
+ {
+  const f=mkFixture();
+  await f.flush();
+  const moreBtn=f.find('.bot-more-btn');
+  assert(moreBtn,'moreBtn exists');
+  await moreBtn.action();
+  const switchItem=f.sheets.at(-1)[1].find(a=>a.label==='Switch chat');
+  assert(switchItem,'More menu offers Switch chat when archive/workers exist');
+  await switchItem.action();
+  const sBody=f.ctx.el('div'),sAc=new AbortController();
+  f.sheets.at(-1)[3](sBody,sAc.signal);
+  assert(sBody.textContent.includes('Past chat archive'),'sessions sheet keeps Past chat archive');
+  assert(sBody.descendants().some(n=>String(n.className||'').includes('bot-worker-tree-row')&&n.textContent.includes('worker-a')),'sessions sheet renders orchestration worker tree rows');
+  sAc.abort();f.abort.abort();
+ }
+ console.log('PASS botAutomationsTabRegressions: 4-tab bar, badge states, route.tab, legacy docs fallback, Soul & Memory sheet (topics/tidy/return), worker tree');
+}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0527BenchMobileScreensRegressions();await v0528PipitoGuardAndUnifiedPillRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();await botThumbNavigation();await botAutomationsTabRegressions();await botOrchestratorPhase2FixRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 async function v0525AuditAndUxFixesRegressions(){
  // 1) Part B #1 (P0): onBotItemUpdated persists via M.localDb without ReferenceError: saveWorkspaceToLocalDb is not defined
  {
@@ -10097,10 +10314,13 @@ async function variantEBotUiRegressions(){
  assert(waitCard.querySelectorAll('button').some(b=>b.getAttribute('aria-label')==='진행 재개'),'Variant E: expanded waiting row shows Resume work');
  await waitCard.querySelectorAll('button').find(b=>b.getAttribute('aria-label')==='진행 재개').action();await f.flush();
  assert(f.calls.some(c=>c.action==='bots.item.update'&&c.item_id==='e3'&&c.status==='working'),'Variant E: Resume work updates item to working');
- // 3. Settings tab: hero card switches/chips + automations moved here + Configure/Edit sheets keep Test/Delete
+ // 3. Automations tab holds automations; Settings tab holds hero card switches/chips + Configure sheet (no duplicate automations)
+ await panel.querySelectorAll('button').find(b=>b.dataset?.botTab==='automations').action();
+ await f.flush();
+ assert(panel.textContent.includes('자동화·예약')&&panel.textContent.includes('주변 탐색')&&panel.textContent.includes('이벤트 규칙'),'Automations tab hosts Look Around, schedules, and event rules');
  await panel.querySelectorAll('button').find(b=>b.dataset?.botTab==='settings').action();
  await f.flush();
- assert(panel.textContent.includes('자동화·예약')&&panel.textContent.includes('주변 탐색')&&panel.textContent.includes('이벤트 규칙'),'Variant E: automations live in Settings');
+ assert(!panel.textContent.includes('자동화·예약')&&!panel.textContent.includes('주변 탐색'),'Settings tab omits duplicate automations');
  const permManual=panel.querySelectorAll('button').find(b=>b.dataset?.permMode==='manual');
  assert(permManual,'Variant E: permission 1-tap chips present');
  await permManual.action();await f.flush();

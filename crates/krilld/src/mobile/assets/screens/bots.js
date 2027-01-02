@@ -4863,11 +4863,11 @@ headerCopy?.replaceChildren(headerCopyStack);
 const moreBtn = button(t("More actions"), () => openBotMoreSheet(), "icon-button bot-more-btn", "more");
 moreBtn.dataset.botMoreTrigger = "true";
 header.append(moreBtn);
-// One tap between chat, work, outputs and settings. The open sheet is modal, so it carries its own bar.
+// One tap between chat, work, automations and settings. The open sheet is modal, so it carries its own bar.
 const [mainNav, panelNav] = [openBotPanelSheet, openBotTab].map((open, inSheet) => {
 const bar = el("nav", undefined, "bot-nav"), tabs = {};
 bar.setAttribute("aria-label", t("Bot menu"));
-for (const [id, label, glyph] of [["chat", "Chat", "chat"], ["items", "Work", "listChecks"], ["docs", "Outputs & docs", "file"], ["settings", "Settings", "settings"]]) {
+for (const [id, label, glyph] of [["chat", "Chat", "chat"], ["items", "Work", "listChecks"], ["automations", "Automations", "zap"], ["settings", "Settings", "settings"]]) {
 const b = (tabs[id] = button(t(label), () => (id === "chat" ? ctx.closeSheet?.() : open(id)), "bot-nav-btn"));
 const wrap = el("span", undefined, "tab-icon-wrap");
 wrap.append(ctx.icon(glyph));
@@ -4878,11 +4878,15 @@ bar.append(b);
 const badge = el("span", "", "tab-badge bot-nav-badge");
 badge.setAttribute("aria-hidden", "true");
 tabs.items.children[0].append(badge);
+const autoBadge = el("span", "", "tab-badge bot-nav-badge");
+autoBadge.setAttribute("aria-hidden", "true");
+autoBadge.hidden = true;
+tabs.automations.children[0].append(autoBadge);
 if (!inSheet) {
 tabs.items.classList.add("bot-panel-btn");
 tabs.items.dataset.botPanelTrigger = "true";
 }
-return { bar, tabs, badge };
+return { bar, tabs, badge, autoBadge };
 });
 const offerStrip = el("div", undefined, "bot-offer-strip");
 // Orca 1.4.274 MobileSessionTabBar (single 44px bar, shown only when >=1 live session)
@@ -5010,11 +5014,10 @@ let pendingRouteSid = routeSessionId;
 let pendingScrollItemUid = routeItemUid;
 let triedClosedForRouteItem = false;
 const probedHosts = new Set();
-const pendingTab = ctx.state?.ui?.botPendingTab || (routeItemUid ? "work" : null);
+const pendingTab = ctx.state?.ui?.botPendingTab || (routeItemUid ? "work" : ctx.route?.tab || null);
 if (ctx.state?.ui) ctx.state.ui.botPendingTab = null;
 let panelOpen = false;
 let panelTab = "items";
-let outputItems = null;
 const sending = new Map();
 let answeredAt = 0;
 let archivedChatView = false;
@@ -5350,12 +5353,49 @@ draw();
 () => !ready() || memoryTruncated,
 );
 const saveMem = button(t("Save Memory"), saveMemAction, "secondary small");
+let docsSheetOpen = false;
+let docsSheetBody = null;
+let docsSheetScrollTop = 0;
+let docsChildOpen = false;
+let docsChildSeq = 0;
+let docsReturnTab = "settings";
+let docsReturnPanelScroll = 0;
+let lastDocsExtrasSig = null;
+const attachDocsReturn = (sheetSignal, opts) => {
+if (!sheetSignal?.addEventListener) return;
+const seq = ++docsChildSeq;
+docsChildOpen = true;
+const savedDocsTop = typeof opts?.docsScrollTop === "number" ? opts.docsScrollTop : docsSheetScrollTop;
+const rTab = opts?.returnTab ?? docsReturnTab;
+const rPanelTop = typeof opts?.returnPanelScroll === "number" ? opts.returnPanelScroll : docsReturnPanelScroll;
+sheetSignal.addEventListener(
+"abort",
+() => {
+if (seq === docsChildSeq) docsChildOpen = false;
+Promise.resolve().then(() => {
+if (ctx.signal.aborted || seq !== docsChildSeq || docsSheetOpen || docsChildOpen) return;
+const dlg = globalThis.document?.querySelector?.("dialog.sheet");
+if (dlg?.open) return;
+openSoulMemorySheet({ preserveScroll: true, scrollTop: savedDocsTop, returnTab: rTab, returnPanelScroll: rPanelTop });
+});
+},
+{ once: true },
+);
+};
+const captureDocsReturn = () => {
+if (!docsSheetOpen) return null;
+docsSheetScrollTop = docsSheetBody?.scrollTop || 0;
+return { docsScrollTop: docsSheetScrollTop, returnTab: docsReturnTab, returnPanelScroll: docsReturnPanelScroll };
+};
 const openMemoryHistorySheet = () => {
-const returnTab = panelOpen ? panelTab : null;
-snapshotPanelScroll();
+const fromDocs = captureDocsReturn();
+const returnTab = fromDocs ? null : (panelOpen ? panelTab : null);
+if (!fromDocs) snapshotPanelScroll();
 const restoreScroll = savedPanelScrollTop;
+if (fromDocs) docsChildOpen = true;
 ctx.sheet(t("Memory history"), [], "MEMORY.md", (body, sheetSignal) => {
-attachPanelReturn(sheetSignal, returnTab, () => true, restoreScroll);
+if (fromDocs) attachDocsReturn(sheetSignal, fromDocs);
+else attachPanelReturn(sheetSignal, returnTab, () => true, restoreScroll);
 const listBox = el("div", undefined, "inset-group bot-memory-history-list");
 const loadHistory = async () => {
 listBox.replaceChildren(el("p", t("Loading…"), "muted"));
@@ -5414,11 +5454,14 @@ loadHistory();
 });
 };
 const openForgetFactSheet = () => {
-const returnTab = panelOpen ? panelTab : null;
-snapshotPanelScroll();
+const fromDocs = captureDocsReturn();
+const returnTab = fromDocs ? null : (panelOpen ? panelTab : null);
+if (!fromDocs) snapshotPanelScroll();
 const restoreScroll = savedPanelScrollTop;
+if (fromDocs) docsChildOpen = true;
 ctx.sheet(t("Forget fact"), [], "MEMORY.md", (body, sheetSignal) => {
-attachPanelReturn(sheetSignal, returnTab, () => true, restoreScroll);
+if (fromDocs) attachDocsReturn(sheetSignal, fromDocs);
+else attachPanelReturn(sheetSignal, returnTab, () => true, restoreScroll);
 const listBox = el("div", undefined, "inset-group bot-memory-facts-list");
 const renderFacts = () => {
 const facts = String(memoryText || "")
@@ -5482,6 +5525,64 @@ customForm.addEventListener("submit", (e) => { e.preventDefault(); ctx.act(() =>
 customForm.append(customInput, customBtn);
 renderFacts();
 body.append(listBox, customForm);
+});
+};
+const extrasCard = el("div", undefined, "inset-group bot-memory-extras");
+const openTopicSheet = async (topicName) => {
+const fromDocs = captureDocsReturn();
+const returnTab = fromDocs ? null : (panelOpen ? panelTab : null);
+if (!fromDocs) snapshotPanelScroll();
+const restoreScroll = savedPanelScrollTop;
+let initial = "";
+if (topicName) {
+try {
+const r = await ctx.rpc({ action: "bots.memory.topics.get", bot_id: botId, topic: topicName });
+if (ctx.signal.aborted) return;
+initial = r?.content || "";
+} catch (err) {
+if (!ctx.signal.aborted) ctx.toast?.(safeMsg(err, t));
+return;
+}
+}
+if (ctx.signal.aborted) return;
+if (fromDocs) docsChildOpen = true;
+ctx.sheet(t(topicName ? "Edit topic" : "New topic"), [], topicName ? `memory/${topicName}.md` : "memory/<topic>.md", (body, sheetSignal) => {
+if (fromDocs) attachDocsReturn(sheetSignal, fromDocs);
+else attachPanelReturn(sheetSignal, returnTab, () => true, restoreScroll);
+const form = el("form", undefined, "bot-create-form");
+const slugIn = el("input");
+slugIn.type = "text";
+slugIn.required = true;
+slugIn.readOnly = Boolean(topicName);
+slugIn.placeholder = "deploy-notes";
+slugIn.value = topicName || "";
+slugIn.setAttribute("aria-label", t("Topic name"));
+const contentIn = el("textarea");
+contentIn.rows = 6;
+contentIn.value = initial;
+contentIn.setAttribute("aria-label", t("Topic content"));
+const saveBtn = button(t("Save"), () => {}, "primary");
+saveBtn.type = "submit";
+form.append(el("label", t("Topic name"), "sheet-field-label"), slugIn, el("label", t("Topic content"), "sheet-field-label"), contentIn, saveBtn);
+form.addEventListener("submit", (e) => {
+e.preventDefault();
+const nm = slugIn.value.trim();
+if (!nm) return;
+saveBtn.disabled = true;
+ctx.act(async () => {
+try {
+await ctx.rpc({ action: "bots.memory.topics.set", bot_id: botId, topic: nm, content: contentIn.value });
+const listRes = await ctx.rpc({ action: "bots.memory.topics.list", bot_id: botId }).catch(() => null);
+if (Array.isArray(listRes?.topics)) topics = listRes.topics;
+ctx.toast?.(t("Topic saved"));
+if (!sheetSignal?.aborted) ctx.closeSheet?.();
+if (docsSheetOpen) renderDocsSheet();
+} finally {
+saveBtn.disabled = false;
+}
+});
+});
+body.append(form);
 });
 };
 const memHistoryBtn = button(t("Memory history"), openMemoryHistorySheet, "ghost small");
@@ -6582,7 +6683,7 @@ async function loadDocs() {
 if (!ready() || soulLoading) return;
 soulLoading = true;
 docsError = null;
-if (panelOpen) renderBotPanel();
+if (docsSheetOpen) renderDocsSheet();
 try {
 const [sRes, mRes] = await Promise.all([
 ctx.rpc({ action: "bots.soul.get", bot_id: botId }),
@@ -6599,7 +6700,7 @@ memArea.value = memoryText;
 Promise.all([
 ctx.rpc({ action: "bots.memory.topics.list", bot_id: botId }).then((r) => { if (Array.isArray(r?.topics)) topics = r.topics; }).catch(() => {}),
 ctx.rpc({ action: "bots.memory.tidy.status", bot_id: botId }).then((r) => { if (r?.status) tidyStatus = r.status; }).catch(() => {}),
-]).then(() => { if (!ctx.signal.aborted && panelOpen) renderBotPanel(); });
+]).then(() => { if (!ctx.signal.aborted && docsSheetOpen) renderDocsSheet(); });
 memArea.readOnly = memoryTruncated;
 soulLoaded = true;
 docsError = null;
@@ -6879,17 +6980,6 @@ draw();
 }
 }
 }
-}
-// Finished work holds most outputs, and the open list leaves it out.
-async function loadOutputs() {
-if (!ready()) return;
-try {
-const res = await ctx.rpc(withWaitingCap(ctx, null, { action: "bots.items", bot_id: botId, include_closed: true, include_snoozed: true, limit: 50 }));
-outputItems = res?.items || [];
-} catch {
-outputItems ||= [];
-}
-if (panelOpen && !ctx.signal.aborted) renderBotPanel();
 }
 async function loadMoreItems() {
 if (moreBusy || !itemsCursor || !ready()) return;
@@ -7747,6 +7837,21 @@ ctx.sheet(lbl, actions, t(botSessionStatusLabel(sess, isLive)));
 function openSessionsListSheet() {
 const live = liveBotSessions();
 const dormant = dormantUserChats();
+const orch = ctx.state.snapshot?.orchestration;
+const runs = Array.isArray(orch?.runs) ? orch.runs : [];
+const dispatches = Array.isArray(orch?.dispatches) ? orch.dispatches : [];
+const appendWorkerRows = (container, sid) => {
+const runIds = new Set(runs.filter((r) => Number(r.coordinator_session_id) === sid).map((r) => r.id));
+if (!runIds.size) return;
+for (const d of dispatches.filter((d) => runIds.has(d.run_id))) {
+const wRow = el("div", undefined, "bots-row bot-worker-tree-row");
+wRow.style.paddingLeft = "28px";
+const wMain = el("div", undefined, "bots-row-main");
+wMain.append(el("span", d.worker_name || d.id), el("small", `${d.agent || "worker"} · ${d.status || ""}`, "muted"));
+wRow.append(ctx.dot(d.status === "active" ? "working" : "unknown"), wMain);
+container.append(wRow);
+}
+};
 const sheetTitle = t("Chats ({0})", live.length + dormant.length);
 ctx.sheet(sheetTitle, [], "", (body, sheetSignal) => {
 const grp = el("div", undefined, "sheet-group");
@@ -7802,6 +7907,7 @@ stopRow,
 stopBtn.disabled = !ready();
 row.append(mainBtn, stopBtn);
 grp.append(row);
+appendWorkerRows(grp, sid);
 });
 }
 body.append(grp);
@@ -7839,6 +7945,7 @@ mainBtn.append(chk);
 }
 row.append(mainBtn);
 dormGrp.append(row);
+appendWorkerRows(dormGrp, sid);
 });
 body.append(dormGrp);
 }
@@ -7900,7 +8007,13 @@ label: t("Home Chat"),
 action: () => { archivedChatView = false; return goHomeChat(); },
 });
 }
-if (live.length + dormant.length > 1 || onSecondary) {
+const orchForMore = ctx.state.snapshot?.orchestration;
+const runsForMore = Array.isArray(orchForMore?.runs) ? orchForMore.runs : [];
+const dispatchesForMore = Array.isArray(orchForMore?.dispatches) ? orchForMore.dispatches : [];
+const moreSids = new Set([...live, ...dormant].map((s) => Number(s.session_id)));
+const moreRunIds = new Set(runsForMore.filter((r) => moreSids.has(Number(r.coordinator_session_id))).map((r) => r.id));
+const hasOrchWorkers = moreRunIds.size > 0 && dispatchesForMore.some((d) => moreRunIds.has(d.run_id));
+if (live.length + dormant.length > 1 || onSecondary || hasOrchWorkers) {
 actions.push({
 label: t("Switch chat"),
 action: () => openSessionsListSheet(),
@@ -7988,87 +8101,19 @@ action: () => openBotPanelSheet("settings"),
 });
 ctx.sheet(bot?.name || botId, actions, headerSub.textContent || "");
 }
-function renderChatsNodes() {
-const nodes = [];
-const live = liveBotSessions();
-const dormant = dormantUserChats();
-const sec = el("section", undefined, "bots-section");
-const head = el("div", undefined, "home-section-heading");
-const headMain = el("span", undefined, "bot-panel-heading-main");
-headMain.append(el("h2", t("Past chat archive"), "section-title"), el("small", String(live.length + dormant.length), "muted"));
-head.append(headMain);
-sec.append(head);
-const grp = el("div", undefined, "inset-group");
-const allRows = [...live.map((s, idx) => ({ s, live: true, idx })), ...dormant.map((s, idx) => ({ s, live: false, idx }))];
-if (!allRows.length) {
-grp.append(el("p", t("No active chats"), "empty"));
-} else {
-const orch = ctx.state.snapshot?.orchestration;
-const runs = Array.isArray(orch?.runs) ? orch.runs : [];
-const dispatches = Array.isArray(orch?.dispatches) ? orch.dispatches : [];
-for (const { s, live: isLive, idx } of allRows) {
-const sid = Number(s.session_id);
-const lbl = sessionTabLabel(s, idx, isLive ? live : botSessions);
-const isHome = isHomeBotSession(s);
-const row = button(
-"",
-() => {
-archivedChatView = !isHome;
-setActiveSession(sid);
-ctx.closeSheet?.();
-draw();
-},
-`bots-row bot-chat-tree-row${Number(activeSessionId) === sid ? " active" : ""}`,
-);
-row.dataset.sessionTabId = String(sid);
-const main = el("div", undefined, "bots-row-main");
-main.append(el("strong", lbl), el("small", t(botSessionStatusLabel(s, isLive)), "muted"));
-row.append(ctx.dot(!isLive ? "unknown" : s.working ? "working" : "connected"), main);
-grp.append(row);
-const runIds = new Set(runs.filter((r) => Number(r.coordinator_session_id) === sid).map((r) => r.id));
-if (runIds.size) {
-for (const d of dispatches.filter((d) => runIds.has(d.run_id))) {
-const wRow = el("div", undefined, "bots-row bot-worker-tree-row");
-wRow.style.paddingLeft = "28px";
-const wMain = el("div", undefined, "bots-row-main");
-wMain.append(el("span", d.worker_name || d.id), el("small", `${d.agent || "worker"} · ${d.status || ""}`, "muted"));
-wRow.append(ctx.dot(d.status === "active" ? "working" : "unknown"), wMain);
-grp.append(wRow);
-}
-}
-}
-}
-sec.append(grp);
-nodes.push(sec);
-return nodes;
-}
 function panelDataSig(tab) {
-if (tab === "docs") {
-const live = liveBotSessions();
-const dormant = dormantUserChats();
-const orch = ctx.state.snapshot?.orchestration;
+if (tab === "automations") {
 return JSON.stringify([
-"docs",
+"automations",
 ready(),
-outputItems === null,
-outputSources().map((it) => [it.uid, it.title, it.links]),
-soulLoaded,
-soulLoading,
-docsError || "",
-allowMemoryDelete,
-soulTruncated,
-memoryTruncated,
-saveSoulAction.isBusy(),
-saveMemAction.isBusy(),
-topics,
-tidyStatus,
-tidyBusy,
+failure || "",
 Boolean(bot?.paused),
-activeSessionId,
-live.map((s) => [s.session_id, s.working, s.state, s.title, s.last_activity_at_ms]),
-dormant.map((s) => [s.session_id, s.state, s.title, s.last_activity_at_ms]),
-(orch?.runs || []).map((r) => [r.id, r.coordinator_session_id, r.status]),
-(orch?.dispatches || []).map((d) => [d.id, d.run_id, d.worker_name, d.status]),
+bot?.schedules || [],
+upcoming,
+events,
+lookAroundBusy,
+[...busyAutomations],
+[...busyEventRules],
 ]);
 }
 if (tab === "settings") {
@@ -8089,7 +8134,6 @@ bot.effort,
 bot.workspace,
 bot.connectors,
 bot.mcp_tools,
-bot.schedules || [],
 ]
 : null,
 getBotModelCatalogEntry(canonicalBotAgent(bot?.agent_id || ""))?.items?.length || 0,
@@ -8098,18 +8142,17 @@ statuses,
 toolsLoaded,
 toolsLoading,
 toolsData,
-upcoming,
-events,
-lookAroundBusy,
 requests.filter((r) => r.status === "pending").map((r) => [r.token, r.status, r.sender_name]),
 pauseBusy,
 permissionBusy,
 modelChipBusy,
 connectorsReloadBusy,
+soulLoaded,
+soulLoading,
+topics.length,
+tidyStatus?.last_run_ms || 0,
 [...busyConnectors],
 [...busyMcpTools],
-[...busyAutomations],
-[...busyEventRules],
 ]);
 }
 return JSON.stringify([
@@ -8786,8 +8829,8 @@ lastPanelSig = nextSig;
 const paneNodes =
 panelTab === "items"
 ? renderWorkNodes()
-: panelTab === "docs"
-? renderDocsNodes()
+: panelTab === "automations"
+? renderAutomationsTabNodes()
 : renderSettingsNodes();
 sync(panelBody, paneNodes);
 focusPendingRouteItem();
@@ -8813,7 +8856,16 @@ const running = liveItems("working").length;
 const count = needs || running;
 const total = needs + running + liveItems("waiting").length;
 const label = needs ? t("Work {0}, {1} need you", total, needs) : total ? t("Work {0}", total) : t("Work");
-for (const { tabs, badge } of [mainNav, panelNav]) {
+const scheds = Array.isArray(upcoming?.schedules) ? upcoming.schedules : [];
+const autoFailed = scheds.filter((s) => s && (s.last_refusal || s.last_error)).length;
+const autoRunning = scheds.filter((s) => s && s.running).length;
+const autoCount = autoFailed || autoRunning;
+const autoLabel = autoFailed
+? t("Automations, {0} failed", autoFailed)
+: autoRunning
+? t("Automations, {0} running", autoRunning)
+: t("Automations");
+for (const { tabs, badge, autoBadge } of [mainNav, panelNav]) {
 for (const [id, b] of Object.entries(tabs)) {
 b.setAttribute("aria-current", id === (panelOpen ? panelTab : "chat") ? "page" : "false");
 b.disabled = loaded && !bot;
@@ -8822,6 +8874,10 @@ tabs.items.setAttribute("aria-label", label);
 tabs.items.classList.toggle("is-ask", needs > 0);
 badge.hidden = !count;
 badge.textContent = count > 99 ? "99+" : String(count);
+tabs.automations.setAttribute("aria-label", autoLabel);
+tabs.automations.classList.toggle("is-ask", autoFailed > 0);
+autoBadge.hidden = !autoCount;
+autoBadge.textContent = autoCount > 99 ? "99+" : String(autoCount);
 }
 }
 function enterTab(id) {
@@ -8832,10 +8888,6 @@ if (!userCollapsedExpanded && !expandedItemUid) {
 const topAsk = items.find((it) => it.status === "needs_you");
 if (topAsk) expandedItemUid = topAsk.uid;
 }
-}
-if (id === "docs") {
-loadOutputs();
-if (!soulLoaded && !soulLoading) loadDocs();
 }
 }
 function openBotTab(id) {
@@ -8851,8 +8903,8 @@ itemStatusFilter = opts.filter || "all";
 userCollapsedExpanded = false;
 expandedItemUid = opts.expandUid || null;
 }
-const mappedTab = initialTab === "automations" ? "settings" : initialTab;
-enterTab(["docs", "settings"].includes(mappedTab) ? mappedTab : "items");
+const mappedTab = initialTab === "docs" ? "settings" : initialTab;
+enterTab(["automations", "settings"].includes(mappedTab) ? mappedTab : "items");
 const savedTop = opts.preserveScroll
 ? (typeof opts.scrollTop === "number" ? opts.scrollTop : savedPanelScrollTop || panelBody.scrollTop || 0)
 : 0;
@@ -9802,6 +9854,20 @@ const projBtn = button(t("Project"), openEditProjectSheet, "secondary small");
 projBtn.disabled = !ready();
 projRow.append(projMain, projBtn);
 metaGroup.append(projRow);
+const docsRow = el("div", undefined, "bots-row");
+const docsMain = el("div", undefined, "bots-row-main");
+const docsSub = soulLoaded
+? [
+topics.length ? `${t("Topics")} ${topics.length}` : "",
+tidyStatus?.last_run_ms ? `${t("Last tidy")}: ${formatTimestamp(tidyStatus.last_run_ms, t)}` : "",
+].filter(Boolean).join(" · ") || t("SOUL.md, MEMORY.md, topics & tidy")
+: t("SOUL.md, MEMORY.md, topics & tidy");
+docsMain.append(el("strong", t("Soul & Memory")), el("small", docsSub, "muted"));
+const docsBtn = button(t("Open"), () => openSoulMemorySheet(), "secondary small");
+docsBtn.setAttribute("aria-label", t("Soul & Memory"));
+docsBtn.disabled = !ready() && !soulLoaded;
+docsRow.append(docsMain, docsBtn);
+metaGroup.append(docsRow);
 cfgSec.append(metaGroup);
 nodes.push(cfgSec);
 }
@@ -10150,7 +10216,6 @@ mcpGroup.append(cRow);
 mcpGroup.append(el("p", t("New OAuth sign-ins are completed on Krill desktop."), "muted bot-oauth-note"));
 mcpSec.append(mcpGroup);
 nodes.push(mcpSec);
-nodes.push(...renderAutomationsNodes());
 nodes.push(accessCtrl.update({ requests, bots: bot ? [bot] : [], ready, reload: () => load(true), multiHost: false }));
 if (bot) {
 const delRow = el("div", undefined, "bots-row");
@@ -10170,23 +10235,15 @@ nodes.push(dangerSec);
 }
 return nodes;
 }
-const outputSources = () => {
-const open = new Set(items.map((it) => it.uid));
-const last = (it) => Number(it.closed_at_ms || it.last_activity_at_ms || it.updated_at_ms || 0);
-return [...items, ...(outputItems || []).filter((it) => !open.has(it.uid))].filter((it) => it.links?.length).sort((a, b) => last(b) - last(a));
-};
-function renderDocsNodes() {
+function renderAutomationsTabNodes() {
 const nodes = [];
 if (!ready()) nodes.push(el("p", t("Reconnect to manage bots."), "muted bots-offline-hint"));
-const cards = new Map();
-for (const it of outputSources()) for (const link of [...it.links].reverse()) {
-const raw = Object.values(link || {})[0];
-const card = !cards.has(raw) && cards.size < 40 && outputCard(ctx, t, link, itemLabel(it), openItemImage(it));
-if (card) cards.set(raw, card);
+if (failure) nodes.push(el("p", failure, "account-error"));
+nodes.push(...renderAutomationsNodes());
+return nodes;
 }
-const outSec = el("section", undefined, "bots-section bot-outputs");
-outSec.append(el("h2", t("Outputs"), "section-title"), ...(cards.size ? cards.values() : [el("p", t(outputItems ? "No outputs yet." : "Loading…"), `empty${outputItems ? "" : " bot-late"}`)]));
-nodes.push(outSec);
+function renderDocsSheet() {
+if (!docsSheetOpen || !docsSheetBody) return;
 // Persistent Soul & Memory (keeps textarea identity, focus, cursor, and draft across draw, M-12)
 const docsBtnLabel = t(soulLoaded ? "Reload" : "Load");
 if (loadDocsBtn.textContent !== docsBtnLabel) loadDocsBtn.textContent = docsBtnLabel;
@@ -10215,64 +10272,17 @@ saveMem.disabled = !ready() || memoryTruncated || saveMemAction.isBusy();
 memHistoryBtn.disabled = !ready();
 memForgetBtn.disabled = !ready() || memoryTruncated;
 docNodes.push(docCard);
-const openTopicSheet = async (topicName) => {
-let initial = "";
-if (topicName) {
-try {
-const r = await ctx.rpc({ action: "bots.memory.topics.get", bot_id: botId, topic: topicName });
-if (ctx.signal.aborted) return;
-initial = r?.content || "";
-} catch (err) {
-if (!ctx.signal.aborted) ctx.toast?.(safeMsg(err, t));
-return;
-}
-}
-if (ctx.signal.aborted) return;
-ctx.sheet(t(topicName ? "Edit topic" : "New topic"), [], topicName ? `memory/${topicName}.md` : "memory/<topic>.md", (body, sheetSignal) => {
-const form = el("form", undefined, "bot-create-form");
-const slugIn = el("input");
-slugIn.type = "text";
-slugIn.required = true;
-slugIn.readOnly = Boolean(topicName);
-slugIn.placeholder = "deploy-notes";
-slugIn.value = topicName || "";
-slugIn.setAttribute("aria-label", t("Topic name"));
-const contentIn = el("textarea");
-contentIn.rows = 6;
-contentIn.value = initial;
-contentIn.setAttribute("aria-label", t("Topic content"));
-const saveBtn = button(t("Save"), () => {}, "primary");
-saveBtn.type = "submit";
-form.append(el("label", t("Topic name"), "sheet-field-label"), slugIn, el("label", t("Topic content"), "sheet-field-label"), contentIn, saveBtn);
-form.addEventListener("submit", (e) => {
-e.preventDefault();
-const nm = slugIn.value.trim();
-if (!nm) return;
-saveBtn.disabled = true;
-ctx.act(async () => {
-try {
-await ctx.rpc({ action: "bots.memory.topics.set", bot_id: botId, topic: nm, content: contentIn.value });
-const listRes = await ctx.rpc({ action: "bots.memory.topics.list", bot_id: botId }).catch(() => null);
-if (Array.isArray(listRes?.topics)) topics = listRes.topics;
-ctx.toast?.(t("Topic saved"));
-if (!sheetSignal?.aborted) ctx.closeSheet?.();
-if (panelOpen) renderBotPanel();
-} finally {
-saveBtn.disabled = false;
-}
-});
-});
-body.append(form);
-});
-};
-const extrasCard = el("div", undefined, "inset-group bot-memory-extras");
+const extrasSig = JSON.stringify([ready(), topics, tidyStatus, tidyBusy]);
+if (extrasSig !== lastDocsExtrasSig) {
+lastDocsExtrasSig = extrasSig;
+const nextExtras = [];
 const topicHead = el("div", undefined, "home-section-heading");
 const addTopicBtn = button(`+ ${t("New topic")}`, () => openTopicSheet(null), "filter-chip");
 addTopicBtn.disabled = !ready();
 topicHead.append(el("strong", t("Topics")), addTopicBtn);
-extrasCard.append(topicHead);
+nextExtras.push(topicHead);
 if (!topics.length) {
-extrasCard.append(el("small", t("No topic memory files yet."), "muted"));
+nextExtras.push(el("small", t("No topic memory files yet."), "muted"));
 } else {
 for (const tp of topics) {
 const tRow = el("div", undefined, "bots-row");
@@ -10281,7 +10291,7 @@ tMain.append(el("strong", `memory/${tp.topic}.md`), el("small", `${tp.bytes || 0
 const tEdit = button(t("Edit"), () => openTopicSheet(tp.topic), "secondary small");
 tEdit.disabled = !ready();
 tRow.append(tMain, tEdit);
-extrasCard.append(tRow);
+nextExtras.push(tRow);
 }
 }
 const tidyRow = el("div", undefined, "bots-row bot-tidy-row");
@@ -10304,7 +10314,7 @@ if (typeof mRes?.content === "string") { memoryText = mRes.content; memArea.valu
 ctx.toast?.(res?.summary || t("Memory tidied"));
 } finally {
 tidyBusy = false;
-if (!ctx.signal.aborted && panelOpen) renderBotPanel();
+if (!ctx.signal.aborted && docsSheetOpen) renderDocsSheet();
 }
 }, "secondary small");
 runTidyBtn.disabled = !ready() || tidyBusy;
@@ -10316,19 +10326,51 @@ if (typeof res?.content === "string") { memoryText = res.content; memArea.value 
 const stRes = await ctx.rpc({ action: "bots.memory.tidy.status", bot_id: botId }).catch(() => null);
 if (stRes?.status) tidyStatus = stRes.status;
 ctx.toast?.(t("Memory restored"));
-if (panelOpen) renderBotPanel();
+if (docsSheetOpen) renderDocsSheet();
 }, "ghost small");
 undoTidyBtn.disabled = !ready() || tidyBusy;
 tidyActs.append(undoTidyBtn);
 }
 tidyRow.append(tidyMain, tidyActs);
-extrasCard.append(tidyRow);
+nextExtras.push(tidyRow);
+extrasCard.replaceChildren(...nextExtras);
+}
 docNodes.push(extrasCard);
 }
 sync(docSec, docNodes);
-nodes.push(docSec);
-nodes.push(...renderChatsNodes());
-return nodes;
+sync(docsSheetBody, [docSec]);
+}
+function openSoulMemorySheet(opts = {}) {
+const returnTab = opts.returnTab !== undefined ? opts.returnTab : (panelOpen ? panelTab : "settings");
+if (!opts.preserveScroll) snapshotPanelScroll();
+const restorePanelScroll = typeof opts.returnPanelScroll === "number" ? opts.returnPanelScroll : savedPanelScrollTop;
+const restoreDocsScroll = opts.preserveScroll
+? (typeof opts.scrollTop === "number" ? opts.scrollTop : docsSheetScrollTop)
+: 0;
+docsReturnTab = returnTab;
+docsReturnPanelScroll = restorePanelScroll;
+docsSheetScrollTop = restoreDocsScroll;
+docsChildOpen = false;
+ctx.sheet(t("Soul & Memory"), [], "SOUL.md · MEMORY.md", (body, sheetSignal) => {
+docsSheetOpen = true;
+docsSheetBody = body;
+attachPanelReturn(sheetSignal, returnTab, () => !docsChildOpen, restorePanelScroll);
+renderDocsSheet();
+body.scrollTop = restoreDocsScroll;
+body.scrollLeft = 0;
+if (!soulLoaded && !soulLoading && ready()) loadDocs();
+sheetSignal?.addEventListener?.(
+"abort",
+() => {
+if (docsSheetBody === body) {
+docsSheetScrollTop = body.scrollTop || 0;
+docsSheetOpen = false;
+docsSheetBody = null;
+}
+},
+{ once: true },
+);
+}, { closeLabel: t("Close") });
 }
 function draw(syncChat = false) {
 if (ctx.signal.aborted) return;
@@ -10501,6 +10543,7 @@ sync(screen, screenNodes);
 ensureChatMounted(syncChat);
 M.syncBodyFlags?.();
 if (panelOpen) renderBotPanel();
+if (docsSheetOpen) renderDocsSheet();
 }
 const detailSnapSig = () => {
 const known = new Set(botSessions.map((bs) => Number(bs.session_id)).filter((n) => Number.isSafeInteger(n) && n > 0));
@@ -10520,7 +10563,7 @@ hydrateDetailFromCache();
 if (ready()) loading = true;
 draw();
 load();
-if (["work", "automations", "settings"].includes(pendingTab)) {
+if (["work", "automations", "settings", "docs"].includes(pendingTab)) {
 Promise.resolve().then(() => {
 if (!ctx.signal.aborted && !panelOpen) openBotPanelSheet(pendingTab);
 });
@@ -10547,6 +10590,9 @@ cleanup() {
 clearTimeout(detailSnapRefreshTimer);
 detailSnapRefreshTimer = null;
 panelOpen = false;
+docsSheetOpen = false;
+docsSheetBody = null;
+docsChildOpen = false;
 resetWorkroom(null);
 cardMap.clear();
 unmountChat();
