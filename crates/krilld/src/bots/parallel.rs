@@ -47,17 +47,17 @@ const DENY: &str = "Deny";
 pub(super) const STOPPED: &str = "Stopped by the owner";
 
 /// A message that gets a session of its own.
-struct NewWork<'a> {
-    message: &'a str,
-    title: &'a str,
-    brief: &'a str,
-    writes: bool,
+pub(super) struct NewWork<'a> {
+    pub(super) message: &'a str,
+    pub(super) title: &'a str,
+    pub(super) brief: &'a str,
+    pub(super) writes: bool,
 }
 
 impl BotsManager {
     // ---------- lanes ----------
 
-    fn lane_of(&self, bot_id: &BotId, item_uid: &str) -> Option<SessionId> {
+    pub(super) fn lane_of(&self, bot_id: &BotId, item_uid: &str) -> Option<SessionId> {
         self.runtime
             .parallel_lanes(bot_id)
             .into_iter()
@@ -77,7 +77,7 @@ impl BotsManager {
 
     /// Gives `work` its own chat on whatever agent and folder Home runs on right now, and queues its
     /// message there. It works on `item`, or on a new one.
-    fn open_lane(
+    pub(super) fn open_lane(
         &self,
         registry: &Registry,
         bot: &BotConfig,

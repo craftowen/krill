@@ -242,6 +242,7 @@ impl BotsManager {
             &combined,
             0,
             ts,
+            Some(delegation_id),
             Some(&mut on_bound),
             Some(&mut on_rollback),
         )?;
@@ -306,6 +307,25 @@ impl BotsManager {
             item_number,
             true,
         )
+    }
+
+    pub(crate) fn complete_delegation(
+        &self,
+        registry: &Registry,
+        delegation_id: &str,
+        summary: &str,
+    ) {
+        let msg = clamp_utf8(summary.trim(), DELEGATION_SUMMARY_MAX_BYTES);
+        let result_summary = (!msg.is_empty()).then_some(msg);
+        if let Ok(Some(completed)) = self.delegations.claim_terminal(
+            delegation_id,
+            BotDelegationStatus::Completed,
+            result_summary,
+            None,
+            now_ms(),
+        ) {
+            self.emit_delegation_callback(registry, &completed);
+        }
     }
 
     pub(crate) fn fail_delegation(&self, registry: &Registry, delegation_id: &str, error: &str) {
@@ -565,6 +585,33 @@ impl BotsManager {
         self.append_delegation_row(delegation, event, detail);
         registry.notify_orch();
 
+        if delegation.from_bot_id.is_none() || delegation.status == BotDelegationStatus::Running {
+            return;
+        }
+        // Dispatch sender wakeup/delivery on a dedicated background thread so a target bot's
+        // stdout reader thread never blocks on the sender's `home_launch_lock` or process spawn.
+        let delegation_owned = delegation.clone();
+        self.in_background("krill-delegation-cb", move |mgr, reg| {
+            mgr.deliver_delegation_callback_sync(reg, &delegation_owned);
+        });
+    }
+
+    /// Synchronously delivers a terminal/`NeedsYou` delegation callback message back to the
+    /// originating bot session (falling back to the sender's Home). Called off-thread by
+    /// [`Self::emit_delegation_callback`] on `"krill-delegation-cb"`, and directly callable from
+    /// deterministic unit tests.
+    pub(crate) fn deliver_delegation_callback_sync(
+        &self,
+        registry: &Registry,
+        delegation: &BotDelegation,
+    ) {
+        let detail = match delegation.status {
+            BotDelegationStatus::Completed => delegation.result_summary.as_deref(),
+            BotDelegationStatus::NeedsYou
+            | BotDelegationStatus::Failed
+            | BotDelegationStatus::Canceled => delegation.error.as_deref(),
+            BotDelegationStatus::Running => return,
+        };
         let Some(ref from_bot_id) = delegation.from_bot_id else {
             return;
         };
@@ -2324,5 +2371,254 @@ while True:
         assert!(handler.can_orchestrate_bots(&b_true.id, Some(private_sid)));
         assert!(!handler.can_orchestrate_bots(&b_true.id, None));
         assert!(!handler.can_orchestrate_bots(&b_true.id, Some(group_sid)));
+    }
+
+    #[test]
+    fn restart_bot_session_cancels_running_and_needs_you_delegations() {
+        let fx = Fixture::with_fake("orch-restart-cancel", FAKE_CLAUDE_ORCH);
+        let orch = make_bot(&fx, "Chief", true);
+        let worker = make_bot(&fx, "Worker", false);
+        let orch_sid = start_home(&fx, &orch);
+        let worker_sid = start_home(&fx, &worker);
+
+        for (id, status) in [
+            ("dlg-restart-run", BotDelegationStatus::Running),
+            ("dlg-restart-needs", BotDelegationStatus::NeedsYou),
+        ] {
+            fx.mgr()
+                .delegations
+                .insert(BotDelegation {
+                    delegation_id: id.to_owned(),
+                    from_bot_id: Some(orch.id.clone()),
+                    from_session_id: Some(orch_sid),
+                    to_bot_id: worker.id.clone(),
+                    target_session_id: Some(worker_sid),
+                    target_item_uid: None,
+                    target_item_number: None,
+                    title: None,
+                    prompt: id.to_owned(),
+                    depth: 1,
+                    chain: vec![orch.id.clone()],
+                    status,
+                    result_summary: None,
+                    error: None,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    completed_at_ms: None,
+                })
+                .unwrap();
+        }
+
+        let resp = fx.mgr().handle_rpc(
+            &fx.reg,
+            BotRpcRequest::RestartBotSession {
+                bot_id: worker.id.clone(),
+                session_id: Some(worker_sid),
+            },
+        );
+        assert!(
+            matches!(resp, BotRpcResponse::SessionStarted { .. }),
+            "expected SessionStarted, got {resp:?}"
+        );
+
+        let snap = fx.mgr().journal.poll_items(orch_sid, 0).unwrap().unwrap();
+        for id in ["dlg-restart-run", "dlg-restart-needs"] {
+            let dlg = fx.mgr().delegations.get(id).unwrap().unwrap();
+            assert_eq!(dlg.status, BotDelegationStatus::Canceled);
+            assert_eq!(dlg.error.as_deref(), Some("bot session restarted"));
+            assert!(
+                snap.items.iter().any(|r| {
+                    r.tool_name == format!("{CHAT_DELEGATION_ROW_PREFIX}canceled")
+                        && r.tool_id == id
+                }),
+                "missing canceled row for {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn follow_route_stop_with_delegation_completes_instead_of_dropping() {
+        use crate::bots::parallel::NewWork;
+        use crate::bots::router::TurnRoute;
+        use krill_proto::bots::BotItemStatus;
+
+        let fx = Fixture::with_fake("orch-route-stop-dlg", FAKE_CLAUDE_ORCH);
+        let orch = make_bot(&fx, "Chief", true);
+        let worker = make_bot(&fx, "Worker", false);
+        let orch_sid = start_home(&fx, &orch);
+        let worker_home = start_home(&fx, &worker);
+        let home_rec = fx.mgr().journal.get_session(worker_home).unwrap().unwrap();
+
+        let item = fx
+            .mgr()
+            .open_lane(
+                &fx.reg,
+                &worker,
+                &home_rec,
+                None,
+                &NewWork {
+                    message: "HOLD_LANE long work",
+                    title: "Long lane",
+                    brief: "HOLD_LANE long work",
+                    writes: false,
+                },
+            )
+            .unwrap();
+        let lane_sid = fx.mgr().lane_of(&worker.id, &item.uid).unwrap();
+        // Mark the lane busy so `stop && self.has_work(lane_sid)` triggers.
+        let _claim = fx.mgr().claim_turn(lane_sid, "HOLD_LANE");
+        assert!(fx.mgr().has_work(lane_sid));
+
+        // Prior delegation targeting the existing lane item should be canceled by `stop_lane`.
+        fx.mgr()
+            .delegations
+            .insert(BotDelegation {
+                delegation_id: "dlg-prior-lane".to_owned(),
+                from_bot_id: Some(orch.id.clone()),
+                from_session_id: Some(orch_sid),
+                to_bot_id: worker.id.clone(),
+                target_session_id: Some(lane_sid),
+                target_item_uid: Some(item.uid.clone()),
+                target_item_number: u32::try_from(item.number).ok(),
+                title: None,
+                prompt: "long work".to_owned(),
+                depth: 1,
+                chain: vec![orch.id.clone()],
+                status: BotDelegationStatus::Running,
+                result_summary: None,
+                error: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                completed_at_ms: None,
+            })
+            .unwrap();
+
+        // New delegation ordering a plain stop on the running lane item.
+        fx.mgr()
+            .delegations
+            .insert(BotDelegation {
+                delegation_id: "dlg-stop-order".to_owned(),
+                from_bot_id: Some(orch.id.clone()),
+                from_session_id: Some(orch_sid),
+                to_bot_id: worker.id.clone(),
+                target_session_id: None,
+                target_item_uid: None,
+                target_item_number: None,
+                title: None,
+                prompt: format!("stop #{}", item.number),
+                depth: 1,
+                chain: vec![orch.id.clone()],
+                status: BotDelegationStatus::Running,
+                result_summary: None,
+                error: None,
+                created_at_ms: 110,
+                updated_at_ms: 110,
+                completed_at_ms: None,
+            })
+            .unwrap();
+
+        let placed = fx.mgr().follow_route_with_context(
+            &fx.reg,
+            &worker,
+            &home_rec,
+            &format!("stop #{}", item.number),
+            None,
+            TurnRoute::SteerActive {
+                item_id: Some(item.uid.clone()),
+                stop: true,
+            },
+            PromptOrigin::NonOwner,
+            Some("dlg-stop-order"),
+        );
+        assert!(placed.is_some());
+        let placed = placed.unwrap();
+        assert_eq!(placed.session_id, lane_sid);
+        assert_eq!(placed.item_uid.as_deref(), Some(item.uid.as_str()));
+
+        let lane_item = fx.mgr().items.get_item(&item.uid).unwrap().unwrap();
+        assert_eq!(lane_item.status, BotItemStatus::Canceled);
+
+        let prior = fx.mgr().delegations.get("dlg-prior-lane").unwrap().unwrap();
+        assert_eq!(prior.status, BotDelegationStatus::Canceled);
+
+        let stop_dlg = fx.mgr().delegations.get("dlg-stop-order").unwrap().unwrap();
+        assert_eq!(stop_dlg.status, BotDelegationStatus::Completed);
+        assert_eq!(stop_dlg.target_session_id, Some(lane_sid));
+        assert_eq!(stop_dlg.target_item_uid.as_deref(), Some(item.uid.as_str()));
+        assert_eq!(stop_dlg.target_item_number, u32::try_from(item.number).ok());
+        let snap = fx.mgr().journal.poll_items(orch_sid, 0).unwrap().unwrap();
+        assert!(snap.items.iter().any(|r| {
+            r.tool_name == format!("{CHAT_DELEGATION_ROW_PREFIX}completed")
+                && r.tool_id == "dlg-stop-order"
+        }));
+    }
+
+    #[test]
+    fn emit_delegation_callback_runs_off_thread_without_blocking_on_home_launch_lock() {
+        let fx = Fixture::with_fake("orch-async-cb", FAKE_CLAUDE_ORCH);
+        let orch = make_bot(&fx, "Chief", true);
+        let worker = make_bot(&fx, "Worker", false);
+        let _orch_sid = start_home(&fx, &orch);
+        let worker_sid = start_home(&fx, &worker);
+
+        fx.mgr()
+            .delegations
+            .insert(BotDelegation {
+                delegation_id: "dlg-async-cb".to_owned(),
+                from_bot_id: Some(orch.id.clone()),
+                // Force fallback delivery path which acquires `home_launch_lock(&orch.id)`.
+                from_session_id: None,
+                to_bot_id: worker.id.clone(),
+                target_session_id: Some(worker_sid),
+                target_item_uid: None,
+                target_item_number: None,
+                title: None,
+                prompt: "async cb".to_owned(),
+                depth: 1,
+                chain: vec![orch.id.clone()],
+                status: BotDelegationStatus::Running,
+                result_summary: None,
+                error: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                completed_at_ms: None,
+            })
+            .unwrap();
+        fx.mgr().bind_delegation_target(
+            &fx.reg,
+            "dlg-async-cb",
+            worker_sid,
+            Some(1),
+            None,
+            None,
+            false,
+        );
+
+        let home_lock = fx.mgr().runtime.home_launch_lock(&orch.id);
+        let home_guard = lock(&home_lock);
+        // Must return immediately without deadlocking on `home_launch_lock`.
+        fx.mgr().on_delegation_session_turn_finished(
+            &fx.reg,
+            worker_sid,
+            Some(1),
+            false,
+            Some("async done"),
+        );
+        assert_eq!(
+            fx.mgr()
+                .delegations
+                .get("dlg-async-cb")
+                .unwrap()
+                .unwrap()
+                .status,
+            BotDelegationStatus::Completed
+        );
+        drop(home_guard);
+
+        wait("krill-delegation-cb delivered fallback prompt", || {
+            read_prompts(&fx)
+                .iter()
+                .any(|p| p.contains("dlg-async-cb") && p.contains("async done"))
+        });
     }
 }

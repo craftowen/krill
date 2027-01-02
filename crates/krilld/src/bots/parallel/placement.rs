@@ -420,7 +420,7 @@ impl BotsManager {
         clippy::too_many_arguments,
         reason = "shared placement route execution with optional model context prefix and delegation"
     )]
-    fn follow_route_with_context(
+    pub(in crate::bots) fn follow_route_with_context(
         &self,
         registry: &Registry,
         bot: &BotConfig,
@@ -544,6 +544,23 @@ impl BotsManager {
                 return None;
             }
             show("steer", &uid);
+            // A plain stop order (`stop: true`) has already stopped the lane work above; bind and
+            // complete the delegation immediately so it never drops and sticks in `Running`.
+            if let Some(dlg_id) = delegation_id {
+                self.rebind_delegation_target(
+                    registry,
+                    dlg_id,
+                    lane_sid,
+                    None,
+                    Some(uid.clone()),
+                    item_number,
+                );
+                let summary = match item_number {
+                    Some(n) => format!("Stopped item #{n} ({STOPPED})"),
+                    None => format!("Stopped work ({STOPPED})"),
+                };
+                self.complete_delegation(registry, dlg_id, &summary);
+            }
         } else {
             if let Some(dlg_id) = delegation_id {
                 self.rebind_delegation_target(

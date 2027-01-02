@@ -4216,6 +4216,7 @@ impl BotRuntime {
             now_ms,
             None,
             None,
+            None,
         )
     }
 
@@ -4233,6 +4234,7 @@ impl BotRuntime {
         prompt: &str,
         mail_hop: u32,
         now_ms: u64,
+        delegation_id: Option<&str>,
         mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(SessionId, bool), String> {
@@ -4258,6 +4260,7 @@ impl BotRuntime {
                 prompt,
                 None,
                 mail_hop,
+                delegation_id,
                 on_bound,
                 on_rollback,
             )?;
@@ -4265,27 +4268,36 @@ impl BotRuntime {
             return Ok((sid, false));
         }
         // DAEMON-10 / D-07: Resume a dormant resumable Home binding and pass `prompt` directly
-        // into `resume_bot_session_with_prompt` so `bot-ready` delivers it before releasing
-        // `delivery_lock` (never blocking callers on `wait_ready` or failing mid-boot).
+        // into `resume_bot_session_with_prompt_and_bound` so `on_bound(resumed_sid, seq)` fires
+        // strictly BEFORE `bot-ready` is spawned to deliver `prompt` (eliminating fast-finish
+        // callback races while never blocking callers on `wait_ready`).
         let mut failed_dormant_home: Option<SessionId> = None;
         if bot.as_ref().is_some_and(|b| !b.paused)
             && let Some(dormant_sid) =
                 self.dormant_home_session_for_bot_since(registry, bot_id, bot_created_at_ms)
         {
-            match registry.resume_bot_session_with_prompt(dormant_sid, Some(prompt)) {
+            let has_bound = on_bound.is_some();
+            let mut bound_for_resume = |sid: SessionId, seq: u64| {
+                if let Some(cb) = on_bound.as_deref_mut() {
+                    cb(sid, seq);
+                }
+            };
+            let resume_cb: Option<&mut dyn FnMut(SessionId, u64)> = if has_bound {
+                Some(&mut bound_for_resume)
+            } else {
+                None
+            };
+            match registry.resume_bot_session_with_prompt_and_bound(
+                dormant_sid,
+                Some(prompt),
+                resume_cb,
+            ) {
                 Ok((resumed_sid, _pid)) => {
                     if mail_hop > 0 {
                         lock(&self.inner.turn_meta)
                             .entry(resumed_sid)
                             .or_default()
                             .active_mail_hop = mail_hop;
-                    }
-                    let seq = lock(&self.inner.turn_meta)
-                        .get(&resumed_sid)
-                        .and_then(|m| m.active_turn_seq)
-                        .unwrap_or(1);
-                    if let Some(cb) = on_bound.as_deref_mut() {
-                        cb(resumed_sid, seq);
                     }
                     drop(home_guard);
                     let _ = now_ms;
@@ -4493,7 +4505,7 @@ impl BotRuntime {
         prompt: &str,
     ) -> Result<(), BotStartError> {
         self.deliver_owner_prompt_with_hooks(
-            registry, store, bot_id, session_id, prompt, None, None,
+            registry, store, bot_id, session_id, prompt, None, None, None,
         )
     }
 
@@ -4508,6 +4520,7 @@ impl BotRuntime {
         bot_id: &BotId,
         session_id: SessionId,
         prompt: &str,
+        delegation_id: Option<&str>,
         mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         mut on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(), BotStartError> {
@@ -4646,17 +4659,22 @@ impl BotRuntime {
                 meta.pending_turns.push_back(QueuedBotTurn {
                     prompt: trimmed.to_owned(),
                     context: None,
-                    delegation_id: None,
+                    delegation_id: delegation_id.map(str::to_owned),
                     turn_seq: seq,
                     link_id: None,
                     mail_hop: 0,
                 });
-                true
+                Some(seq)
             } else {
-                false
+                None
             }
         };
-        if queued_behind_wake {
+        if let Some(seq) = queued_behind_wake {
+            // Bind the queued turn sequence while `delivery_lock` is still held so a fast
+            // turn drain or completion never loses the delegation correlation or depth chain.
+            if let Some(cb) = on_bound.as_mut() {
+                cb(session_id, seq);
+            }
             self.inner.persist_bindings();
             return Ok(());
         }
@@ -5076,6 +5094,7 @@ impl BotRuntime {
             prompt,
             link_id,
             0,
+            None,
             on_bound,
             on_rollback,
         )
@@ -5094,6 +5113,7 @@ impl BotRuntime {
         prompt: &str,
         link_id: Option<String>,
         mail_hop: u32,
+        delegation_id: Option<&str>,
         on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<u64, String> {
@@ -5160,7 +5180,7 @@ impl BotRuntime {
                 meta.pending_turns.push_back(QueuedBotTurn {
                     prompt: prompt.to_owned(),
                     context: None,
-                    delegation_id: None,
+                    delegation_id: delegation_id.map(str::to_owned),
                     turn_seq: seq,
                     link_id,
                     mail_hop,
@@ -6940,6 +6960,7 @@ impl BotRuntime {
     /// marks the turn pending synchronously and delivers `initial_prompt` inside `bot-ready`
     /// BEFORE releasing `delivery_lock`/`preamble_gate` (`DAEMON-5`), rolling back and recording
     /// `failed_turn` on error instead of swallowing it.
+    #[cfg(all(test, unix))]
     #[expect(
         clippy::too_many_arguments,
         reason = "session rebind with prompt context"
@@ -6954,6 +6975,35 @@ impl BotRuntime {
         new_token: Option<Zeroizing<String>>,
         wait_for_ready: bool,
         initial_prompt: Option<&str>,
+    ) -> Option<ReboundBotSession> {
+        self.rebind_session_with_prompt_and_bound(
+            registry,
+            store,
+            old,
+            new,
+            new_pid,
+            new_token,
+            wait_for_ready,
+            initial_prompt,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "session rebind with prompt and pre-delivery bind hook"
+    )]
+    pub(crate) fn rebind_session_with_prompt_and_bound(
+        &self,
+        registry: Option<&Registry>,
+        store: Option<&BotStore>,
+        old: SessionId,
+        new: SessionId,
+        new_pid: u32,
+        new_token: Option<Zeroizing<String>>,
+        wait_for_ready: bool,
+        initial_prompt: Option<&str>,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Option<ReboundBotSession> {
         let trimmed_prompt = initial_prompt
             .map(str::trim)
@@ -6988,23 +7038,27 @@ impl BotRuntime {
             controls.insert(new, Arc::clone(&ctrl));
             ctrl
         };
-        {
+        let assigned_seq = {
             let mut meta = lock(&self.inner.turn_meta);
             let mut entry = meta.remove(&old).unwrap_or_default();
             if wait_for_ready {
                 entry.failed_turn = None;
             }
-            if deliver_prompt {
+            let seq = if deliver_prompt {
                 entry.turn_seq = entry.turn_seq.saturating_add(1);
                 entry.active_turn_seq = Some(entry.turn_seq);
                 entry.active_prompt.clone_from(&trimmed_prompt);
                 entry.joined_prompts.clear();
-            }
+                Some(entry.turn_seq)
+            } else {
+                None
+            };
             // Any background title-gen thread still running targets `old` and will no-op
             // once `old` is removed; clear `title_gen_in_flight` so `new` is never stuck.
             entry.title_gen_in_flight = false;
             meta.insert(new, entry);
-        }
+            seq
+        };
         if deliver_prompt
             && let (Some(prompt_text), Some(agent)) =
                 (trimmed_prompt.as_deref(), agent_id.as_deref())
@@ -7017,6 +7071,13 @@ impl BotRuntime {
                 prompt_text,
                 now_ms(),
             );
+        }
+        // Invoke `on_bound` synchronously BEFORE spawning `bot-ready` so fast completions or
+        // startup failures never race ahead of delegation target binding.
+        if let Some(seq) = assigned_seq
+            && let Some(cb) = on_bound
+        {
+            cb(new, seq);
         }
         if wait_for_ready {
             self.spawn_ready_waiter(
@@ -7061,6 +7122,7 @@ impl BotRuntime {
         );
     }
 
+    #[cfg(all(test, unix))]
     #[expect(clippy::too_many_arguments, reason = "adopted resumed session inputs")]
     pub(crate) fn adopt_resumed_session_with_prompt(
         &self,
@@ -7072,6 +7134,32 @@ impl BotRuntime {
         launch_token: Option<Zeroizing<String>>,
         created_at_ms: u64,
         initial_prompt: Option<&str>,
+    ) {
+        self.adopt_resumed_session_with_prompt_and_bound(
+            registry,
+            store,
+            bot_id,
+            session_id,
+            pid,
+            launch_token,
+            created_at_ms,
+            initial_prompt,
+            None,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "adopted resumed session inputs")]
+    pub(crate) fn adopt_resumed_session_with_prompt_and_bound(
+        &self,
+        registry: Option<&Registry>,
+        store: &BotStore,
+        bot_id: &BotId,
+        session_id: SessionId,
+        pid: u32,
+        launch_token: Option<Zeroizing<String>>,
+        created_at_ms: u64,
+        initial_prompt: Option<&str>,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
     ) {
         let trimmed_prompt = initial_prompt
             .map(str::trim)
@@ -7085,7 +7173,7 @@ impl BotRuntime {
         let agent_id = bot_cfg.map(|b| b.agent_id);
         let memory = store.get_memory(bot_id).unwrap_or_default();
         let ctrl = SessionTurnControl::new(false);
-        {
+        let assigned_seq = {
             let mut sessions = lock(&self.inner.sessions);
             let mut controls = lock(&self.inner.turn_controls);
             let mut meta = lock(&self.inner.turn_meta);
@@ -7128,8 +7216,11 @@ impl BotRuntime {
                 m.active_turn_seq = Some(m.turn_seq);
                 m.active_prompt.clone_from(&trimmed_prompt);
                 m.joined_prompts.clear();
+                Some(m.turn_seq)
+            } else {
+                None
             }
-        }
+        };
         if let (Some(prompt_text), Some(agent)) = (trimmed_prompt.as_deref(), agent_id.as_deref()) {
             chat_log::record_turn_if_non_vault(
                 self.inner.bots_root.as_deref(),
@@ -7139,6 +7230,13 @@ impl BotRuntime {
                 prompt_text,
                 now_ms(),
             );
+        }
+        // Invoke `on_bound` synchronously BEFORE spawning `bot-ready` so fast completions or
+        // startup failures never race ahead of delegation target binding.
+        if let Some(seq) = assigned_seq
+            && let Some(cb) = on_bound
+        {
+            cb(session_id, seq);
         }
         self.spawn_ready_waiter(
             registry,
@@ -8613,6 +8711,17 @@ impl RuntimeInner {
                             next.turn_seq,
                             TurnFailureKind::Error,
                             &err_text,
+                        );
+                    }
+                    if next.delegation_id.is_some()
+                        && let Some(sink) = lock(&self.delegation_sink).clone()
+                    {
+                        sink(
+                            registry,
+                            session_id,
+                            Some(next.turn_seq),
+                            true,
+                            Some(&err_text),
                         );
                     }
                     if err.kind() == io::ErrorKind::PermissionDenied
@@ -17193,6 +17302,223 @@ mod tests {
             assert_eq!(m.active_prompt.as_deref(), Some("prev-active"));
             assert_eq!(m.joined_prompts, vec!["prev-joined"]);
         }
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deliver_owner_prompt_queued_behind_wake_records_delegation_and_calls_on_bound() {
+        let dir = std::env::temp_dir().join(format!(
+            "krilld-rt-owner-queue-dlg-bound-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let store = BotStore::new(dir.clone());
+        let reg = Registry::new(None, None);
+        let rt = BotRuntime::new();
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "CodexQueued".to_owned(),
+                    agent_id: "codex".to_owned(),
+                    description: "queued pty delegation".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: Some(dir.to_string_lossy().into_owned()),
+                    template_id: None,
+                    initial_soul: None,
+                    can_orchestrate_bots: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        let sid = SessionId(9601);
+        let _peer = reg
+            .insert_mock_live_session_for_test(sid, dir.clone())
+            .unwrap();
+        lock(&rt.inner.sessions).insert(
+            sid,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 42,
+                label: "CodexQueued".to_owned(),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: true,
+                last_prompt: Some("[Owner answered item #1] yes".to_owned()),
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        lock(&rt.inner.turn_controls).insert(sid, SessionTurnControl::new(true));
+        lock(&rt.inner.turn_meta).insert(
+            sid,
+            SessionTurnMeta {
+                turn_seq: 3,
+                active_turn_seq: Some(3),
+                ..SessionTurnMeta::default()
+            },
+        );
+
+        let mut bound = Vec::new();
+        let mut on_bound = |s: SessionId, seq: u64| bound.push((s, seq));
+        rt.deliver_owner_prompt_with_hooks(
+            &reg,
+            &store,
+            &bot.id,
+            sid,
+            "delegated follow-up",
+            Some("dlg-pty-queued-1"),
+            Some(&mut on_bound),
+            None,
+        )
+        .expect("queued behind wake should succeed");
+
+        assert_eq!(bound, vec![(sid, 4)]);
+        let queued = lock(&rt.inner.turn_meta)[&sid]
+            .pending_turns
+            .front()
+            .cloned()
+            .expect("queued turn present");
+        assert_eq!(queued.turn_seq, 4);
+        assert_eq!(queued.delegation_id.as_deref(), Some("dlg-pty-queued-1"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rebind_and_adopt_resumed_pty_invoke_on_bound_before_ready_waiter() {
+        type BoundEvent = (String, SessionId, Option<u64>, bool);
+        let dir = std::env::temp_dir().join(format!(
+            "krilld-rt-resume-on-bound-order-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let store = BotStore::new(dir.clone());
+        let rt = BotRuntime::new();
+        let bot = store
+            .create_bot(
+                CreateBotParams {
+                    name: "ResumeBot".to_owned(),
+                    agent_id: "codex".to_owned(),
+                    description: "dormant resume order".to_owned(),
+                    emoji: None,
+                    avatar: None,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                    workspace: Some(dir.to_string_lossy().into_owned()),
+                    template_id: None,
+                    initial_soul: None,
+                    can_orchestrate_bots: None,
+                },
+                1_000,
+            )
+            .unwrap();
+
+        let events: Arc<Mutex<Vec<BoundEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        rt.attach_delegation_sink(Arc::new(move |_reg, sid, seq, is_err, _detail| {
+            lock(&events_sink).push(("sink".to_owned(), sid, seq, is_err));
+        }));
+        let reg = Registry::new(None, None);
+        rt.attach_callbacks(
+            Arc::downgrade(&Arc::new(reg)),
+            std::sync::Weak::new(),
+            std::sync::Weak::new(),
+        );
+
+        // 1) rebind_session_with_prompt_and_bound invokes on_bound BEFORE spawn_ready_waiter
+        //    (when registry is None, spawn_ready_waiter fails immediately and fires sink).
+        let old_sid = SessionId(9701);
+        let new_sid = SessionId(9702);
+        lock(&rt.inner.sessions).insert(
+            old_sid,
+            BotSessionBinding {
+                bot_id: bot.id.clone(),
+                link_id: None,
+                kind: BotSessionKind::Home,
+                memory_snapshot: MemorySnapshot::capture(""),
+                chat_offset: 0,
+                explicit_reply_posted: false,
+                launch_token: None,
+                pid: 10,
+                label: "ResumeBot".to_owned(),
+                label_source: BotChatLabelSource::Default,
+                first_prompt: None,
+                created_at_ms: 1_000,
+                owner_turn_pending: false,
+                last_prompt: None,
+                status_message_id: None,
+                rate_limit_pause: None,
+            },
+        );
+        lock(&rt.inner.turn_meta).insert(
+            old_sid,
+            SessionTurnMeta {
+                turn_seq: 5,
+                active_turn_seq: None,
+                ..SessionTurnMeta::default()
+            },
+        );
+        let events_rebind = Arc::clone(&events);
+        let mut on_bound_rebind = |sid: SessionId, seq: u64| {
+            lock(&events_rebind).push(("on_bound".to_owned(), sid, Some(seq), false));
+        };
+        let rebound = rt.rebind_session_with_prompt_and_bound(
+            None,
+            Some(&store),
+            old_sid,
+            new_sid,
+            99,
+            None,
+            true,
+            Some("resume task"),
+            Some(&mut on_bound_rebind),
+        );
+        assert!(rebound.is_some());
+        assert_eq!(
+            *lock(&events),
+            vec![("on_bound".to_owned(), new_sid, Some(6), false)]
+        );
+        // Verify active_turn_seq was set deterministically (6, not fallback 1).
+        assert_eq!(lock(&rt.inner.turn_meta)[&new_sid].turn_seq, 6);
+
+        // 2) adopt_resumed_session_with_prompt_and_bound also fires on_bound strictly before waiter.
+        lock(&events).clear();
+        let adopt_sid = SessionId(9703);
+        let events_adopt = Arc::clone(&events);
+        let mut on_bound_adopt = |sid: SessionId, seq: u64| {
+            lock(&events_adopt).push(("on_bound".to_owned(), sid, Some(seq), false));
+        };
+        rt.adopt_resumed_session_with_prompt_and_bound(
+            None,
+            &store,
+            &bot.id,
+            adopt_sid,
+            100,
+            None,
+            2_000,
+            Some("adopted task"),
+            Some(&mut on_bound_adopt),
+        );
+        assert_eq!(
+            *lock(&events),
+            vec![("on_bound".to_owned(), adopt_sid, Some(1), false)]
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

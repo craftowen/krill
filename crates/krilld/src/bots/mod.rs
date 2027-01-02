@@ -1719,6 +1719,7 @@ impl BotsManager {
                 session_id,
                 Some(trimmed),
                 ts,
+                delegation_id,
                 on_bound,
                 on_rollback,
             )?;
@@ -2103,7 +2104,9 @@ impl BotsManager {
         prompt: Option<&str>,
         ts: u64,
     ) -> Result<u32, runtime::BotStartError> {
-        self.wake_at_rest_pty_session_with_hooks(registry, bot, session_id, prompt, ts, None, None)
+        self.wake_at_rest_pty_session_with_hooks(
+            registry, bot, session_id, prompt, ts, None, None, None,
+        )
     }
 
     #[expect(
@@ -2117,6 +2120,7 @@ impl BotsManager {
         session_id: SessionId,
         prompt: Option<&str>,
         ts: u64,
+        delegation_id: Option<&str>,
         on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<u32, runtime::BotStartError> {
@@ -2279,6 +2283,7 @@ impl BotsManager {
                 &bot.id,
                 session_id,
                 &outbound,
+                delegation_id,
                 on_bound,
                 on_rollback,
             )?;
@@ -4432,7 +4437,34 @@ impl BotsManager {
         wait_for_ready: bool,
         initial_prompt: Option<&str>,
     ) -> Option<runtime::ReboundBotSession> {
-        let rebound = self.runtime.rebind_session_with_prompt(
+        self.rebind_session_with_prompt_and_bound(
+            registry,
+            old,
+            new,
+            new_pid,
+            new_token,
+            wait_for_ready,
+            initial_prompt,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "session rebind with prompt and pre-delivery bind hook"
+    )]
+    pub(crate) fn rebind_session_with_prompt_and_bound(
+        &self,
+        registry: &Registry,
+        old: SessionId,
+        new: SessionId,
+        new_pid: u32,
+        new_token: Option<zeroize::Zeroizing<String>>,
+        wait_for_ready: bool,
+        initial_prompt: Option<&str>,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Option<runtime::ReboundBotSession> {
+        let rebound = self.runtime.rebind_session_with_prompt_and_bound(
             Some(registry),
             Some(&self.store),
             old,
@@ -4441,6 +4473,7 @@ impl BotsManager {
             new_token,
             wait_for_ready,
             initial_prompt,
+            on_bound,
         )?;
         if let Some(ref link_id) = rebound.link_id {
             self.store.bind_link_session(link_id, new, now_ms()).ok();
@@ -4475,7 +4508,35 @@ impl BotsManager {
         created_at_ms: u64,
         initial_prompt: Option<&str>,
     ) {
-        self.runtime.adopt_resumed_session_with_prompt(
+        self.adopt_resumed_session_with_prompt_and_bound(
+            registry,
+            bot_id,
+            session_id,
+            pid,
+            launch_token,
+            created_at_ms,
+            initial_prompt,
+            None,
+        );
+    }
+
+    /// Registers a resumed bot session whose prior binding was missing from disk.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adopted resumed session with prompt and pre-delivery bind hook"
+    )]
+    pub(crate) fn adopt_resumed_session_with_prompt_and_bound(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        session_id: SessionId,
+        pid: u32,
+        launch_token: Option<zeroize::Zeroizing<String>>,
+        created_at_ms: u64,
+        initial_prompt: Option<&str>,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) {
+        self.runtime.adopt_resumed_session_with_prompt_and_bound(
             Some(registry),
             &self.store,
             bot_id,
@@ -4484,6 +4545,7 @@ impl BotsManager {
             launch_token,
             created_at_ms,
             initial_prompt,
+            on_bound,
         );
     }
 
@@ -6227,6 +6289,11 @@ impl BotsManager {
                             registry.kill_bot_session_keep_id(old_sid);
                         }
                         native_import::import(self, registry, old_sid, ts);
+                        self.on_delegation_session_canceled(
+                            registry,
+                            old_sid,
+                            "bot session restarted",
+                        );
                         self.journal
                             .fail_all_active_for_session(old_sid, None, "bot session restarted", ts)
                             .ok();
@@ -6251,11 +6318,18 @@ impl BotsManager {
                         };
                     }
                     match registry.restart_live_bot_session(old_sid) {
-                        Ok((new_sid, pid)) => BotRpcResponse::SessionStarted {
-                            bot_id,
-                            session_id: new_sid,
-                            pid,
-                        },
+                        Ok((new_sid, pid)) => {
+                            self.on_delegation_session_canceled(
+                                registry,
+                                old_sid,
+                                "bot session restarted",
+                            );
+                            BotRpcResponse::SessionStarted {
+                                bot_id,
+                                session_id: new_sid,
+                                pid,
+                            }
+                        }
                         Err(err) => BotRpcResponse::Error(err),
                     }
                 } else if structured::supports_structured_provider(&bot.agent_id) {
@@ -9194,13 +9268,13 @@ impl BotsManager {
         ts: u64,
     ) -> Result<(SessionId, bool), String> {
         self.deliver_or_wake_bot_with_mail_hop_in_with_hooks(
-            registry, bot_id, prompt, mail_hop, ts, None, None,
+            registry, bot_id, prompt, mail_hop, ts, None, None, None,
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "home delivery/wake with optional hooks"
+        reason = "home delivery/wake with optional hooks and delegation id"
     )]
     pub(crate) fn deliver_or_wake_bot_with_mail_hop_in_with_hooks(
         &self,
@@ -9209,6 +9283,7 @@ impl BotsManager {
         prompt: &str,
         mail_hop: u32,
         ts: u64,
+        delegation_id: Option<&str>,
         on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(SessionId, bool), String> {
@@ -9254,6 +9329,7 @@ impl BotsManager {
                 sid,
                 Some(prompt),
                 ts,
+                delegation_id,
                 on_bound,
                 on_rollback,
             )
@@ -9301,6 +9377,7 @@ impl BotsManager {
             prompt,
             mail_hop,
             ts,
+            delegation_id,
             on_bound,
             on_rollback,
         )
