@@ -8325,6 +8325,78 @@ fn remote_poll_pacing_backs_off_failures_and_sluggish_polls_and_reconnect_resets
 }
 
 #[gpui::test]
+fn reconnect_and_wake_reset_connector_backoff_and_wake_sleeping_poller(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TargetSource {
+        target: HostTarget,
+        polls: Arc<AtomicUsize>,
+    }
+    impl Source for TargetSource {
+        fn target(&self) -> Option<&HostTarget> {
+            Some(&self.target)
+        }
+        fn fetch(&self) -> io::Result<Snapshot> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let resets = Arc::new(AtomicUsize::new(0));
+    let resets_cb = Arc::clone(&resets);
+    let target = HostTarget::remote_with_connector(
+        "studio",
+        PathBuf::from("/unused/wake.sock"),
+        krill_hosts::RemoteConnector::new(|| Err(io::ErrorKind::WouldBlock.into()), |_, _| {})
+            .with_reset_backoff(move || {
+                resets_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+    );
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (view, vcx) = cx.add_window_view(|_, _| Sidebar::new_loaded(None));
+    view.update(vcx, |s, cx| {
+        s.set_remote_host_source(
+            "studio",
+            "Studio",
+            HostStatus::Disconnected,
+            Arc::new(TargetSource {
+                target,
+                polls: Arc::clone(&polls),
+            }),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+    // Manual reconnect resets connector backoff synchronously before firing the forced poll.
+    view.update(vcx, |s, cx| {
+        s.reconnect_host(HostId::Remote("studio".into()), cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(resets.load(Ordering::SeqCst), 1);
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+
+    // Reconnect completed in shell background: wake_remote_hosts bypasses backoff sleep immediately.
+    view.update(vcx, |s, cx| {
+        s.wake_remote_hosts(&["studio".to_owned()], cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(polls.load(Ordering::SeqCst), 3);
+
+    // Folding open a disconnected host delegates to reconnect_host and resets connector backoff.
+    view.update(vcx, |s, cx| {
+        s.fold_host(&HostId::Remote("studio".into()), Some(false), cx);
+        s.set_remote_host_status("studio", HostStatus::Disconnected, cx);
+        s.fold_host(&HostId::Remote("studio".into()), Some(true), cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(resets.load(Ordering::SeqCst), 2);
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+}
+
+#[gpui::test]
 fn refresh_forces_healthy_remote_host_while_preserving_failing_host_backoff(
     cx: &mut TestAppContext,
 ) {

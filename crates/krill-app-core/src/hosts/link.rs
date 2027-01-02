@@ -73,12 +73,14 @@ const LINK_BACKOFF_SCHEDULE: [Duration; 9] = [
     Duration::from_secs(300),
 ];
 const LINK_OFFLINE_PROBE_AFTER_FAILURES: u32 = 3;
+const LINK_TIMEOUTS_BEFORE_BACKOFF: u32 = 2;
 const LINK_NORMAL_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const LINK_OFFLINE_READY_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Default)]
 struct LinkBackoff {
     failures: u32,
+    consecutive_timeouts: u32,
     next_retry_at: Option<Instant>,
     last_error: Option<String>,
 }
@@ -108,6 +110,7 @@ impl LinkBackoff {
     }
 
     fn record_failure(&mut self, error: String, now: Instant) -> Duration {
+        self.consecutive_timeouts = 0;
         self.failures = self.failures.saturating_add(1);
         let delay = Self::delay(self.failures);
         self.next_retry_at = Some(now + delay);
@@ -115,9 +118,23 @@ impl LinkBackoff {
         delay
     }
 
+    fn record_timeout(&mut self, error: String, now: Instant) -> Option<Duration> {
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        if self.consecutive_timeouts < LINK_TIMEOUTS_BEFORE_BACKOFF {
+            self.last_error = Some(error);
+            return None;
+        }
+        self.consecutive_timeouts = 0;
+        Some(self.record_failure(error, now))
+    }
+
     fn reset(&mut self) -> bool {
-        let had = self.failures > 0 || self.next_retry_at.is_some() || self.last_error.is_some();
+        let had = self.failures > 0
+            || self.consecutive_timeouts > 0
+            || self.next_retry_at.is_some()
+            || self.last_error.is_some();
         self.failures = 0;
+        self.consecutive_timeouts = 0;
         self.next_retry_at = None;
         self.last_error = None;
         had
@@ -505,6 +522,26 @@ impl Slot {
         })
     }
 
+    fn record_outcome(&self, ok: bool, err: Option<&io::Error>) {
+        if ok {
+            self.reset_backoff();
+            return;
+        }
+        let Some(err) = err else {
+            return;
+        };
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return;
+        }
+        if err.kind() == io::ErrorKind::TimedOut {
+            if let Ok(mut backoff) = self.backoff.lock() {
+                backoff.record_timeout(err.to_string(), Instant::now());
+            }
+            return;
+        }
+        self.record_failure(err.to_string());
+    }
+
     fn active_backoff_error(&self) -> Option<String> {
         self.backoff
             .lock()
@@ -550,18 +587,11 @@ impl Slot {
         let epoch_slot = self.clone();
         let outcome_slot = self.clone();
         let epoch_outcome_slot = self.clone();
+        let reset_slot = self.clone();
         let lifetime = self.clone();
         RemoteConnector::new(move || connect.ensure(), {
             move |ok, err| {
-                if ok {
-                    outcome_slot.reset_backoff();
-                } else if err.is_some_and(|e| e.kind() != io::ErrorKind::WouldBlock) {
-                    let msg = err.map_or_else(
-                        || text::ERR_UNAVAILABLE.get().to_owned(),
-                        ToString::to_string,
-                    );
-                    outcome_slot.record_failure(msg);
-                }
+                outcome_slot.record_outcome(ok, err);
             }
         })
         .with_ensure_socket_epoch(move || {
@@ -573,17 +603,10 @@ impl Slot {
             if epoch_outcome_slot.transport_epoch.load(Ordering::Acquire) != expected_epoch {
                 return;
             }
-            if ok {
-                epoch_outcome_slot.reset_backoff();
-            } else if err.is_some_and(|e| e.kind() != io::ErrorKind::WouldBlock) {
-                let msg = err.map_or_else(
-                    || text::ERR_UNAVAILABLE.get().to_owned(),
-                    ToString::to_string,
-                );
-                epoch_outcome_slot.record_failure(msg);
-            }
+            epoch_outcome_slot.record_outcome(ok, err);
         })
         .with_transport_epoch(move || epoch_slot.transport_epoch.load(Ordering::Acquire))
+        .with_reset_backoff(move || reset_slot.reset_backoff())
         .with_error_mapper(move |err| errors.user_error(&err))
         .with_lifetime(self.identity.clone(), move || {
             !lifetime.removed.load(Ordering::Acquire) && !lifetime.closed.load(Ordering::Acquire)
@@ -1821,6 +1844,40 @@ mod tests {
         assert_eq!(backoff.failures, 0);
         assert!(backoff.active_error(now).is_none());
         assert!(!backoff.reset());
+    }
+
+    #[test]
+    fn link_backoff_tolerates_single_timeout_before_engaging_circuit_breaker() {
+        let now = Instant::now();
+        let mut backoff = LinkBackoff::default();
+        // Single slow RPC timeout does not engage backoff or lower ready timeout.
+        assert_eq!(backoff.record_timeout("slow rpc".into(), now), None);
+        assert_eq!(backoff.failures, 0);
+        assert!(backoff.active_error(now).is_none());
+
+        // Success clears the timeout streak.
+        assert!(backoff.reset());
+        assert_eq!(backoff.consecutive_timeouts, 0);
+        assert_eq!(backoff.record_timeout("slow rpc".into(), now), None);
+        assert!(backoff.active_error(now).is_none());
+
+        // Second consecutive timeout engages backoff.
+        assert_eq!(
+            backoff.record_timeout("slow rpc again".into(), now),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(backoff.failures, 1);
+        assert_eq!(backoff.active_error(now).as_deref(), Some("slow rpc again"));
+
+        // Non-timeout real failure engages backoff immediately and clears timeout streak.
+        assert!(backoff.reset());
+        assert_eq!(backoff.record_timeout("slow".into(), now), None);
+        assert_eq!(
+            backoff.record_failure("refused".into(), now),
+            Duration::from_secs(2)
+        );
+        assert_eq!(backoff.consecutive_timeouts, 0);
+        assert_eq!(backoff.failures, 1);
     }
 
     #[test]

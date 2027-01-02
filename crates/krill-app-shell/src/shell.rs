@@ -3702,6 +3702,7 @@ impl Shell {
         }
         let generation = self.host_generation;
         let reconnects = std::mem::take(&mut self.host_pending_reconnects);
+        let reconnected_ids = reconnects.clone();
         let link_hosts = self.link_hosts.clone();
         let manager = self.host_manager.clone();
         let paths = self.paths.clone();
@@ -3750,7 +3751,14 @@ impl Shell {
                     })
                     .collect();
                 complete
-                    .send((statuses, remote_os, targets, paths, aliases))
+                    .send((
+                        statuses,
+                        remote_os,
+                        targets,
+                        paths,
+                        aliases,
+                        reconnected_ids,
+                    ))
                     .ok();
             })
             .detach();
@@ -3758,7 +3766,7 @@ impl Shell {
             let result = result.await;
             this.update(cx, |this, cx| {
                 this.host_refresh_running = false;
-                if let Ok((statuses, remote_os, targets, paths, aliases)) = result
+                if let Ok((statuses, remote_os, targets, paths, aliases, reconnected_ids)) = result
                     && this.host_generation == generation
                     && this.paths == paths
                 {
@@ -3862,8 +3870,20 @@ impl Shell {
                     popout::sync_floating_host_targets(&this.host_targets, cx);
                     if this.paths.is_some() {
                         let manager = this.host_manager.clone();
-                        this.sidebar
-                            .update(cx, |sidebar, cx| sidebar.sync_remote_hosts(&manager, cx));
+                        let mut wake_hosts = reconnected_ids;
+                        for host in &newly_connected {
+                            if let Some(id) = host.remote_id()
+                                && !wake_hosts.iter().any(|existing| existing == id)
+                            {
+                                wake_hosts.push(id.to_owned());
+                            }
+                        }
+                        this.sidebar.update(cx, |sidebar, cx| {
+                            sidebar.sync_remote_hosts(&manager, cx);
+                            if !wake_hosts.is_empty() {
+                                sidebar.wake_remote_hosts(&wake_hosts, cx);
+                            }
+                        });
                     }
                     this.sync_settings_account_hosts(cx);
                     this.sync_bots_modal_hosts(cx);

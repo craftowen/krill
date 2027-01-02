@@ -2225,7 +2225,11 @@ impl Msg for Reply {
                     Self::SidebarSince {
                         data: Some(data), ..
                     } => decode_sidebar_tail(rest, data)?,
-                    _ => {}
+                    _ => {
+                        return Err(crate::ipc::Error::Codec(
+                            postcard::Error::DeserializeBadEncoding,
+                        ));
+                    }
                 }
             }
             return Ok(reply);

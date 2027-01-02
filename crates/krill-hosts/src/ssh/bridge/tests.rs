@@ -60,9 +60,13 @@ fn relay_args_share_quoted_control_master() {
     let mut opts = SshOptions::new("user@win-pc");
     opts.port = Some(2222);
     let control = std::path::Path::new("/Users/a b/Application Support/run/c-1-0");
-    let keepalive = keepalive_args(&opts, Some(control));
+    let keepalive = keepalive_args(&opts, Some(control), 10);
+    let keepalive_short = keepalive_args(&opts, Some(control), 3);
     let relay = relay_args(&opts, Some(control));
     let quoted = "ControlPath=\"/Users/a b/Application Support/run/c-1-0\"".to_owned();
+    assert!(keepalive.contains(&"ConnectTimeout=10".to_owned()));
+    assert!(keepalive_short.contains(&"ConnectTimeout=3".to_owned()));
+    assert!(!keepalive_short.contains(&"ConnectTimeout=10".to_owned()));
     assert!(keepalive.contains(&"ControlMaster=yes".to_owned()));
     assert!(keepalive.contains(&"ControlPersist=no".to_owned()));
     assert!(keepalive.contains(&quoted));
@@ -225,6 +229,7 @@ fn bridge_unlinks_control_path_on_drop_and_startup_failure_or_timeout() {
         listener,
         Some(ctrl.as_path()),
         script.as_os_str(),
+        10,
         Duration::from_millis(60),
     )
     .unwrap_err();

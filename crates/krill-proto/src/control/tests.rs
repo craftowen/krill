@@ -2089,3 +2089,17 @@ fn sidebar_since_wire_roundtrip_and_unchanged_payload_compaction() {
     };
     roundtrip(&changed);
 }
+
+#[test]
+fn sidebar_since_none_rejects_trailing_bytes() {
+    let unchanged = Reply::SidebarSince {
+        revision: 42,
+        data: None,
+    };
+    let mut encoded = postcard::to_stdvec(&unchanged).unwrap();
+    encoded.push(0x01);
+    assert!(
+        Reply::decode(Reply::KIND, &encoded).is_err(),
+        "SidebarSince with data: None must reject unexpected trailing bytes"
+    );
+}

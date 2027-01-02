@@ -310,11 +310,12 @@ impl Relay {
         listener: UnixListener,
         control: Option<&std::path::Path>,
         ssh_bin: &OsStr,
+        connect_timeout_secs: u16,
         ready_timeout: Duration,
     ) -> io::Result<(Child, Self)> {
         listener.set_nonblocking(true)?;
         let mut child = Command::new(ssh_bin)
-            .args(keepalive_args(opts, control))
+            .args(keepalive_args(opts, control, connect_timeout_secs))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -487,8 +488,12 @@ fn control_option(path: &std::path::Path) -> String {
 }
 
 #[cfg(unix)]
-fn keepalive_args(opts: &SshOptions, control: Option<&std::path::Path>) -> Vec<String> {
-    let mut args = opts.common_args(10);
+fn keepalive_args(
+    opts: &SshOptions,
+    control: Option<&std::path::Path>,
+    connect_timeout_secs: u16,
+) -> Vec<String> {
+    let mut args = opts.common_args(connect_timeout_secs);
     if let Some(path) = control {
         args.extend([
             "-o".to_owned(),

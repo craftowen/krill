@@ -1052,9 +1052,13 @@ impl Tunnel {
                 }
             }
             #[cfg(unix)]
-            RemoteEndpoint::Bridge => {
-                Self::start_bridge_with_program_and_timeout(opts, local, ssh_bin, ready_timeout)
-            }
+            RemoteEndpoint::Bridge => Self::start_bridge_with_program_and_timeouts(
+                opts,
+                local,
+                ssh_bin,
+                connect_timeout_secs,
+                ready_timeout,
+            ),
             #[cfg(windows)]
             RemoteEndpoint::Bridge => {
                 let _ = (connect_timeout_secs, ready_timeout);
@@ -1198,13 +1202,20 @@ impl Tunnel {
         local: PathBuf,
         ssh_bin: &std::ffi::OsStr,
     ) -> io::Result<Self> {
-        Self::start_bridge_with_program_and_timeout(opts, local, ssh_bin, bridge::READY_TIMEOUT)
+        Self::start_bridge_with_program_and_timeouts(
+            opts,
+            local,
+            ssh_bin,
+            10,
+            bridge::READY_TIMEOUT,
+        )
     }
 
-    pub fn start_bridge_with_program_and_timeout(
+    pub fn start_bridge_with_program_and_timeouts(
         opts: &SshOptions,
         local: PathBuf,
         ssh_bin: &std::ffi::OsStr,
+        connect_timeout_secs: u16,
         ready_timeout: Duration,
     ) -> io::Result<Self> {
         opts.validate()?;
@@ -1216,6 +1227,7 @@ impl Tunnel {
             listener,
             control.as_deref(),
             ssh_bin,
+            connect_timeout_secs,
             ready_timeout,
         ) {
             Ok((child, relay)) => Ok(Self {

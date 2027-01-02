@@ -100,6 +100,7 @@ pub struct RemoteConnector {
     map_error: Option<Arc<dyn Fn(io::Error) -> io::Error + Send + Sync>>,
     lifetime: Option<ConnectorLifetime>,
     transport_epoch: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    reset_backoff: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl fmt::Debug for RemoteConnector {
@@ -121,6 +122,7 @@ impl RemoteConnector {
             map_error: None,
             lifetime: None,
             transport_epoch: None,
+            reset_backoff: None,
         }
     }
 
@@ -161,6 +163,13 @@ impl RemoteConnector {
         on_epoch_outcome: impl Fn(u64, bool, Option<&io::Error>) + Send + Sync + 'static,
     ) -> Self {
         self.on_epoch_outcome = Some(Arc::new(on_epoch_outcome));
+        self
+    }
+
+    /// UI 스레드에서 수동 재연결 시 디스크/네트워크 IO 없이 백오프를 즉시 푸는 훅.
+    #[must_use]
+    pub fn with_reset_backoff(mut self, reset_backoff: impl Fn() + Send + Sync + 'static) -> Self {
+        self.reset_backoff = Some(Arc::new(reset_backoff));
         self
     }
 
@@ -337,6 +346,17 @@ impl HostTarget {
             .as_ref()
             .and_then(|connector| connector.transport_epoch.as_ref())
             .map_or(0, |epoch| epoch())
+    }
+
+    /// 수동 재연결·펼침 직후 인메모리 백오프/오프라인 슬롯을 즉시 푼다(IO 없음).
+    pub fn reset_backoff(&self) {
+        if let Some(reset) = self
+            .connector
+            .as_ref()
+            .and_then(|connector| connector.reset_backoff.as_ref())
+        {
+            reset();
+        }
     }
 
     /// A forwarding socket may change while the registered remote endpoint stays the same.

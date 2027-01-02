@@ -2246,13 +2246,36 @@ impl Sidebar {
             self.remote_poll_pacing.remove(id);
             self.remote_tasks.remove(id);
             self.forced_remote_hosts.insert(id.clone());
+            if let Some(manager) = &self.remote_manager {
+                manager.clear_backoff(id);
+            }
             if let Some(r) = self.remote_hosts.iter_mut().find(|r| r.id == *id) {
                 r.status = HostStatus::Connecting;
+                if let Some(target) = r.source.as_ref().and_then(|s| s.target()) {
+                    target.reset_backoff();
+                }
             }
         }
         self.rebuild(cx);
         cx.emit(ReconnectHost(host));
         self.start_remote_polling(cx);
+    }
+
+    /// 재연결 요청 완료 또는 연결 복구 직후 해당 원격 호스트의 백오프·대기 타이머를 즉시 깨운다.
+    pub fn wake_remote_hosts(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let mut woke = false;
+        for id in ids {
+            if !self.remote_hosts.iter().any(|r| r.id == *id) {
+                continue;
+            }
+            self.remote_poll_pacing.remove(id);
+            self.remote_tasks.remove(id);
+            self.forced_remote_hosts.insert(id.clone());
+            woke = true;
+        }
+        if woke {
+            self.spawn_remote_polling(false, cx);
+        }
     }
 
     /// [`HostManager`]의 원격 호스트 목록과 상태를 동기화하고 백그라운드 폴링을 시작한다.
@@ -2593,7 +2616,18 @@ impl Sidebar {
         if self.remote_hosts.iter().all(|host| host.source.is_none()) {
             return;
         }
+        let pending_forced: BTreeSet<String> = self
+            .forced_remote_hosts
+            .iter()
+            .filter(|id| {
+                self.remote_hosts
+                    .iter()
+                    .any(|host| host.id == **id && host.source.is_none())
+            })
+            .cloned()
+            .collect();
         let forced_hosts = std::mem::take(&mut self.forced_remote_hosts);
+        self.forced_remote_hosts = pending_forced;
         let visible = self.is_visible();
         let to_spawn: Vec<(String, bool)> = self
             .remote_hosts

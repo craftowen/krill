@@ -41,6 +41,20 @@ const NORMAL_QUERY_CONNECT_TIMEOUT_SECS: u16 = 5;
 const NORMAL_TUNNEL_CONNECT_TIMEOUT_SECS: u16 = 10;
 const NORMAL_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const NORMAL_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn endpoint_ready_timeout(remote: &ssh::RemoteEndpoint, is_offline_probe: bool) -> Duration {
+    if is_offline_probe {
+        OFFLINE_READY_TIMEOUT
+    } else {
+        match remote {
+            ssh::RemoteEndpoint::Socket(_) => NORMAL_READY_TIMEOUT,
+            #[cfg(unix)]
+            ssh::RemoteEndpoint::Bridge => ssh::bridge::READY_TIMEOUT,
+            #[cfg(not(unix))]
+            ssh::RemoteEndpoint::Bridge => NORMAL_READY_TIMEOUT,
+        }
+    }
+}
 /// 살아 있는 터널에서 요청이 이만큼 잇달아 시간 초과될 때만 터널을 내린다.
 /// 한 번에 내리면 느린 원격(Windows git 감시 등)마다 ssh를 새로 맺는다: 2026-12-03 tp-pc에서 한 시간에 약 775회.
 /// 정말 멈춘 터널은 이 횟수를 채우거나 ssh `ServerAlive`가 끊어 `reap_dead_tunnel`이 거둔다.
@@ -654,6 +668,46 @@ impl HostManager {
         t.is_alive().then(|| t.pid())
     }
 
+    /// UI 스레드에서 안전하게 호출할 수 있는 인메모리 백오프 해제(터널 교체·디스크 IO 없음).
+    pub fn clear_backoff(&self, id: &str) {
+        if let Ok(mut external) = self.external.lock()
+            && let Some(host) = external.get_mut(id)
+        {
+            host.info.status = HostStatus::Connecting;
+            host.info.error = None;
+            return;
+        }
+        let Some(slot) = self.slot(id) else {
+            return;
+        };
+        let key = {
+            let Ok(mut s) = slot.lock() else {
+                return;
+            };
+            let key = self.offline_key(&s.spec);
+            s.next_retry_at = None;
+            s.failures = 0;
+            s.timeouts = 0;
+            s.stream_eof_failures = 0;
+            s.last_stream_eof_at = None;
+            s.auth_failures = 0;
+            s.agent_fingerprint = None;
+            s.last_agent_probe = None;
+            s.last_error = None;
+            s.set_suspended(false);
+            if s.status != HostStatus::Connected {
+                s.status = HostStatus::Connecting;
+            }
+            key
+        };
+        if let Ok(mut offline) = OFFLINE.lock() {
+            offline.remove(&key);
+        }
+        if let Ok(mut auth) = AUTH_BACKOFF.lock() {
+            auth.remove(&key);
+        }
+    }
+
     /// 사용자가 사이드바에서 '다시 연결'을 눌렀을 때 백오프를 즉시 해제하고 재연결 상태로 만든다.
     pub fn reconnect_now(&self, id: &str) {
         if let Ok(mut external) = self.external.lock()
@@ -831,7 +885,12 @@ impl HostManager {
                         registration_active.load(Ordering::Acquire)
                             && !suspended_flag.load(Ordering::Acquire)
                     })
-                    .with_transport_epoch(move || transport_epoch.load(Ordering::Acquire));
+                    .with_transport_epoch(move || transport_epoch.load(Ordering::Acquire))
+                    .with_reset_backoff({
+                        let manager = self.clone();
+                        let host_id = id.clone();
+                        move || manager.clear_backoff(&host_id)
+                    });
                 Some(HostTarget::remote_with_connector(
                     id.clone(),
                     initial_socket,
@@ -1060,22 +1119,19 @@ impl HostManager {
         let opts = s.spec.to_ssh_options();
         let generation = s.generation;
         let is_offline_probe = s.failures >= OFFLINE_AFTER_FAILURES;
-        let (query_connect_secs, query_timeout, tunnel_connect_secs, ready_timeout) =
-            if is_offline_probe {
-                (
-                    OFFLINE_CONNECT_TIMEOUT_SECS,
-                    OFFLINE_QUERY_TIMEOUT,
-                    OFFLINE_CONNECT_TIMEOUT_SECS,
-                    OFFLINE_READY_TIMEOUT,
-                )
-            } else {
-                (
-                    NORMAL_QUERY_CONNECT_TIMEOUT_SECS,
-                    NORMAL_QUERY_TIMEOUT,
-                    NORMAL_TUNNEL_CONNECT_TIMEOUT_SECS,
-                    NORMAL_READY_TIMEOUT,
-                )
-            };
+        let (query_connect_secs, query_timeout, tunnel_connect_secs) = if is_offline_probe {
+            (
+                OFFLINE_CONNECT_TIMEOUT_SECS,
+                OFFLINE_QUERY_TIMEOUT,
+                OFFLINE_CONNECT_TIMEOUT_SECS,
+            )
+        } else {
+            (
+                NORMAL_QUERY_CONNECT_TIMEOUT_SECS,
+                NORMAL_QUERY_TIMEOUT,
+                NORMAL_TUNNEL_CONNECT_TIMEOUT_SECS,
+            )
+        };
         drop(s);
         let started = if let (Some(local_dir), Some(ssh_bin)) = (&self.local_dir, &self.ssh_bin) {
             opts.validate()
@@ -1089,6 +1145,7 @@ impl HostManager {
                 })
                 .and_then(|(remote, linger)| {
                     let local = ssh::local_socket_in(local_dir, &opts.destination)?;
+                    let ready_timeout = endpoint_ready_timeout(&remote, is_offline_probe);
                     Tunnel::start_endpoint_with_program_and_timeouts(
                         &opts,
                         local,
@@ -1112,6 +1169,7 @@ impl HostManager {
                 })
                 .and_then(|(remote, linger)| {
                     let local = ssh::local_socket(&opts.destination)?;
+                    let ready_timeout = endpoint_ready_timeout(&remote, is_offline_probe);
                     Tunnel::start_endpoint_with_program_and_timeouts(
                         &opts,
                         local,

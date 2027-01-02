@@ -1526,3 +1526,61 @@ fn offline_probe_uses_short_connect_timeout_and_success_clears_cross_window_offl
     drop(mgr);
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn endpoint_ready_timeout_preserves_bridge_15s_for_normal_connect_and_uses_4s_for_offline_probe() {
+    let sock = ssh::RemoteEndpoint::Socket(PathBuf::from("/tmp/krill.sock"));
+    let bridge = ssh::RemoteEndpoint::Bridge;
+
+    assert_eq!(endpoint_ready_timeout(&sock, false), NORMAL_READY_TIMEOUT);
+    assert_eq!(endpoint_ready_timeout(&sock, true), OFFLINE_READY_TIMEOUT);
+    assert_eq!(endpoint_ready_timeout(&bridge, true), OFFLINE_READY_TIMEOUT);
+    #[cfg(unix)]
+    assert_eq!(
+        endpoint_ready_timeout(&bridge, false),
+        ssh::bridge::READY_TIMEOUT
+    );
+    #[cfg(unix)]
+    assert_eq!(ssh::bridge::READY_TIMEOUT, Duration::from_secs(15));
+    assert_eq!(OFFLINE_READY_TIMEOUT, Duration::from_secs(4));
+}
+
+#[test]
+fn clear_backoff_resets_offline_and_retry_state_without_rotating_epoch() {
+    let host = RemoteHostSpec {
+        id: "clear-bo".into(),
+        label: "Clear".into(),
+        address: "owen@clear-bo.local".into(),
+        port: None,
+        identity_file: None,
+        remote_socket: None,
+    };
+    let mgr = HostManager::new();
+    mgr.sync_specs(std::slice::from_ref(&host));
+    let key = mgr.offline_key(&host);
+    OFFLINE.lock().unwrap().insert(
+        key.clone(),
+        (Instant::now() + Duration::from_secs(60), "down".into()),
+    );
+    let epoch_before = {
+        let slot = mgr.slot("clear-bo").unwrap();
+        let mut s = slot.lock().unwrap();
+        s.failures = OFFLINE_AFTER_FAILURES;
+        s.next_retry_at = Some(Instant::now() + Duration::from_secs(60));
+        s.status = HostStatus::Disconnected;
+        s.transport_epoch.load(Ordering::Acquire)
+    };
+    let target = mgr
+        .target_for(&HostId::Remote("clear-bo".into()), None)
+        .unwrap();
+    target.reset_backoff();
+    assert!(!OFFLINE.lock().unwrap().contains_key(&key));
+    {
+        let slot = mgr.slot("clear-bo").unwrap();
+        let s = slot.lock().unwrap();
+        assert_eq!(s.failures, 0);
+        assert!(s.next_retry_at.is_none());
+        assert_eq!(s.status, HostStatus::Connecting);
+        assert_eq!(s.transport_epoch.load(Ordering::Acquire), epoch_before);
+    }
+}
