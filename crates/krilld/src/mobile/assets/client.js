@@ -1416,6 +1416,32 @@ VOICE_PIPE = new Set([
 "voice.stream_finish",
 "voice.stream_cancel",
 ]),
+HIGH_PRIORITY_ACTIONS = new Set([
+"prompt",
+"live_prompt_reply",
+"interrupt",
+"photo",
+"attach_put",
+"bots.chat.open",
+"bots.reply",
+"chat_subscribe",
+"chat_poll",
+]),
+LOW_PRIORITY_ACTIONS = new Set([
+"bots.avatars.read",
+"bots.avatar.read",
+"bots.models",
+]),
+PRIORITY_RANK = { high: 0, normal: 1, low: 2 },
+rpcPriority = (request, explicit, silent) => {
+if (explicit && Object.hasOwn(PRIORITY_RANK, explicit))
+return PRIORITY_RANK[explicit];
+const action = request?.action;
+if (action === "chat_poll") return silent ? 2 : 0;
+if (HIGH_PRIORITY_ACTIONS.has(action)) return 0;
+if (LOW_PRIORITY_ACTIONS.has(action)) return 2;
+return 1;
+},
 LONG_RPC_ACTIONS = new Set([
 "handoff",
 "create_workspace",
@@ -1471,6 +1497,12 @@ waiters = [],
 serial = Promise.resolve(),
 mutationBarrier = Promise.resolve(),
 voiceSend = Promise.resolve(),
+rpcQueues = [[], [], []],
+rpcSeq = 0,
+rpcPumpQueued = !1,
+rpcInFlight = 0,
+rpcBlocking = !1,
+rpcConnectBarrier = !1,
 refreshing,
 timer,
 retryTimer,
@@ -1848,9 +1880,67 @@ routeListeners.add(done);
 reconnectWaiters.add(fail);
 });
 }
+function pickRpcQueueIdx() {
+let mIdx = -1, mSeq = Infinity;
+for (let i = 0; i < 3; i++) {
+const q = rpcQueues[i];
+for (let j = 0; j < q.length; j++) {
+const t = q[j];
+if (t.mutation && t.seq < mSeq) {
+mSeq = t.seq;
+mIdx = i;
+}
+}
+}
+if (mIdx < 0) {
+for (let i = 0; i < 3; i++) if (rpcQueues[i].length) return i;
+return -1;
+}
+for (let i = 0; i < 3; i++) {
+const h = rpcQueues[i][0];
+if (h && h.seq < mSeq) return i;
+}
+return mIdx;
+}
+function scheduleRpcPump() {
+if (rpcPumpQueued) return;
+rpcPumpQueued = !0;
+const run = () => {
+rpcPumpQueued = !1;
+while (!rpcConnectBarrier && !rpcBlocking) {
+const idx = pickRpcQueueIdx();
+if (idx < 0) break;
+const task = rpcQueues[idx][0];
+if (!task.canPipeline && rpcInFlight > 0) break;
+rpcQueues[idx].shift();
+rpcInFlight++;
+if (!task.canPipeline) rpcBlocking = !0;
+const op = task.run();
+const done = op.catch(() => {}).finally(() => {
+rpcInFlight--;
+if (!task.canPipeline) rpcBlocking = !1;
+if (rpcQueues[0].length || rpcQueues[1].length || rpcQueues[2].length)
+scheduleRpcPump();
+});
+if (task.canPipeline) serial = Promise.all([serial, done]).then(() => {});
+else {
+serial = done;
+mutationBarrier = done;
+}
+}
+};
+if (typeof queueMicrotask === "function") queueMicrotask(run);
+else Promise.resolve().then(run);
+}
 function rpc(request, latest, probe = !1, retried = !1) {
+const isOpts =
+latest && typeof latest === "object" && !("submitted" in latest);
+const opts = isOpts ? latest : null;
+const latestSlot = isOpts ? opts.latest : latest;
+const silent = isOpts ? !!(opts.silent ?? opts.probe) : !!probe;
+const retriedFlag = isOpts ? !!opts.retried : !!retried;
+const priority = rpcPriority(request, opts?.priority, silent);
 const current = generation,
-silent = !!probe,
 mutation = !isRead(request);
 let rpcStarted = Date.now(),
 submitted = !1;
@@ -1875,24 +1965,22 @@ mutation && submitted && !error.definitive && (uncertainMutation = !0);
 return error;
 };
 // Fast reads & voice stream RPCs pipeline FIFO.
-const voicePipe = !silent && !latest && VOICE_PIPE.has(request?.action);
+const voicePipe = !silent && !latestSlot && VOICE_PIPE.has(request?.action);
 const canPipeline =
 !mutation &&
 !silent &&
-!latest &&
+!latestSlot &&
 request?.action !== "snapshot" &&
 !LONG_RPC_ACTIONS.has(request?.action);
-const pipe = canPipeline || voicePipe;
-const gate = voicePipe ? voiceSend : pipe ? mutationBarrier : serial;
 let markSent;
 const dispatched = new Promise((r) => (markSent = r));
-const operation = gate.then(() => {
+const execute = () => {
 if (!connected || current !== generation) {
 markSent(!1);
 throw transportClosed("Disconnected. The action was not resent.");
 }
 rpcStarted = Date.now();
-latest && ((latest.submitted = !0), (request = latest.request));
+latestSlot && ((latestSlot.submitted = !0), (request = latestSlot.request));
 try {
 ask(request);
 submitted = !0;
@@ -1903,27 +1991,51 @@ throw err;
 }
 return deadline(
 answer(current),
-rpcDeadline(request, probe),
+rpcDeadline(request, silent),
 mutation
 ? "Desktop response timed out. The result may be unknown; pending actions were not resent."
 : "Disconnected. Reconnecting\u2026",
 current,
 );
-});
-if (voicePipe) voiceSend = dispatched.then(() => {});
+};
+let operation;
+if (voicePipe) {
+operation = voiceSend.then(execute);
+voiceSend = dispatched.then(() => {});
 const settled = operation.catch(() => {});
-if (pipe) {
 serial = Promise.all([serial, settled]).then(() => {});
 } else {
-serial = settled;
-mutationBarrier = settled;
+let resolveOp, rejectOp;
+operation = new Promise((resolve, reject) => {
+resolveOp = resolve;
+rejectOp = reject;
+});
+rpcQueues[priority].push({
+seq: ++rpcSeq,
+priority,
+mutation,
+snapshot: request?.action === "snapshot",
+latestSlot,
+canPipeline,
+run: () => {
+let p;
+try {
+p = Promise.resolve(execute());
+} catch (err) {
+p = Promise.reject(err);
+}
+p.then(resolveOp, rejectOp);
+return p;
+},
+});
+scheduleRpcPump();
 }
 const out = operation
 .catch((error) => {
 if (
 !silent &&
 !mutation &&
-!retried &&
+!retriedFlag &&
 !error.definitive &&
 error.diagnosticReason !== "protocol_error" &&
 !stopped &&
@@ -1931,7 +2043,7 @@ error.diagnosticReason !== "protocol_error" &&
 (!connected || current !== generation)
 )
 return reconnected().then(
-() => rpc(request, latest, !1, !0),
+() => rpc(request, { latest: latestSlot, silent: !1, retried: !0, priority: opts?.priority }),
 () => {
 throw surface(error, !1);
 },
@@ -2862,14 +2974,20 @@ connected = true;
 warmTerminal();
 stage = 4;
 trace?.mark("snapshot");
-const first = serial.then(() =>
+rpcConnectBarrier = !0;
+const first = serial
+.then(() =>
 answer(current).catch((e) =>
 downgrade(firstRequest, current, e, () => {
 ask(query());
 return answer(current);
 }),
 ),
-);
+)
+.finally(() => {
+rpcConnectBarrier = !1;
+scheduleRpcPump();
+});
 serial = first.catch(() => {});
 mutationBarrier = serial;
 const pending = snapshot(current, first),

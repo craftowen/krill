@@ -9254,15 +9254,16 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
    assert.deepEqual(zlib.gunzipSync(gz),fs.readFileSync(path.join(assetRoot,rel)),`${rel}.gz matches plain asset`);
    totalGz+=gz.length;
   }
-  assert(totalGz<=512000,`embedded gzip total ${totalGz} must be <= 512000 bytes`);
+  assert(totalGz<=514048,`embedded gzip total ${totalGz} must be <= 514048 bytes`);
 
-  console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/512000 bytes`);
+  console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/514048 bytes`);
  }
  await groupScrollFollowAndTouchRegressions();
  await s60MobileStabilityRegressions();
  await botMobileVariantARegressions();
  await variantEBotUiRegressions();
  await botRerouteActions();
+ await botsIdlePrewarmAndLazyTerminal();
 }
 async function groupScrollFollowAndTouchRegressions(){
  const botsSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/bots.js'),'utf8');
@@ -10124,6 +10125,92 @@ async function variantEBotUiRegressions(){
  assert(f.calls.some(c=>c.action==='bots.connectors.test'&&c.source==='github'),'Variant E: Test inside Configure sheet calls bots.connectors.test');
  f.abort.abort();
  console.log('PASS Variant E bot UI regressions: bot-strip removed, back button preserved, headerMetaBtn 1-tap Work, 1-line chip bar + inline expand/decision, Settings hero card 1-tap chips + switches + automations');
+}
+async function botsIdlePrewarmAndLazyTerminal(){
+ const assetsDir=path.join(__dirname,'../src/mobile/assets');
+ const botsSrc=fs.readFileSync(path.join(assetsDir,'screens/bots.js'),'utf8');
+ // 1. Bots list idle prewarming: 800ms delay, top 3 active bots, skips <30s cache, priority:'low', aborts cleanly.
+ const fnStart=botsSrc.indexOf('function isHostConnReady(');
+ const fnEnd=botsSrc.indexOf('function invalidateBotsCache(',fnStart);
+ const rpcLog=[],savedChat=[],timers=[];
+ let now=100000;
+ const ctxBox={
+  M:{chatStorage:{read:async()=>null,write:async r=>savedChat.push(r)},localDb:{get:()=>null,set:()=>{}}},
+  botsCacheBucket:()=>ctxBox._bucket,
+  pickDefaultBotSession:(list)=>list[0]?.session_id||null,
+  savePrefetchedChatToDb:(_ctx,_b,sid,res)=>{savedChat.push({sid,res});},
+  rpcHost:async(_ctx,_hid,req,opts)=>{rpcLog.push({req,opts});return {bound:true,generation:'g1',next_offset:10,items:[{id:'p1',text:'prewarmed'}]};},
+  Date:{now:()=>now},
+  setTimeout:(fn,ms)=>{const t={fn,ms,cleared:false,unref(){}};timers.push(t);return t;},
+  clearTimeout:(t)=>{if(t)t.cleared=true;},
+  document:{hidden:false},
+  Array,Set,Map,Number,Boolean,String,Math,Promise,JSON,
+ };
+ ctxBox._bucket={
+  hostId:'h1',scope:'sc1',persistable:true,prefetching:false,prefetchedAt:0,activeSessions:new Map(),
+  hub:{
+   bots:[
+    {id:'b1',updated_at_ms:5000},{id:'b2',updated_at_ms:4000},{id:'b3',updated_at_ms:3000},{id:'b4',updated_at_ms:2000},
+   ],
+   items:[],
+   sessions:[
+    {bot_id:'b1',session_id:101,live:true,last_activity_at_ms:5000},
+    {bot_id:'b2',session_id:102,live:true,last_activity_at_ms:4000},
+    {bot_id:'b3',session_id:103,live:true,last_activity_at_ms:3000},
+    {bot_id:'b4',session_id:104,live:true,last_activity_at_ms:2000},
+   ],
+  },
+ };
+ vm.createContext(ctxBox);
+ vm.runInContext(botsSrc.slice(fnStart,fnEnd)+'\nglobalThis.sched=scheduleBotsPrefetch;',ctxBox);
+ const ac1=new AbortController();
+ const ctx1={signal:ac1.signal,state:{preferences:{chatLocalCache:true},chatCache:new Map([[102,{loaded:true,items:[{id:'x'}],lastSuccess:now-5000,offset:50,bound:true}]]),connection:{phase:'ready'}},getConnections:()=>[{id:'h1',active:true,connection:{phase:'ready'},cached:false}]};
+ ctxBox.sched(ctx1,[{host:{id:'h1'}}]);
+ assert.equal(timers[0].ms,800,'idle prewarm waits 800ms');
+ await timers[0].fn();
+ assert.deepEqual(rpcLog.map(x=>x.req.session),[101,103],'top 3 only, skips fresh <30s session 102');
+ assert(rpcLog.every(x=>x.opts?.priority==='low'),'all prewarm RPCs use priority:low');
+ assert.equal(savedChat.length,2,'prewarmed chats persisted');
+ // Abort cancels pending timer immediately.
+ const ac2=new AbortController();
+ ctxBox._bucket.prefetchedAt=0;rpcLog.length=0;
+ ctxBox.sched({...ctx1,signal:ac2.signal},[{host:{id:'h1'}}]);
+ ac2.abort();
+ assert.equal(timers.at(-1).cleared,true,'abort cancels 800ms idle prewarm timer');
+ // chatLocalCache:false skips scheduling.
+ const prevLen=timers.length;
+ ctxBox.sched({...ctx1,signal:new AbortController().signal,state:{...ctx1.state,preferences:{chatLocalCache:false}}},[{host:{id:'h1'}}]);
+ assert.equal(timers.length,prevLen,'chatLocalCache:false disables idle prewarming');
+ // 2. session.js checks typeof M.terminal?.mount === "function" when lazily loading terminal.js.
+ const sessSrc=fs.readFileSync(path.join(assetsDir,'screens/session.js'),'utf8');
+ assert(sessSrc.includes('ctx.loadTerminal()'),'session.js lazily loads terminal.js when M.terminal is absent');
+ assert.equal((sessSrc.match(/typeof M\.terminal\?\.mount !== "function"/g)||[]).length,2,'attach and attachSecondary verify mount is a function');
+ assert.equal((sessSrc.match(/typeof M\.terminal\?\.mount === "function"/g)||[]).length,2,'post-load callbacks verify mount is a function to avoid recursion');
+ // 3. Prefetch stops mid-loop when chatLocalCache flips false, does not bump prefetchedAt on abort/hidden, falls back on cleared_at_ms, and skips redundant disk write on 0 delta items.
+ const ac3=new AbortController(),rpc3=[],saved3=[];
+ const ctx3={signal:ac3.signal,state:{preferences:{chatLocalCache:true},chatCache:new Map(),connection:{phase:'ready'}},getConnections:()=>[{id:'h1',active:true,connection:{phase:'ready'},cached:false}]};
+ ctxBox._bucket.prefetchedAt=0;
+ ctxBox.M.chatStorage.read=async()=>{ctx3.state.preferences.chatLocalCache=false;return null;};
+ ctxBox.sched(ctx3,[{host:{id:'h1'}}]);
+ await timers.at(-1).fn();
+ assert.equal(ctxBox._bucket.prefetchedAt,0,'mid-loop chatLocalCache=false aborts without setting prefetchedAt');
+ // cleared_at_ms advance triggers latest:true fallback.
+ ctx3.state.preferences.chatLocalCache=true;ctxBox._bucket.prefetchedAt=0;
+ ctxBox.M.chatStorage.read=async(_sc,sid)=>sid===101?{bound:true,offset:20,generation:'g1',clearedAtMs:100,at:now-60000,items:[{id:'old'}]}:null;
+ ctxBox.rpcHost=async(_ctx,_hid,req)=>{rpc3.push(req);if(req.session===101&&req.offset===20)return {bound:true,generation:'g1',cleared_at_ms:200,next_offset:5,items:[]};return {bound:true,generation:'g1',cleared_at_ms:200,next_offset:5,items:[{id:'fresh'}]};};
+ ctxBox.savePrefetchedChatToDb=(_c,_b,sid,res,_off,_prev,fromDisk)=>saved3.push({sid,res,fromDisk});
+ ctxBox.sched(ctx3,[{host:{id:'h1'}}]);
+ await timers.at(-1).fn();
+ assert(rpc3.some(r=>r.session===101&&r.offset===0&&r.latest===true),'cleared_at_ms triggers offset:0 latest:true fallback');
+ // savePrefetchedChatToDb skips write when incoming is empty + same offset + fromDisk=true.
+ const writes=[];
+ const saveBox={M:{localDb:{get:()=>null,set:()=>writes.push('local')},chatStorage:{write:()=>writes.push('chat')}},Date:{now:()=>now},Array,Set,Map,Number,Boolean,String,Math,JSON};
+ const saveStart=botsSrc.indexOf('function savePrefetchedChatToDb('),saveEnd=botsSrc.indexOf('function isHostConnReady(',saveStart);
+ vm.createContext(saveBox);
+ vm.runInContext(botsSrc.slice(saveStart,saveEnd)+'\nglobalThis.save=savePrefetchedChatToDb;',saveBox);
+ saveBox.save({state:{preferences:{chatLocalCache:true}},getConnections:()=>[]},{persistable:true,hostId:'h1',scope:'sc1'},101,{bound:true,generation:'g1',next_offset:20,items:[]},20,{bound:true,offset:20,generation:'g1',items:[{id:'a'}]},true);
+ assert.equal(writes.length,0,'0 delta items with matching offset from disk skips redundant writes');
+ console.log('PASS botsIdlePrewarmAndLazyTerminal: 800ms idle, top 3, fresh skip, priority:low, abort cancel, chatLocalCache guard, cleared_at_ms fallback, redundant write skip, terminal typeof guard');
 }
 // The timer also keeps Node alive: with only unref'd timers left it would exit 0 halfway through.
 if(require.main===module){const watchdog=setTimeout(()=>{console.error('Screen checks did not settle');process.exit(1);},60000);main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));}

@@ -42,7 +42,22 @@ for(const name of ['screens/details.js','screens/home.js','screens/settings.js']
  assert.equal(T.pairingLink('#p=abc&key=def'),true);assert.equal(T.pairingLink('#pair=abc&key=def'),true);assert.equal(T.pairingLink('#r=rid'),true);assert.equal(T.pairingLink('#t=krill.example.com'),false);assert.equal(T.pairingLink('#/host/local/group/x/s/1'),false);assert.equal(T.pairingLink('#/pair-confirm'),false);assert.equal(T.pairingLink(''),false);}
 console.log('PASS mobile screens: account usage/reset/status, Needs You, toast auto-hide and same-tab pairing link detection');
 for(const name of ['index.html','app.js','app.css','i18n.js','manifest.json','icon.svg','icon-192.png','icon-512.png','icon-maskable-512.png','apple-touch-icon.png','crypto.js','storage.js','client.js','terminal.js','qr.js','sw.js','screens/bots.js','screens/chat.js','screens/home.js','screens/workspaces.js','screens/session.js','screens/details.js','screens/settings.js'])assert.deepEqual(zlib.gunzipSync(fs.readFileSync(path.join(assets,name+'.gz'))),fs.readFileSync(path.join(assets,name)));
-const html=fs.readFileSync(path.join(assets,'index.html'),'utf8');let scriptAt=-1;for(const name of ['diagnostics.js','crypto.js','i18n.js','storage.js','client.js','updates.js','screens/home.js','screens/bots.js','app.js']){const at=html.indexOf('src="'+name+'" defer');assert(at>scriptAt,name);scriptAt=at;}for(const name of ['crypto.js','i18n.js','storage.js','client.js','terminal.js','screens/home.js','screens/workspaces.js','screens/session.js','app.js'])assert(!fs.readFileSync(path.join(assets,name),'utf8').includes('innerHTML'),name);
+const html=fs.readFileSync(path.join(assets,'index.html'),'utf8');let scriptAt=-1;for(const name of ['diagnostics.js','crypto.js','i18n.js','storage.js','client.js','updates.js','screens/home.js','screens/bots.js','app.js']){const at=html.indexOf('src="'+name+'" defer');assert(at>scriptAt,name);scriptAt=at;}assert(!html.includes('src="terminal.js" defer'),'terminal.js must be lazily loaded, not eagerly deferred in index.html');assert(html.includes('terminal.js'),'terminal.js remains in krill-update inventory');for(const name of ['crypto.js','i18n.js','storage.js','client.js','terminal.js','screens/home.js','screens/workspaces.js','screens/session.js','app.js'])assert(!fs.readFileSync(path.join(assets,name),'utf8').includes('innerHTML'),name);
+{
+ const appSrc=fs.readFileSync(path.join(assets,'app.js'),'utf8');
+ const start=appSrc.indexOf(' const screenLoads='),end=appSrc.indexOf(' function render()',start);
+ const appended=[];const M={screens:{bots(){}},chat:{mount(){}}};
+ const ctx=vm.createContext({M,el:()=>({remove(){}}),document:{head:{append:s=>appended.push(s)}}});
+ vm.runInContext(appSrc.slice(start,end)+'\nglobalThis.needed=neededScripts;globalThis.loadTerm=loadTerminal;',ctx);
+ assert.deepEqual([...ctx.needed('bots',{})],[],'bots hub does not load terminal.js');
+ assert.deepEqual([...ctx.needed('bots',{botId:'b1'})],[],'bot chat does not eagerly load terminal.js');
+ assert(ctx.needed('session',{groupKey:'g',sessionId:1}).includes('terminal.js'),'session route loads terminal.js');
+ assert(ctx.needed('settings',{subpage:'terminal'}).includes('terminal.js'),'terminal settings route loads terminal.js');
+ const p1=ctx.loadTerm(),p2=ctx.loadTerm();
+ assert.equal(p1,p2,'concurrent loadTerminal calls share one script tag');
+ assert.equal(appended.length,1);assert.equal(appended[0].src,'terminal.js');
+ appended[0].onload();
+}
 // Direct-origin offline shell service worker: v7 icon inventory, 5xx fallback, fetch timeout, push and notificationclick.
 async function serviceWorkerTests(){
  const swSource=fs.readFileSync(path.join(assets,'sw.js'),'utf8');

@@ -1529,8 +1529,8 @@ if (on && idx < 0) parts.push(cls);
 else if (!on && idx >= 0) parts.splice(idx, 1);
 node.className = parts.join(" ");
 }
-const cacheLimit = 8,
-cacheByteLimit = 8 * 1024 * 1024,
+const cacheLimit = 24,
+cacheByteLimit = 24 * 1024 * 1024,
 pageLimit = 2048,
 itemByteLimit = 2 * 1024 * 1024,
 MAX_PHOTOS = 4,
@@ -1608,9 +1608,11 @@ const activeConn = conns.find((h) => h?.active) || conns[0];
 const scope = typeof activeConn?.cacheScope === "string" && activeConn.cacheScope ? activeConn.cacheScope : null;
 return scope && activeConn?.id ? { hostId: activeConn.id, scope } : null;
 };
-const hydrateEntryFromLocalDb = (snap) => {
+const chatCacheEnabled = () => state.preferences?.chatLocalCache !== false;
+const hydrateEntryFromLocalDb = (snap, fromChatDb = false) => {
 if (!snap || entry.loaded || entry.items.length || !Array.isArray(snap.items) || !snap.items.length) return false;
-entry.items = snap.items.slice(-40).map((it) => ({
+const slice = fromChatDb ? snap.items.slice(-itemLimit) : snap.items.slice(-40);
+entry.items = slice.map((it) => ({
 ...it,
 _retainedBytes: it._retainedBytes || JSON.stringify(it).length * 2,
 }));
@@ -1632,7 +1634,7 @@ entry.botNotesSig = JSON.stringify(snap.botNotes);
 if (Array.isArray(snap.pages)) {
 entry.pages = snap.pages
 .filter((p) => p && typeof p === "object" && !Array.isArray(p) && Number.isSafeInteger(p.start) && Number.isSafeInteger(p.next) && p.start >= 0 && p.next >= 0 && p.start !== p.next)
-.slice(-2);
+.slice(fromChatDb ? -4 : -2);
 }
 return true;
 };
@@ -1644,7 +1646,9 @@ persistDbTimer = null;
 if (!persistDbDirty) return;
 persistDbDirty = false;
 const sc = resolveChatDbScope();
-if (!sc || !M.localDb || !entry.bound || !entry.loaded) return;
+if (!sc || !entry.bound || !entry.loaded || !chatCacheEnabled()) return;
+const now = Date.now();
+if (M.localDb) {
 let trunc = 0;
 const prev = entry.items.at(-41);
 const tail = entry.items.slice(-40).map((it, i) => {
@@ -1654,7 +1658,6 @@ for (const k of ["text", "translated_text"]) if (typeof copy[k] === "string" && 
 if (!i && prev && prev._pageStart === copy._pageStart) copy._clipped = true;
 return copy;
 });
-const now = Date.now();
 M.localDb.set(sc.hostId, sc.scope, "chat", String(sessionId), {
 items: tail,
 offset: entry.offset || 0,
@@ -1668,6 +1671,27 @@ lastSuccess: entry.lastSuccess || now,
 ...(trunc ? { truncated: 1 } : {}),
 at: now,
 });
+}
+if (chatCacheEnabled() && M.chatStorage?.write) {
+const fullItems = entry.items.slice(-itemLimit).map((it) => {
+const copy = { ...it };
+delete copy._retainedBytes;
+return copy;
+});
+M.chatStorage.write({
+scope: sc.scope,
+host: sc.hostId,
+sessionId,
+at: now,
+agent: entry.agent || "",
+bound: true,
+offset: entry.offset || 0,
+generation: entry.generation || "",
+...(typeof entry.clearedAtMs === "number" ? { clearedAtMs: entry.clearedAtMs } : {}),
+pages: Array.isArray(entry.pages) ? entry.pages.slice(-4) : [],
+items: fullItems,
+});
+}
 };
 const persistEntryToLocalDb = (immediate = false) => {
 persistDbDirty = true;
@@ -1679,7 +1703,7 @@ if (persistDbTimer) return;
 persistDbTimer = setTimeout(() => {
 persistDbTimer = null;
 flushEntryToLocalDb();
-}, 1500);
+}, 200);
 persistDbTimer?.unref?.();
 };
 const shortTimers = new Set();
@@ -1699,9 +1723,15 @@ clearTimeout(id);
 };
 const chatIcon = (name) => svgIcon(name, ctx.icon);
 const dbScope = resolveChatDbScope();
-if (dbScope && M.localDb && !entry.loaded && !entry.items.length) {
+if (dbScope && chatCacheEnabled() && !entry.loaded && !entry.items.length) {
+if (M.chatStorage?.peek) {
+const chatHit = M.chatStorage.peek(dbScope.scope, sessionId);
+if (chatHit) hydrateEntryFromLocalDb(chatHit, true);
+}
+if (!entry.loaded && !entry.items.length && M.localDb) {
 const dbHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessionId));
 hydrateEntryFromLocalDb(dbHit);
+}
 }
 entry.pages ||= [];
 const origReasoning = (entry.origReasoning ||= new Set());
@@ -6159,6 +6189,7 @@ clearTranscript(true);
 {
 const sc = resolveChatDbScope();
 if (sc && M.localDb) M.localDb.del(sc.hostId, sc.scope, "chat", String(sessionId));
+if (sc && M.chatStorage?.remove) M.chatStorage.remove(sc.scope, sessionId);
 }
 entry.agent = rpcRes.agent || prevAgent || "";
 entry.model = null;
@@ -10288,6 +10319,7 @@ if (!keepProgress) entry.progress = null;
 {
 const sc = resolveChatDbScope();
 if (sc && M.localDb) M.localDb.del(sc.hostId, sc.scope, "chat", String(sessionId));
+if (sc && M.chatStorage?.remove) M.chatStorage.remove(sc.scope, sessionId);
 }
 subscribed = false;
 subscribedOffset = null;
@@ -10411,6 +10443,7 @@ return;
 if (!res)
 throw new Error(t("Transcript changed. Return to latest and retry."));
 if (!res.bound && entry.clearing) return;
+let clearedNow = false;
 if (
 typeof res.cleared_at_ms === "number" &&
 res.cleared_at_ms > (entry.clearedAtMs || 0)
@@ -10419,7 +10452,9 @@ applyCrossClientClear(res.cleared_at_ms, res.agent);
 epoch = earlierEpoch;
 clearEpoch = entry.clearEpoch || 0;
 start = 0;
+clearedNow = true;
 if (!res.bound && !(res.items || []).length) return;
+if (res.page_start === 0) latest = true;
 }
 if (
 !res.bound &&
@@ -10446,7 +10481,7 @@ const canRecover = !!(entry.items.length || entry.latestRecovery);
 if (
 !latest &&
 !entry.noTail &&
-(res.reset || changed || (!res.bound && canRecover))
+(res.reset || changed || (clearedNow && res.page_start !== 0) || (!res.bound && canRecover))
 ) {
 requestLatest();
 pg = pushGen;
@@ -10570,7 +10605,7 @@ if (!page) {prefetchedEarlier = null; return null;}
 if (autoBlocked === page.key) return null;
 if (prefetchedEarlier?.key === page.key) return prefetchedEarlier;
 if (prefetchedEarlier && !prefetchedEarlier.settled) return null;
-const prepared = {key:page.key, promise:Promise.resolve().then(() => ctx.rpc({action:"chat_poll",session:sessionId,offset:page.start??0,end_offset:page.end,...page.start===undefined?{latest:true}:{}}))};
+const prepared = {key:page.key, promise:Promise.resolve().then(() => ctx.rpc({action:"chat_poll",session:sessionId,offset:page.start??0,end_offset:page.end,...page.start===undefined?{latest:true}:{}}, {priority:"low"}))};
 prepared.promise.then(() => prepared.settled = true, () => prepared.settled = true);
 prefetchedEarlier = prepared; return prepared;
 }
@@ -10770,9 +10805,28 @@ active();
 renderItems();
 updateStatus();
 updateComposer();
-if (dbScope && M.localDb && !entry.loaded && !entry.items.length) {
+let initialPollStarted = false;
+const startInitialPoll = () => {
+if (initialPollStarted || disposed) return;
+initialPollStarted = true;
+pollNow(true);
+refreshStatus();
+if (shouldPollBotChatState()) refreshBotChatState(true).catch(() => {});
+schedule();
+};
+if (dbScope && chatCacheEnabled() && !entry.loaded && !entry.items.length) {
+const readClearEpoch = entry.clearEpoch || 0;
+const canHydrate = () =>
+!disposed &&
+active() &&
+chatCacheEnabled() &&
+(entry.clearEpoch || 0) === readClearEpoch &&
+!entry.loaded &&
+!entry.items.length;
+const fallbackLocalDb = () => {
+if (!canHydrate() || !M.localDb) return;
 M.localDb.ready(dbScope.hostId, dbScope.scope).then(() => {
-if (disposed || entry.loaded || entry.items.length) return;
+if (!canHydrate()) return;
 const lateHit = M.localDb.get(dbScope.hostId, dbScope.scope, "chat", String(sessionId));
 if (hydrateEntryFromLocalDb(lateHit)) {
 lastSuccess = entry.lastSuccess || 0;
@@ -10781,11 +10835,36 @@ renderItems();
 updateStatus();
 }
 }).catch(() => {});
+};
+if (typeof M.chatStorage?.read === "function") {
+let settled = false;
+const hydrateTimer = scheduleShortTimer(() => {
+if (!settled) { settled = true; startInitialPoll(); }
+}, 120);
+Promise.resolve()
+.then(() => M.chatStorage.read(dbScope.scope, sessionId))
+.then((hit) => {
+if (!canHydrate()) return;
+if (hit && hydrateEntryFromLocalDb(hit, true)) {
+lastSuccess = entry.lastSuccess || 0;
+renderItems();
+updateStatus();
+return;
 }
-pollNow(true);
-refreshStatus();
-if (shouldPollBotChatState()) refreshBotChatState(true).catch(() => {});
-schedule();
+fallbackLocalDb();
+})
+.catch(() => { fallbackLocalDb(); })
+.finally(() => {
+clearShortTimer(hydrateTimer);
+if (!settled) { settled = true; startInitialPoll(); }
+});
+} else {
+fallbackLocalDb();
+startInitialPoll();
+}
+} else {
+startInitialPoll();
+}
 return {
 insertText,
 openSearch,

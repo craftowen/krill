@@ -176,6 +176,14 @@ M.screens.settings=(root,ctx)=>{
   trRow.append(trCopy,trChk);
   trChk.addEventListener('change',()=>{const next=trChk.checked;ctx.savePreferences({translateThinking:next});pushUiPrefs(state.preferences.language,next);},{signal:ctx.signal});
   controls.append(trRow);
+  const ccRow=el('label',undefined,'setting-row'),ccCopy=el('span',undefined,'link-copy'),ccChk=el('input',undefined,'ios-switch');
+  ccChk.type='checkbox';ccChk.checked=state.preferences.chatLocalCache!==false;ccChk.dataset.prefKey='chatLocalCache';ccChk.dataset.focusKey='preference-chatLocalCache';ccChk.setAttribute('aria-label',t('Local chat cache'));
+  ccCopy.append(el('span',t('Local chat cache')),el('small',t('Store recent chats on this device for instant loading'),'muted'));
+  ccRow.append(ccCopy,ccChk);
+  ccChk.addEventListener('change',()=>{const next=ccChk.checked;ctx.savePreferences({chatLocalCache:next});if(!next){M.chatStorage?.clear?.();M.localDb?.clearKind?.('chat');}},{signal:ctx.signal});
+  const ccClearRow=el('div',undefined,'setting-row'),ccClearBtn=button(t('Clear chat cache'),async()=>{await Promise.all([M.chatStorage?.clear?.(),M.localDb?.clearKind?.('chat')]);ctx.toast?.(t('Chat cache cleared'));},'secondary small');
+  ccClearBtn.dataset.focusKey='clear-chat-cache';ccClearRow.append(el('span',t('Cached chat history')),ccClearBtn);
+  controls.append(ccRow,ccClearRow);
   list.append(controls);
 
   // 4.5) Notifications & Background Web Push section

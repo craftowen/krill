@@ -1714,6 +1714,12 @@ syncSummary();
 placeTabs();
 return;
 }
+if (typeof M.terminal?.mount !== "function") {
+if (typeof ctx.loadTerminal === "function") {
+ctx.loadTerminal().then(() => { if (!disposed && !handle && typeof M.terminal?.mount === "function") attach(); }).catch((e) => { if (!disposed) ctx.error?.(e); });
+}
+return;
+}
 const self = (owner = {
 id: target.id,
 el: el("div", undefined, "terminal-mount"),
@@ -2091,6 +2097,12 @@ function attachSecondary() {
 if (disposed || secondaryHandle || !splitSession) return;
 const target = state.sessions.get(splitSession.id);
 if (!target) return;
+if (typeof M.terminal?.mount !== "function") {
+if (typeof ctx.loadTerminal === "function") {
+ctx.loadTerminal().then(() => { if (!disposed && !secondaryHandle && splitSession && typeof M.terminal?.mount === "function") attachSecondary(); }).catch((e) => { if (!disposed) ctx.error?.(e); });
+}
+return;
+}
 unpark(target.id);
 const generation = ++secondaryGeneration,
 key = ctx.sessionKey?.(target.id) ?? target.id;
