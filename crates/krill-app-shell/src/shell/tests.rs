@@ -3617,6 +3617,7 @@ fn account_switch_closed_frame_keeps_bot_chat_tab_and_draft_in_place(cx: &mut Te
                 paused: false,
                 agent_id: "agy".into(),
                 permission: krill_proto::agent::Permission::Yolo,
+                can_orchestrate_bots: false,
                 workspace: None,
                 attention: 0,
                 items_open: 0,

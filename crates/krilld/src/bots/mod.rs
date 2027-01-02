@@ -516,6 +516,11 @@ impl BotsManager {
         &self.store
     }
 
+    #[cfg(test)]
+    pub(crate) fn delegations(&self) -> &Arc<delegations::DelegationStore> {
+        &self.delegations
+    }
+
     /// Access to the lazily-opened SQLite items store.
     #[must_use]
     pub fn items(&self) -> &Arc<BotItemsStore> {

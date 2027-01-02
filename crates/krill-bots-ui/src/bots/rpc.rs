@@ -1136,6 +1136,8 @@ pub struct SidebarBot {
     pub agent_id: String,
     /// Whether its chats ask before edits and commands (shown in the chat composer).
     pub permission: krill_proto::agent::Permission,
+    /// Whether this bot is allowed to delegate tasks to and read chats of other bots.
+    pub can_orchestrate_bots: bool,
     /// The folder its chats run in when it isn't the bot's own home.
     pub workspace: Option<String>,
     /// `needs_you` items plus pending access requests owned by this bot.
@@ -1253,6 +1255,7 @@ pub fn sidebar_snapshot_on(
                     paused: bot.paused,
                     agent_id: bot.agent_id.clone(),
                     permission: bot.permission_mode,
+                    can_orchestrate_bots: bot.can_orchestrate_bots,
                     workspace: bot
                         .workspace
                         .as_deref()

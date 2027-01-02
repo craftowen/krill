@@ -1328,6 +1328,8 @@ enum Action {
         clear_workspace: bool,
         #[serde(default)]
         paused: Option<bool>,
+        #[serde(default)]
+        can_orchestrate_bots: Option<bool>,
     },
     #[serde(rename = "bots.create")]
     BotsCreate {
@@ -1357,6 +1359,21 @@ enum Action {
         initial_soul: Option<String>,
         #[serde(default)]
         skills: Vec<String>,
+        #[serde(default)]
+        can_orchestrate_bots: Option<bool>,
+    },
+    #[serde(rename = "bots.delegations.list")]
+    BotsDelegationsList {
+        #[serde(default)]
+        bot_id: Option<String>,
+        #[serde(default)]
+        active_only: bool,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    #[serde(rename = "bots.delegation.get")]
+    BotsDelegationGet {
+        delegation_id: String,
     },
     #[serde(rename = "bots.delete")]
     BotsDelete {
@@ -4165,6 +4182,7 @@ impl Backend {
                 workspace,
                 clear_workspace,
                 paused,
+                can_orchestrate_bots,
             } => {
                 self.ensure_bots_active()?;
                 let bot_id = krill_proto::bots::BotId::new(&bot_id).map_err(|_| invalid())?;
@@ -4233,7 +4251,7 @@ impl Backend {
                     look_around: None,
                     memory_tidy: None,
                     mcp_tools: None,
-                    can_orchestrate_bots: None,
+                    can_orchestrate_bots,
                 };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::UpdateBot(Box::new(
                     params,
@@ -4259,6 +4277,7 @@ impl Backend {
                 template_id,
                 initial_soul,
                 skills,
+                can_orchestrate_bots,
             } => {
                 let name = krill_proto::bots::validate_bot_name(&name)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
@@ -4313,19 +4332,56 @@ impl Backend {
                         workspace,
                         template_id,
                         initial_soul,
-                        can_orchestrate_bots: None,
+                        can_orchestrate_bots,
                     },
                     slug,
                     avatar_color,
                     skills: clean_skills,
                     events: Vec::new(),
-                    can_orchestrate_bots: None,
+                    can_orchestrate_bots,
                 };
                 match self.bot_rpc(krill_proto::bots::BotRpcRequest::CreateBotV2(Box::new(
                     params,
                 )))? {
                     krill_proto::bots::BotRpcResponse::Bot(bot) => {
                         Ok(json!({"bot": to_value(*bot)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsDelegationsList {
+                bot_id,
+                active_only,
+                limit,
+            } => {
+                if self.bots_inactive()? {
+                    return Ok(json!({"delegations": []}));
+                }
+                let bot_id = bot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|id| krill_proto::bots::BotId::new(id).map_err(|_| invalid()))
+                    .transpose()?;
+                match self.bot_rpc(krill_proto::bots::BotRpcRequest::ListBotDelegations {
+                    bot_id,
+                    active_only,
+                    limit,
+                })? {
+                    krill_proto::bots::BotRpcResponse::BotDelegations(delegations) => {
+                        Ok(json!({"delegations": to_value(delegations)?}))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            Action::BotsDelegationGet { delegation_id } => {
+                self.ensure_bots_active()?;
+                let delegation_id = validate_bot_token(&delegation_id, 128)?;
+                match self
+                    .bot_rpc(krill_proto::bots::BotRpcRequest::GetBotDelegation { delegation_id })?
+                {
+                    krill_proto::bots::BotRpcResponse::BotDelegation(delegation) => {
+                        Ok(json!({"delegation": to_value(*delegation)?}))
                     }
                     _ => Err(invalid()),
                 }
@@ -20014,6 +20070,158 @@ value = "{}"
                 .any(|item| item["id"] == "gemini-4-argon"),
             "{filled_catalog}"
         );
+
+        drop(registry);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bots_orchestrate_toggle_and_delegation_rpcs_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "krill-bots-orchestrate-phase2-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(Registry::new(None, Some(&dir)));
+        registry.bind_self_arc();
+        let backend = Backend::new(
+            Arc::downgrade(&registry),
+            Some(&dir),
+            ServerHello {
+                proto_min: 1,
+                proto_max: 1,
+                features: ipc::FEATURES,
+                build: "bots-orchestrate-phase2".into(),
+                instance_id: 1,
+            },
+        );
+
+        let created: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.create",
+                    "name": "LeadBot",
+                    "agent_id": "claude",
+                    "can_orchestrate_bots": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+        let lead_id = created["data"]["bot"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["data"]["bot"]["can_orchestrate_bots"], true);
+
+        let target: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.create",
+                    "name": "WorkerBot",
+                    "agent_id": "claude",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(target["ok"], true, "{target}");
+        let worker_id = target["data"]["bot"]["id"].as_str().unwrap().to_owned();
+        assert!(
+            !target["data"]["bot"]["can_orchestrate_bots"]
+                .as_bool()
+                .unwrap_or(false),
+            "{target}"
+        );
+
+        // Toggle off and back on via bots.update.
+        let disabled: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.update",
+                    "bot_id": lead_id,
+                    "can_orchestrate_bots": false,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(disabled["ok"], true, "{disabled}");
+        assert!(
+            !disabled["data"]["bot"]["can_orchestrate_bots"]
+                .as_bool()
+                .unwrap_or(false),
+            "{disabled}"
+        );
+
+        let enabled: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.update",
+                    "bot_id": lead_id,
+                    "can_orchestrate_bots": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(enabled["ok"], true, "{enabled}");
+        assert_eq!(enabled["data"]["bot"]["can_orchestrate_bots"], true);
+
+        // Insert a persisted delegation record and verify list + get RPCs.
+        let mgr = registry.bots().unwrap();
+        let rec = krill_proto::bots::BotDelegation {
+            delegation_id: "del-mobile-1".to_owned(),
+            from_bot_id: Some(krill_proto::bots::BotId::new(&lead_id).unwrap()),
+            from_session_id: None,
+            to_bot_id: krill_proto::bots::BotId::new(&worker_id).unwrap(),
+            target_session_id: Some(SessionId(42)),
+            target_item_uid: Some("item-u1".to_owned()),
+            target_item_number: Some(7),
+            title: Some("Verify deploy".to_owned()),
+            prompt: "check status".to_owned(),
+            depth: 1,
+            chain: vec![krill_proto::bots::BotId::new(&lead_id).unwrap()],
+            status: krill_proto::bots::BotDelegationStatus::Completed,
+            result_summary: Some("all green".to_owned()),
+            error: None,
+            created_at_ms: unix_ms(),
+            updated_at_ms: unix_ms(),
+            completed_at_ms: Some(unix_ms()),
+        };
+        mgr.delegations().insert(rec).unwrap();
+
+        let listed: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.delegations.list",
+                    "bot_id": lead_id,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(listed["ok"], true, "{listed}");
+        let arr = listed["data"]["delegations"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["delegation_id"], "del-mobile-1");
+        assert_eq!(arr[0]["status"], "completed");
+        assert_eq!(arr[0]["result_summary"], "all green");
+        assert_eq!(arr[0]["target_session_id"], 42);
+
+        let got: Value = serde_json::from_str(
+            &backend.request(
+                &json!({
+                    "action": "bots.delegation.get",
+                    "delegation_id": "del-mobile-1",
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["data"]["delegation"]["title"], "Verify deploy");
+        assert_eq!(got["data"]["delegation"]["target_item_number"], 7);
 
         drop(registry);
         fs::remove_dir_all(&dir).ok();

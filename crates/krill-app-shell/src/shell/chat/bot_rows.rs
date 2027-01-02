@@ -210,6 +210,77 @@ pub(super) fn format_orchestration_mail_summary(row: &OrchestrationMailRow) -> S
     }
 }
 
+/// Returns `true` when `item` is a structured `krill:delegation:*` journal row.
+pub(super) fn is_delegation_row(item: &krill_proto::agent_history::ChatItem) -> bool {
+    item.tool_name
+        .starts_with(krill_proto::bots::CHAT_DELEGATION_ROW_PREFIX)
+}
+
+/// Returns the lifecycle event suffix (`created`, `needs_you`, `completed`, `failed`, `canceled`)
+/// for a `krill:delegation:*` row.
+pub(super) fn delegation_event(item: &krill_proto::agent_history::ChatItem) -> Option<&str> {
+    item.tool_name
+        .strip_prefix(krill_proto::bots::CHAT_DELEGATION_ROW_PREFIX)
+        .filter(|ev| !ev.is_empty())
+}
+
+/// Maps a `krill:delegation:<event>` suffix to a [`krill_proto::bots::BotDelegationStatus`].
+pub(super) fn delegation_status_from_event(
+    event: &str,
+    is_error: bool,
+) -> krill_proto::bots::BotDelegationStatus {
+    use krill_proto::bots::BotDelegationStatus;
+    match event.trim().to_ascii_lowercase().as_str() {
+        "needs_you" => BotDelegationStatus::NeedsYou,
+        "completed" => BotDelegationStatus::Completed,
+        "failed" => BotDelegationStatus::Failed,
+        "canceled" | "cancelled" => BotDelegationStatus::Canceled,
+        _ => {
+            if is_error {
+                BotDelegationStatus::Failed
+            } else {
+                BotDelegationStatus::Running
+            }
+        }
+    }
+}
+
+/// Localized badge label for a [`krill_proto::bots::BotDelegationStatus`].
+pub(super) fn delegation_status_label(
+    status: krill_proto::bots::BotDelegationStatus,
+) -> &'static str {
+    use krill_app_core::i18n::catalog::chat as ctext;
+    use krill_proto::bots::BotDelegationStatus;
+    match status {
+        BotDelegationStatus::Running => ctext::DELEGATION_STATUS_RUNNING.get(),
+        BotDelegationStatus::NeedsYou => ctext::DELEGATION_STATUS_NEEDS_YOU.get(),
+        BotDelegationStatus::Completed => ctext::DELEGATION_STATUS_COMPLETED.get(),
+        BotDelegationStatus::Failed => ctext::DELEGATION_STATUS_FAILED.get(),
+        BotDelegationStatus::Canceled => ctext::DELEGATION_STATUS_CANCELED.get(),
+    }
+}
+
+/// Parses fallback `(target_label, detail)` from the daemon-formatted delegation text
+/// (`"Delegation <event> (<target>): <detail>"` or `"Delegation <event>: <target>"`).
+pub(super) fn fallback_delegation_target_and_detail(text: &str) -> (Option<&str>, Option<&str>) {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("Delegation ") else {
+        return (None, (!trimmed.is_empty()).then_some(trimmed));
+    };
+    if let Some((head, detail)) = rest.split_once("): ")
+        && let Some((_, target)) = head.split_once(" (")
+    {
+        let t = target.trim();
+        let d = detail.trim();
+        return ((!t.is_empty()).then_some(t), (!d.is_empty()).then_some(d));
+    }
+    if let Some((_, target)) = rest.split_once(": ") {
+        let t = target.trim();
+        return ((!t.is_empty()).then_some(t), None);
+    }
+    (None, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +392,72 @@ Read with: krill orchestration check --to coordinator --run 'r1' --unread --json
             .is_none()
         );
         assert!(parse_orchestration_mail_row("User asked about [Krill orchestration]").is_none());
+    }
+
+    #[test]
+    fn parses_delegation_rows_statuses_and_fallback_details() {
+        use krill_proto::agent_history::{ChatItem, ChatItemKind};
+        use krill_proto::bots::BotDelegationStatus;
+
+        let mk = |tool_name: &str, text: &str, is_error: bool| ChatItem {
+            kind: ChatItemKind::Assistant,
+            text: text.to_owned(),
+            title: "Run QA".to_owned(),
+            tool_name: tool_name.to_owned(),
+            tool_id: "del-123".to_owned(),
+            file_path: String::new(),
+            is_error,
+            at: String::new(),
+            options: Vec::new(),
+            multi_select: false,
+            ..Default::default()
+        };
+
+        let created = mk(
+            "krill:delegation:created",
+            "Delegation created: QABot",
+            false,
+        );
+        assert!(is_delegation_row(&created));
+        assert_eq!(delegation_event(&created), Some("created"));
+        assert_eq!(
+            delegation_status_from_event("created", false),
+            BotDelegationStatus::Running
+        );
+        assert_eq!(
+            fallback_delegation_target_and_detail(&created.text),
+            (Some("QABot"), None)
+        );
+
+        let failed = mk(
+            "krill:delegation:failed",
+            "Delegation failed (QABot): timeout waiting for reply",
+            true,
+        );
+        assert_eq!(
+            delegation_status_from_event("failed", true),
+            BotDelegationStatus::Failed
+        );
+        assert_eq!(
+            fallback_delegation_target_and_detail(&failed.text),
+            (Some("QABot"), Some("timeout waiting for reply"))
+        );
+
+        assert_eq!(
+            delegation_status_from_event("needs_you", false),
+            BotDelegationStatus::NeedsYou
+        );
+        assert_eq!(
+            delegation_status_from_event("completed", false),
+            BotDelegationStatus::Completed
+        );
+        assert_eq!(
+            delegation_status_from_event("canceled", false),
+            BotDelegationStatus::Canceled
+        );
+
+        let normal = mk("Bash", "Delegation created: foo", false);
+        assert!(!is_delegation_row(&normal));
+        assert_eq!(delegation_event(&normal), None);
     }
 }
