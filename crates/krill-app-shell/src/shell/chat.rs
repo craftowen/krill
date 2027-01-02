@@ -1773,6 +1773,14 @@ pub(crate) struct ChatState {
     pub(super) bot_notes_tasks: BTreeMap<BotKey, Task<()>>,
     /// What each bot's items ask and do now, read together with `bot_notes`.
     pub(super) bot_work: BTreeMap<BotKey, bot_work::BotWork>,
+    /// Delegations originated by each bot, keyed by `(host, from_bot_id)`.
+    pub(super) delegations:
+        BTreeMap<BotKey, (std::time::Instant, Vec<krill_proto::bots::BotDelegation>)>,
+    pub(super) delegations_tasks: BTreeMap<BotKey, Task<()>>,
+    /// Individual delegation fetches keyed by `(host, delegation_id)` when absent from the list.
+    pub(super) delegation_by_id:
+        BTreeMap<(krill_app_core::hosts::HostId, String), krill_proto::bots::BotDelegation>,
+    pub(super) delegation_by_id_tasks: BTreeMap<(krill_app_core::hosts::HostId, String), Task<()>>,
     /// Answers picked on decision cards, by the question they belong to.
     pub(super) decision_drafts: BTreeMap<(BotKey, String), decision_card::DecisionDraft>,
     /// Sizes of the files shown as cards.
@@ -13661,7 +13669,29 @@ impl Shell {
         } else {
             None
         };
-        if trigger.kind == catalog::AutocompleteKind::File && cwd.is_none() && remote_call.is_none()
+        let orch_bots: Option<(
+            krill_proto::bots::BotId,
+            Vec<krill_bots_ui::bots::SidebarBot>,
+        )> = (trigger.kind == catalog::AutocompleteKind::File)
+            .then(|| {
+                let bot = self.chat_bot(key)?;
+                if !bot.can_orchestrate_bots {
+                    return None;
+                }
+                let self_id = bot.id.clone();
+                let peers: Vec<krill_bots_ui::bots::SidebarBot> = self
+                    .sidebar_bots
+                    .iter()
+                    .filter(|b| b.host == key.0 && b.id != self_id)
+                    .cloned()
+                    .collect();
+                Some((self_id, peers))
+            })
+            .flatten();
+        if trigger.kind == catalog::AutocompleteKind::File
+            && cwd.is_none()
+            && remote_call.is_none()
+            && orch_bots.is_none()
         {
             if let Some(ac) = self.chat.autocomplete.get_mut(key) {
                 ac.close();
@@ -13675,6 +13705,7 @@ impl Shell {
                 .as_deref()
                 .is_some_and(|dir| !catalog::has_fresh_workspace_files_cache(dir));
         let debounce = if cache_miss
+            && orch_bots.is_none()
             && self
                 .chat
                 .autocomplete_missed_at
@@ -13718,20 +13749,35 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     match trigger_kind {
-                        catalog::AutocompleteKind::File => match cwd {
-                            Some(dir) => catalog::scan_workspace_files(&dir, &query),
-                            None => remote_call
-                                .and_then(|call| {
-                                    let req = serde_json::json!({
-                                        "action": "mention_files",
-                                        "session": session_u64,
-                                        "query": query,
+                        catalog::AutocompleteKind::File => {
+                            let mut combined = match orch_bots {
+                                Some((self_id, peers)) => catalog::build_bot_mention_candidates(
+                                    &query,
+                                    Some(&self_id),
+                                    &peers,
+                                ),
+                                None => Vec::new(),
+                            };
+                            let files = match cwd {
+                                Some(dir) => catalog::scan_workspace_files(&dir, &query),
+                                None => remote_call
+                                    .and_then(|call| {
+                                        let req = serde_json::json!({
+                                            "action": "mention_files",
+                                            "session": session_u64,
+                                            "query": query,
+                                        })
+                                        .to_string();
+                                        catalog::parse_remote_mention_items(
+                                            &call(&req).ok()?,
+                                            &query,
+                                        )
                                     })
-                                    .to_string();
-                                    catalog::parse_remote_mention_items(&call(&req).ok()?, &query)
-                                })
-                                .unwrap_or_default(),
-                        },
+                                    .unwrap_or_default(),
+                            };
+                            combined.extend(files);
+                            combined
+                        }
                         catalog::AutocompleteKind::Slash => {
                             if let Some(cache_key) = remote_cache_key.as_ref() {
                                 return catalog::resolve_remote_slash_catalog(
@@ -15190,6 +15236,7 @@ mod turn_index_guard_tests {
                     paused: false,
                     agent_id: "agy".into(),
                     permission: krill_proto::agent::Permission::Yolo,
+                    can_orchestrate_bots: false,
                     workspace: None,
                     attention: 0,
                     items_open: 0,

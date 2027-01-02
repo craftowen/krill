@@ -1698,3 +1698,20 @@ html.keyboard-open .bot-nav{display:none}
 .bot-nav-badge{background:var(--muted-foreground);color:var(--surface-base)}
 .is-ask .bot-nav-badge{background:var(--status-waiting)}
 @media(orientation:landscape) and (max-height:500px){#mobile-app .bot-nav-btn{flex-direction:row;gap:12px;min-height:44px}}
+.bot-orch-toggle-row{padding:8px 0}
+.chat-choice-badge{flex:none;margin-left:auto;padding:2px 6px;border-radius:var(--radius-sm);background:var(--translucent-fill);color:var(--muted-foreground);font-size:11px;font-weight:500}
+.chat-choice-badge.is-paused{background:color-mix(in srgb,var(--status-waiting) 18%,transparent);color:var(--status-waiting)}
+.chat-delegation-card{width:100%;display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:var(--radius-md);border:1px solid var(--border);background:var(--surface-card,var(--translucent-fill));color:var(--foreground);text-align:left}
+.chat-delegation-card.is-needs_you{border-color:color-mix(in srgb,var(--status-waiting) 42%,var(--border))}
+.chat-delegation-card.is-failed{border-color:color-mix(in srgb,var(--destructive,#ef4444) 42%,var(--border))}
+.chat-delegation-body{flex:1;min-width:0;display:grid;gap:3px}
+.chat-delegation-head{display:flex;align-items:center;gap:8px;min-width:0}
+.chat-delegation-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--font-body);font-weight:600}
+.chat-delegation-badge{flex:none;padding:2px 7px;border-radius:var(--radius-pill);font-size:11px;font-weight:600;background:var(--translucent-fill);color:var(--muted-foreground)}
+.chat-delegation-badge.is-running{background:color-mix(in srgb,var(--status-waiting) 16%,transparent);color:var(--status-waiting)}
+.chat-delegation-badge.is-needs_you{background:color-mix(in srgb,var(--status-waiting) 20%,transparent);color:var(--status-waiting)}
+.chat-delegation-badge.is-completed{background:color-mix(in srgb,var(--status-connected) 16%,transparent);color:var(--status-connected)}
+.chat-delegation-badge.is-failed{background:color-mix(in srgb,var(--destructive,#ef4444) 16%,transparent);color:var(--destructive,#ef4444)}
+.chat-delegation-meta,.chat-delegation-summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--font-meta);color:var(--muted-foreground)}
+.chat-delegation-summary.is-error{color:var(--destructive,#ef4444)}
+.chat-delegation-chevron{flex:none;color:var(--muted-foreground)}

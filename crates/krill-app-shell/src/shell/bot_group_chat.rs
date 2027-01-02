@@ -5713,6 +5713,7 @@ mod tests {
             paused: false,
             agent_id: "claude".to_owned(),
             permission: krill_proto::agent::Permission::Manual,
+            can_orchestrate_bots: false,
             workspace: None,
             attention: 0,
             items_open: 0,

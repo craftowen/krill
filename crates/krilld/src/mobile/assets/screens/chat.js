@@ -1403,6 +1403,47 @@ return "";
 function isDividerItem(item) {
 return Boolean(dividerKind(item));
 }
+function isDividerItem(item) {
+return Boolean(dividerKind(item));
+}
+function delegationEvent(item) {
+const m = /^krill:delegation:(\w+)$/.exec(String(item?.tool_name || ""));
+return m ? m[1] : "";
+}
+function isDelegationItem(item) {
+return Boolean(delegationEvent(item));
+}
+function delegationStatusFromEvent(ev, isError) {
+const s = String(ev || "").toLowerCase();
+if (s === "needs_you") return "needs_you";
+if (s === "completed") return "completed";
+if (s === "failed") return "failed";
+if (s === "canceled" || s === "cancelled") return "canceled";
+return isError ? "failed" : "running";
+}
+function delegationStatusLabel(status) {
+if (status === "needs_you") return "Needs you";
+if (status === "completed") return "Completed";
+if (status === "failed") return "Delegation failed";
+if (status === "canceled") return "Canceled";
+return "Delegation running";
+}
+function parseDelegationFallback(text) {
+const raw = String(text || "").trim();
+if (!raw.startsWith("Delegation ")) return { target: "", detail: raw };
+const rest = raw.slice("Delegation ".length);
+const closeIdx = rest.indexOf("): ");
+if (closeIdx > 0) {
+const head = rest.slice(0, closeIdx);
+const openIdx = head.indexOf(" (");
+if (openIdx >= 0) {
+return { target: head.slice(openIdx + 2).trim(), detail: rest.slice(closeIdx + 3).trim() };
+}
+}
+const colonIdx = rest.indexOf(": ");
+if (colonIdx > 0) return { target: rest.slice(colonIdx + 2).trim(), detail: "" };
+return { target: "", detail: "" };
+}
 function isUnsupportedStructuredAction(err) {
 const msg = String(err?.message || err || "");
 return /invalid mobile authentication or frame|unknown (?:variant|action)|unsupported|not (?:yet )?(?:implemented|supported)|invalid request/i.test(msg);
@@ -1413,7 +1454,7 @@ const msg = String(err?.message || err || "");
 return /active[- ]?turn|turn\s+(?:is\s+)?(?:in progress|running|active|busy)|mid-?flight|busy|use force|force.*true/i.test(msg);
 }
 function isPureQuietAssistant(item) {
-if (isDividerItem(item)) return false;
+if (isDividerItem(item) || isDelegationItem(item)) return false;
 return (
 (item?.kind || "assistant") === "assistant" &&
 stripQuietMarker(item?.text) === ""
@@ -1448,7 +1489,7 @@ const foldable = new Array(items.length).fill(false);
 let seenToolInTurn = false;
 for (let idx = items.length - 1; idx >= 0; idx--) {
 const kind = items[idx]?.kind || "assistant";
-if (isTurnBoundaryKind(kind) || isDividerItem(items[idx])) seenToolInTurn = false;
+if (isTurnBoundaryKind(kind) || isDividerItem(items[idx]) || isDelegationItem(items[idx])) seenToolInTurn = false;
 else if (isToolItemKind(kind)) seenToolInTurn = true;
 else if (kind === "reasoning") {
 } else if (kind === "assistant" && isPureQuietAssistant(items[idx])) {
@@ -3536,7 +3577,9 @@ isOptions
 : isModels
 ? "Model"
 : picker?.kind === "files"
-? "Workspace files"
+? items.some((i) => i.source === "bot")
+? "Bot mentions"
+: "Workspace files"
 : "Commands and skills",
 ),
 isSheet ? "chat-model-title" : "muted",
@@ -3638,6 +3681,7 @@ if (item.detail) node.append(el("span", item.detail, "muted"));
 } else {
 node.append(el("span", item.label, "chat-composer-option-label"));
 if (item.detail) node.append(el("span", item.detail, "muted"));
+if (item.badge) node.append(el("span", item.badge, item.paused ? "chat-choice-badge is-paused" : "chat-choice-badge"));
 }
 if ((group === "models" || group === "agents") && item.current) {
 const check = el("span", undefined, "chat-model-check");
@@ -3740,6 +3784,42 @@ end,
 };
 return null;
 }
+function botMentionCandidates(query) {
+const curBot = typeof opts.getBot === "function" ? opts.getBot() : null;
+if (!curBot?.can_orchestrate_bots) return [];
+const list = typeof opts.getBots === "function" ? opts.getBots() : [];
+if (!Array.isArray(list) || !list.length) return [];
+const q = String(query || "").trim().toLocaleLowerCase();
+if (q.includes("..")) return [];
+const selfId = String(curBot.id || opts.botId || "");
+const ranked = [];
+for (const b of list) {
+if (!b || !b.id || String(b.id) === selfId) continue;
+const name = String(b.name || b.slug || "").trim();
+const slug = String(b.slug || "").trim();
+const nameL = name.toLocaleLowerCase();
+const slugL = slug.toLocaleLowerCase();
+const rank = !q ? 0 : nameL === q || slugL === q ? 0 : nameL.startsWith(q) || slugL.startsWith(q) ? 1 : nameL.includes(q) || slugL.includes(q) ? 2 : -1;
+if (rank < 0) continue;
+const paused = Boolean(b.paused);
+const cleanName = name.replace(/[\r\n\x00-\x1f\x7f]/g, "").trim() || slug;
+ranked.push({
+rank,
+pausedRank: paused ? 1 : 0,
+key: nameL,
+item: {
+label: name,
+detail: slug ? `@${slug}` : "",
+text: `@${cleanName}`,
+source: "bot",
+paused,
+badge: t(paused ? "Paused" : "Bot"),
+},
+});
+}
+ranked.sort((a, b) => a.rank - b.rank || a.pausedRank - b.pausedRank || a.key.localeCompare(b.key));
+return ranked.slice(0, 80).map((x) => x.item);
+}
 function suggest() {
 closeSuggestions();
 if (!active() || composing || !visible) return;
@@ -3749,12 +3829,19 @@ const action =
 token.kind === "commands" ? "command_catalog" : "mention_files";
 const structuredSlashFallback =
 token.kind === "commands" && supportsStructuredBotActions();
-if (!capability(action) && !structuredSlashFallback) return;
+const canBotMention =
+token.kind === "files" && Boolean(typeof opts.getBot === "function" && opts.getBot()?.can_orchestrate_bots);
+if (!capability(action) && !structuredSlashFallback && !canBotMention) return;
 const context = scope(),
 version = suggestVersion,
 draft = input.value;
 picker = { ...token, scope: context };
-paintChoices([], t("Searching…"));
+const botHits = canBotMention ? botMentionCandidates(token.query) : [];
+if (botHits.length && !capability(action)) {
+paintChoices(botHits, undefined);
+return;
+}
+paintChoices(botHits, botHits.length ? undefined : t("Searching…"));
 const load = async () => {
 try {
 if (
@@ -3768,7 +3855,7 @@ const data = capability(action)
 ? await discover(
 action,
 token.kind === "files" ? token.query : "",
-).catch((err) => (structuredSlashFallback ? { items: [] } : Promise.reject(err)))
+).catch((err) => (structuredSlashFallback || canBotMention ? { items: [] } : Promise.reject(err)))
 : { items: [] };
 if (
 !active() ||
@@ -3845,8 +3932,8 @@ if (query && !items.length) {
 closeSuggestions();
 return;
 }
-} else
-items = (data?.items || [])
+} else {
+const fileItems = (data?.items || [])
 .filter(
 (item) =>
 typeof item.path === "string" &&
@@ -3861,6 +3948,8 @@ label: item.path,
 detail: t("Insert file path as text"),
 text: JSON.stringify(item.path),
 }));
+items = botHits.length ? [...botHits, ...fileItems] : fileItems;
+}
 paintChoices(
 items,
 !items.length
@@ -8437,6 +8526,92 @@ function syncHistoryControls() {
 latestBtn.hidden = !failedEarlier && !entry.latestRecovery;
 history.hidden = latestBtn.hidden;
 }
+const delegationCache = new Map();
+let delegationsFetchedAt = 0;
+let delegationsFetchInFlight = false;
+const delegationPendingIds = new Set();
+function ensureDelegations(delegationId, activeStatus) {
+const curBot = typeof opts.getBot === "function" ? opts.getBot() : null;
+const fromBotId = curBot?.id || opts.botId || "";
+const ttl = activeStatus ? 5000 : 30000;
+const missing = delegationId && !delegationCache.has(delegationId);
+if (fromBotId && !delegationsFetchInFlight && (Date.now() - delegationsFetchedAt >= ttl || missing)) {
+delegationsFetchInFlight = true;
+ctx.rpc({ action: "bots.delegations.list", bot_id: String(fromBotId) })
+.then((res) => {
+delegationsFetchedAt = Date.now();
+for (const d of res?.delegations || []) {
+if (d?.delegation_id) delegationCache.set(String(d.delegation_id), d);
+}
+if (!ctx.signal?.aborted) renderItems();
+})
+.catch(() => {})
+.finally(() => {
+delegationsFetchInFlight = false;
+if (delegationId && !delegationCache.has(delegationId) && !delegationPendingIds.has(delegationId)) {
+delegationPendingIds.add(delegationId);
+ctx.rpc({ action: "bots.delegation.get", delegation_id: String(delegationId) })
+.then((res) => {
+if (res?.delegation?.delegation_id) {
+delegationCache.set(String(res.delegation.delegation_id), res.delegation);
+if (!ctx.signal?.aborted) renderItems();
+}
+})
+.catch(() => {})
+.finally(() => delegationPendingIds.delete(delegationId));
+}
+});
+}
+}
+function renderDelegationCard(item) {
+const ev = delegationEvent(item) || "created";
+const id = String(item?.tool_id || "").trim();
+const fallbackStatus = delegationStatusFromEvent(ev, Boolean(item?.is_error));
+const rec = id ? delegationCache.get(id) : null;
+const status = rec?.status || fallbackStatus;
+const isActive = status === "running" || status === "needs_you";
+if (id) ensureDelegations(id, isActive);
+const fb = parseDelegationFallback(item?.text);
+const allBotsList = typeof opts.getBots === "function" ? opts.getBots() : [];
+const targetBot = (Array.isArray(allBotsList) ? allBotsList : []).find((b) =>
+rec?.to_bot_id ? String(b?.id) === String(rec.to_bot_id) : fb.target && String(b?.name || "").toLowerCase() === fb.target.toLowerCase(),
+);
+const targetName = targetBot?.name || fb.target || rec?.to_bot_id || t("Another bot");
+const title = String(rec?.title || item?.title || targetName).trim() || targetName;
+const summary = String(
+(status === "failed" ? rec?.error || rec?.result_summary : rec?.result_summary || rec?.error) || fb.detail || "",
+).trim();
+const toBotId = rec?.to_bot_id || targetBot?.id || "";
+const targetSid = rec?.target_session_id || null;
+const canOpen = Boolean(toBotId && typeof opts.onOpenTargetBot === "function");
+const card = el(canOpen ? "button" : "article", undefined, `chat-delegation-card is-${status}`);
+if (canOpen) {
+card.type = "button";
+card.setAttribute("aria-label", `${title} · ${t(delegationStatusLabel(status))}`);
+card.addEventListener("click", () => opts.onOpenTargetBot(toBotId, targetSid));
+}
+const head = el("div", undefined, "chat-delegation-head");
+head.append(
+el("strong", title, "chat-delegation-title"),
+el("span", t(delegationStatusLabel(status)), `chat-delegation-badge is-${status}`),
+);
+const metaText = rec?.target_item_number
+? `${fmtT(t, "Delegated to {0}", targetName)} · #${rec.target_item_number}`
+: fmtT(t, "Delegated to {0}", targetName);
+const body = el("div", undefined, "chat-delegation-body");
+body.append(head, el("small", metaText, "chat-delegation-meta"));
+if (summary) body.append(el("small", summary, status === "failed" ? "chat-delegation-summary is-error" : "chat-delegation-summary"));
+card.append(body);
+if (canOpen) {
+const chev = el("span", undefined, "chat-delegation-chevron");
+chev.setAttribute("aria-hidden", "true");
+const glyph = svgIcon("chevronRight");
+if (glyph) chev.append(glyph);
+else chev.textContent = "›";
+card.append(chev);
+}
+return card;
+}
 function renderItems(appendFrom, renderOpts) {
 const anchor =
 renderOpts && "anchor" in renderOpts ? renderOpts.anchor : readerAnchor(),
@@ -8470,11 +8645,13 @@ break;
 }
 }
 }
+const appendedDelegation = appendFrom > 0 && entry.items.slice(appendFrom).some((it) => isDelegationItem(it));
 const incremental =
 appendFrom > 0 &&
 renderedItems === entry.items &&
 renderedCount === appendFrom &&
-!prevPromotedToRun;
+!prevPromotedToRun &&
+!appendedDelegation;
 const wanted = new Set(),
 wantedNotes = new Set(),
 wantedRuns = new Set(),
@@ -8504,6 +8681,13 @@ nodes.push((node._gap = gap));
 }
 let run = incremental ? tailRun : null,
 runEnd = 0;
+const latestDelegationIdx = new Map();
+for (let dIdx = 0; dIdx < entry.items.length; dIdx++) {
+const dItem = entry.items[dIdx];
+if (isDelegationItem(dItem) && String(dItem?.tool_id || "").trim()) {
+latestDelegationIdx.set(String(dItem.tool_id).trim(), dIdx);
+}
+}
 // Retain the actual question/details nodes so selection, write-in, focus and expansion survive deltas.
 for (
 let idx = incremental ? appendFrom : 0;
@@ -8512,9 +8696,14 @@ idx++
 ) {
 const item = entry.items[idx];
 if (item.kind && !KNOWN_CHAT_KINDS.has(item.kind)) continue;
+if (isDelegationItem(item)) {
+const dId = String(item.tool_id || "").trim();
+if (dId && latestDelegationIdx.get(dId) !== idx) continue;
+}
 if (isPureQuietAssistant(item)) continue;
 if (
 !isDividerItem(item) &&
+!isDelegationItem(item) &&
 (item.kind || "assistant") === "assistant" &&
 !assistantDisplayText(item).trim() &&
 !userAttachmentPaths(item).length
@@ -8532,15 +8721,20 @@ let card = null;
 if (!(isFoldedNote && inWorkRun)) {
 wanted.add(key);
 card = cards.get(key);
+const delRecSig = isDelegationItem(item)
+? JSON.stringify(delegationCache.get(String(item.tool_id || "").trim()) || null)
+: "";
 if (!card) {
 card = renderCard(item, key);
 card.dataset.chatId = key;
+card._delSig = delRecSig;
 cards.set(key, card);
-} else if (!sameItem(card._item, item)) {
+} else if (!sameItem(card._item, item) || card._delSig !== delRecSig) {
 const next = renderCard(item, key);
 card.replaceChildren(...Array.from(next.children));
 card._syncQuestion = next._syncQuestion;
 card._syncPermission = next._syncPermission;
+card._delSig = delRecSig;
 }
 card._item = item;
 }
@@ -9061,8 +9255,12 @@ bubble.append(body);
 }
 card.append(bubble, messageMeta(item));
 } else if (kind === "assistant") {
+if (isDelegationItem(item)) {
+card.append(renderDelegationCard(item));
+} else {
 const shown = assistantDisplayText(item);
 card.append(renderRichText(el, shown, richOpts), ...outputCards(item, shown), messageMeta(item));
+}
 } else if (kind === "reasoning") {
 const translated = hasTr(item.translated_text),
 fallbackHead = t(item.status === "completed" ? "Thought" : "Reasoning"),

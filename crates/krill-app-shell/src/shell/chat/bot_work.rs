@@ -720,4 +720,371 @@ impl Shell {
         krill_app_core::chat_message_time(secs(at_ms)?, secs(self.chat_now_epoch_ms())?)
             .map(|(short, _)| short)
     }
+
+    fn ensure_delegations_loaded(
+        &mut self,
+        host: &HostId,
+        from_bot_id: Option<&krill_proto::bots::BotId>,
+        delegation_id: &str,
+        needs_active_poll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rpc) = self.bot_rpc_on(host) else {
+            return;
+        };
+        if let Some(bot_id) = from_bot_id {
+            let bot_key = (host.clone(), bot_id.clone());
+            let missing_id = !delegation_id.trim().is_empty()
+                && !self
+                    .chat
+                    .delegations
+                    .get(&bot_key)
+                    .is_some_and(|(_, list)| list.iter().any(|d| d.delegation_id == delegation_id));
+            let refresh_every = if needs_active_poll {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(30)
+            };
+            let stale = self
+                .chat
+                .delegations
+                .get(&bot_key)
+                .is_none_or(|(at, _)| at.elapsed() >= refresh_every || missing_id);
+            if stale && !self.chat.delegations_tasks.contains_key(&bot_key) {
+                let req_bot = bot_id.clone();
+                let rpc_list = rpc.clone();
+                let task_key = bot_key.clone();
+                let task = cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            match krill_bots_ui::bots::rpc::call_checked(
+                                &rpc_list,
+                                &krill_proto::bots::BotRpcRequest::ListBotDelegations {
+                                    bot_id: Some(req_bot),
+                                    active_only: false,
+                                    limit: None,
+                                },
+                            ) {
+                                Ok(krill_proto::bots::BotRpcResponse::BotDelegations(list)) => {
+                                    Ok(list)
+                                }
+                                Ok(_) => Err("unexpected delegations response".to_owned()),
+                                Err(err) => Err(err),
+                            }
+                        })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        this.chat.delegations_tasks.remove(&task_key);
+                        if let Ok(list) = res {
+                            this.chat
+                                .delegations
+                                .insert(task_key, (Instant::now(), list));
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                });
+                self.chat.delegations_tasks.insert(bot_key, task);
+            }
+        }
+        let id = delegation_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let in_list = from_bot_id.is_some_and(|bot_id| {
+            self.chat
+                .delegations
+                .get(&(host.clone(), bot_id.clone()))
+                .is_some_and(|(_, list)| list.iter().any(|d| d.delegation_id == id))
+        });
+        let single_key = (host.clone(), id.to_owned());
+        if !in_list
+            && !self.chat.delegation_by_id.contains_key(&single_key)
+            && !self.chat.delegation_by_id_tasks.contains_key(&single_key)
+        {
+            let req_id = id.to_owned();
+            let task_key = single_key.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        match krill_bots_ui::bots::rpc::call_checked(
+                            &rpc,
+                            &krill_proto::bots::BotRpcRequest::GetBotDelegation {
+                                delegation_id: req_id,
+                            },
+                        ) {
+                            Ok(krill_proto::bots::BotRpcResponse::BotDelegation(rec)) => Ok(*rec),
+                            Ok(_) => Err("unexpected delegation response".to_owned()),
+                            Err(err) => Err(err),
+                        }
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.chat.delegation_by_id_tasks.remove(&task_key);
+                    if let Ok(rec) = res {
+                        this.chat.delegation_by_id.insert(task_key, rec);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+            self.chat.delegation_by_id_tasks.insert(single_key, task);
+        }
+    }
+
+    pub(super) fn lookup_delegation<'a>(
+        &'a self,
+        host: &HostId,
+        from_bot_id: Option<&krill_proto::bots::BotId>,
+        delegation_id: &str,
+    ) -> Option<&'a krill_proto::bots::BotDelegation> {
+        let id = delegation_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(bot_id) = from_bot_id
+            && let Some((_, list)) = self.chat.delegations.get(&(host.clone(), bot_id.clone()))
+            && let Some(found) = list.iter().find(|d| d.delegation_id == id)
+        {
+            return Some(found);
+        }
+        self.chat
+            .delegation_by_id
+            .get(&(host.clone(), id.to_owned()))
+    }
+
+    /// Inline card for a `krill:delegation:*` row showing target bot, lifecycle status badge,
+    /// title, summary/error, and click-to-open target bot session/home navigation.
+    #[inline(never)]
+    pub(super) fn render_delegation_card(
+        &mut self,
+        pane: PaneId,
+        key: &ChatKey,
+        abs_idx: usize,
+        item: &ChatItem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use krill_app_core::i18n::catalog::chat as ctext;
+        use krill_proto::bots::BotDelegationStatus;
+
+        let host = key.0.clone();
+        let from_bot_id = self.chat_bot(key).map(|b| b.id.clone());
+        let event = super::bot_rows::delegation_event(item).unwrap_or("created");
+        let fallback_status = super::bot_rows::delegation_status_from_event(event, item.is_error);
+        let delegation_id = item.tool_id.clone();
+
+        let existing = self
+            .lookup_delegation(&host, from_bot_id.as_ref(), &delegation_id)
+            .cloned();
+        let status = existing.as_ref().map_or(fallback_status, |rec| rec.status);
+        let needs_poll = !status.is_terminal();
+        self.ensure_delegations_loaded(&host, from_bot_id.as_ref(), &delegation_id, needs_poll, cx);
+
+        let (fallback_target, fallback_detail) =
+            super::bot_rows::fallback_delegation_target_and_detail(&item.text);
+        let target_bot = existing
+            .as_ref()
+            .and_then(|rec| {
+                self.sidebar_bots
+                    .iter()
+                    .find(|b| b.host == host && b.id == rec.to_bot_id)
+            })
+            .or_else(|| {
+                let name = fallback_target?;
+                self.sidebar_bots
+                    .iter()
+                    .find(|b| b.host == host && b.name.eq_ignore_ascii_case(name))
+            });
+        let target_name = target_bot
+            .map(|b| b.name.clone())
+            .or_else(|| fallback_target.map(str::to_owned))
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|rec| rec.to_bot_id.as_str().to_owned())
+            })
+            .unwrap_or_else(|| ctext::DELEGATION_FALLBACK_TARGET.get().to_owned());
+        let target_emoji = target_bot.and_then(|b| b.emoji.clone());
+        let nav_bot_id = existing
+            .as_ref()
+            .map(|rec| rec.to_bot_id.clone())
+            .or_else(|| target_bot.map(|b| b.id.clone()));
+        let nav_session_id = existing.as_ref().and_then(|rec| rec.target_session_id);
+        let nav_item_number = existing.as_ref().and_then(|rec| rec.target_item_number);
+        let title = existing
+            .as_ref()
+            .and_then(|rec| rec.title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let t = item.title.trim();
+                (!t.is_empty()).then_some(t)
+            })
+            .map_or_else(|| target_name.clone(), str::to_owned);
+        let summary_text = existing
+            .as_ref()
+            .and_then(|rec| match rec.status {
+                BotDelegationStatus::Failed => {
+                    rec.error.as_deref().or(rec.result_summary.as_deref())
+                }
+                _ => rec.result_summary.as_deref().or(rec.error.as_deref()),
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| fallback_detail.map(str::to_owned));
+
+        let p = ui::palette(cx);
+        let (status_color, status_icon): (gpui::Hsla, &'static [u8]) = match status {
+            BotDelegationStatus::Running => (p.warning, ui::icons::CIRCLE_SVG),
+            BotDelegationStatus::NeedsYou => (p.agent_question, ui::icons::TRIANGLE_ALERT_SVG),
+            BotDelegationStatus::Completed => (p.success, ui::icons::CIRCLE_CHECK_SVG),
+            BotDelegationStatus::Failed => (p.destructive, ui::icons::CIRCLE_X_SVG),
+            BotDelegationStatus::Canceled => (p.muted_foreground, ui::icons::CIRCLE_X_SVG),
+        };
+        let status_label = super::bot_rows::delegation_status_label(status);
+        let lead = ctext::DELEGATION_TO_BOT.format(&[("bot", &target_name)]);
+        let can_open = nav_bot_id.is_some();
+        let target_label = if let Some(num) = nav_item_number {
+            format!("{lead} · #{num}")
+        } else {
+            lead
+        };
+        let open_host = host.clone();
+        let card_id = SharedString::from(format!("chat-delegation-card-{}-{abs_idx}", pane.get()));
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .justify_center()
+            .pb_2()
+            .child(
+                div()
+                    .id(card_id)
+                    .debug_selector(|| "chat-delegation-card".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{title} · {status_label}"))
+                    .tab_index(0)
+                    .w_full()
+                    .min_w_0()
+                    .max_w(ui::CHAT_CONTENT_MAX_WIDTH)
+                    .rounded(ui::RADIUS_LG)
+                    .border_1()
+                    .border_color(if status == BotDelegationStatus::Failed {
+                        p.destructive.opacity(0.35)
+                    } else if status == BotDelegationStatus::NeedsYou {
+                        p.agent_question.opacity(0.35)
+                    } else {
+                        p.chat_composer_border()
+                    })
+                    .bg(p.chat_composer_surface())
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .when(can_open, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(p.accent))
+                            .focus_visible(|s| s.border_color(p.ring))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(to_bot_id) = nav_bot_id.clone() else {
+                                    return;
+                                };
+                                if let Some(sid) = nav_session_id {
+                                    this.open_bot_session_on(&open_host, &to_bot_id, sid, cx);
+                                } else {
+                                    this.open_bot_home_on(&open_host, to_bot_id, None, cx);
+                                }
+                            }))
+                    })
+                    .child(
+                        gpui_component::Icon::default()
+                            .data(status_icon)
+                            .with_size(ui::ICON_SM)
+                            .flex_none()
+                            .text_color(status_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(ui::TEXT_SM)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "chat-delegation-status".into())
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(status_color.opacity(0.14))
+                                            .px_2()
+                                            .py_0p5()
+                                            .text_size(ui::TEXT_2XS)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(status_color)
+                                            .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .text_size(ui::TEXT_XS)
+                                    .text_color(p.muted_foreground)
+                                    .when_some(target_emoji, gpui::ParentElement::child)
+                                    .child(div().min_w_0().truncate().child(target_label)),
+                            )
+                            .when_some(summary_text, |d, summary| {
+                                d.child(
+                                    div()
+                                        .debug_selector(|| "chat-delegation-summary".into())
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui::TEXT_XS)
+                                        .text_color(if status == BotDelegationStatus::Failed {
+                                            p.destructive
+                                        } else {
+                                            p.muted_foreground
+                                        })
+                                        .child(summary),
+                                )
+                            }),
+                    )
+                    .when(can_open, |d| {
+                        d.child(
+                            gpui_component::Icon::new(IconName::ChevronRight)
+                                .with_size(ui::ICON_SM)
+                                .flex_none()
+                                .text_color(p.muted_foreground),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
 }

@@ -1460,6 +1460,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if item.kind == ChatItemKind::Assistant {
+            if super::bot_rows::is_delegation_row(item) {
+                let key = (self.layout.host(pane).clone(), session);
+                return self.render_delegation_card(pane, &key, abs_idx, item, cx);
+            }
             self.render_assistant_chat_item(
                 pane,
                 session,
@@ -6008,6 +6012,7 @@ impl Shell {
                     item.kind == ChatItemKind::Assistant
                         && !work_run::is_divider_item(item)
                         && !work_run::is_task_row(item)
+                        && !super::bot_rows::is_delegation_row(item)
                         && !item.text.trim().is_empty()
                 })
             });
