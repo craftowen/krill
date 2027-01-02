@@ -36,6 +36,9 @@ const HIDE_REAP_WAIT: Duration = Duration::from_millis(100);
 /// background. Registration is a synchronous fseventsd round trip: normally under 1ms, but it
 /// stalled 5.6-6.5s while other watchers churned, past the app's 5s daemon read timeout.
 const SETUP_WAIT: Duration = Duration::from_millis(200);
+/// Shorter wait for passive batched sidebar watches (`!req.force`) so cold setup across
+/// multiple repositories does not stall a connection for `N * 200ms` serially.
+const SETUP_WAIT_PASSIVE: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
@@ -737,7 +740,12 @@ impl Hub {
             guard.apply_prepared(subscriber, req, prepared)
         };
         if let Some(slot) = wait_slot {
-            slot.wait_ready(SETUP_WAIT);
+            let wait = if req.force {
+                SETUP_WAIT
+            } else {
+                SETUP_WAIT_PASSIVE
+            };
+            slot.wait_ready(wait);
             let reply = {
                 let mut guard = crate::session::lock(hub);
                 guard.finish_visible_after_wait(req, &outcome.key, outcome.was_hidden)

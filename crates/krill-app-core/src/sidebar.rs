@@ -2203,15 +2203,39 @@ impl Sidebar {
     }
 
     /// 호스트 섹션 접기/펼치기(OWE-845: `UiExpansionState`에 저장해 재시작 후에도 유지).
+    /// 접혀 있던 원격 호스트를 펼칠 때 끊김/백오프 상태면 즉시 서킷·백오프를 풀고 재연결한다.
     pub fn fold_host(&mut self, host: &HostId, open: Option<bool>, cx: &mut Context<Self>) {
         if !self.disk.initialized {
             self.disk.startup.ui.collapsed_hosts.insert(host.clone());
         }
         let closed = self.collapsed_hosts.contains(host);
-        if open.unwrap_or(closed) {
+        let will_open = open.unwrap_or(closed);
+        if will_open {
             self.collapsed_hosts.remove(host);
         } else {
             self.collapsed_hosts.insert(host.clone());
+        }
+        if closed
+            && will_open
+            && let HostId::Remote(id) = host
+        {
+            let needs_reconnect = self.remote_hosts.iter().any(|r| {
+                r.id == *id && matches!(r.status, HostStatus::Disconnected | HostStatus::AuthFailed)
+            }) || self
+                .remote_poll_pacing
+                .get(id)
+                .is_some_and(|p| p.consecutive_failures > 0);
+            if needs_reconnect {
+                self.persist(cx);
+                self.reconnect_host(host.clone(), cx);
+                return;
+            }
+            if let Some(pacing) = self.remote_poll_pacing.get_mut(id) {
+                pacing.clear_slow_cooldown();
+            }
+            self.forced_remote_hosts.insert(id.clone());
+            self.remote_tasks.remove(id);
+            self.spawn_remote_polling(true, cx);
         }
         self.persist(cx);
     }
@@ -2221,13 +2245,37 @@ impl Sidebar {
         if let HostId::Remote(id) = &host {
             self.remote_poll_pacing.remove(id);
             self.remote_tasks.remove(id);
+            self.forced_remote_hosts.insert(id.clone());
+            if let Some(manager) = &self.remote_manager {
+                manager.clear_backoff(id);
+            }
             if let Some(r) = self.remote_hosts.iter_mut().find(|r| r.id == *id) {
                 r.status = HostStatus::Connecting;
+                if let Some(target) = r.source.as_ref().and_then(|s| s.target()) {
+                    target.reset_backoff();
+                }
             }
         }
         self.rebuild(cx);
         cx.emit(ReconnectHost(host));
         self.start_remote_polling(cx);
+    }
+
+    /// 재연결 요청 완료 또는 연결 복구 직후 해당 원격 호스트의 백오프·대기 타이머를 즉시 깨운다.
+    pub fn wake_remote_hosts(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let mut woke = false;
+        for id in ids {
+            if !self.remote_hosts.iter().any(|r| r.id == *id) {
+                continue;
+            }
+            self.remote_poll_pacing.remove(id);
+            self.remote_tasks.remove(id);
+            self.forced_remote_hosts.insert(id.clone());
+            woke = true;
+        }
+        if woke {
+            self.spawn_remote_polling(false, cx);
+        }
     }
 
     /// [`HostManager`]의 원격 호스트 목록과 상태를 동기화하고 백그라운드 폴링을 시작한다.
@@ -2333,6 +2381,10 @@ impl Sidebar {
                         }
                         if replaced || reconnected {
                             s.remote_poll_pacing.remove(&spec.id);
+                            if reconnected {
+                                // Wake a poller that may be sleeping in a long offline backoff timer.
+                                refreshed_sources.push(spec.id.clone());
+                            }
                         }
                         let force_host = s.forced_remote_hosts.contains(&spec.id);
                         if (entry.source.is_none() || replaced) && (s.visible || force_host) {
@@ -2564,7 +2616,18 @@ impl Sidebar {
         if self.remote_hosts.iter().all(|host| host.source.is_none()) {
             return;
         }
+        let pending_forced: BTreeSet<String> = self
+            .forced_remote_hosts
+            .iter()
+            .filter(|id| {
+                self.remote_hosts
+                    .iter()
+                    .any(|host| host.id == **id && host.source.is_none())
+            })
+            .cloned()
+            .collect();
         let forced_hosts = std::mem::take(&mut self.forced_remote_hosts);
+        self.forced_remote_hosts = pending_forced;
         let visible = self.is_visible();
         let to_spawn: Vec<(String, bool)> = self
             .remote_hosts

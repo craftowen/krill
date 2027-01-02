@@ -1457,3 +1457,130 @@ exit 255
     drop(manager_auth);
     fs::remove_dir_all(&dir).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn offline_probe_uses_short_connect_timeout_and_success_clears_cross_window_offline() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("krill-offline-probe-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let args_log = dir.join("args.log");
+    let script = dir.join("ssh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 255\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let host = RemoteHostSpec {
+        id: "offline-probe".into(),
+        label: "Offline".into(),
+        address: "owen@offline-probe.local".into(),
+        port: None,
+        identity_file: None,
+        remote_socket: None,
+    };
+    let mgr = HostManager::with_ssh_program(dir.clone(), script.into_os_string());
+    mgr.sync_specs(std::slice::from_ref(&host));
+    let key = mgr.offline_key(&host);
+    OFFLINE.lock().unwrap().remove(&key);
+
+    // Normal initial connect uses ConnectTimeout=5.
+    assert!(mgr.ensure_tunnel_socket("offline-probe").is_err());
+    let first_args = fs::read_to_string(&args_log).unwrap();
+    assert!(
+        first_args.contains("ConnectTimeout=5"),
+        "normal connect should keep 5s timeout: {first_args}"
+    );
+
+    // Once host reaches offline threshold, next probe uses shorter ConnectTimeout=3.
+    fs::write(&args_log, "").unwrap();
+    {
+        let slot = mgr.slot("offline-probe").unwrap();
+        let mut s = slot.lock().unwrap();
+        s.failures = OFFLINE_AFTER_FAILURES;
+        s.next_retry_at = None;
+    }
+    OFFLINE.lock().unwrap().remove(&key);
+    assert!(mgr.ensure_tunnel_socket("offline-probe").is_err());
+    let offline_args = fs::read_to_string(&args_log).unwrap();
+    assert!(
+        offline_args.contains("ConnectTimeout=3"),
+        "offline probe should use shorter ConnectTimeout=3: {offline_args}"
+    );
+    assert!(OFFLINE.lock().unwrap().contains_key(&key));
+
+    // Successful IPC clears cross-window OFFLINE immediately.
+    mgr.record_ipc_outcome("offline-probe", true, None);
+    assert!(
+        !OFFLINE.lock().unwrap().contains_key(&key),
+        "recovery must clear cross-window OFFLINE immediately"
+    );
+
+    drop(mgr);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn endpoint_ready_timeout_preserves_bridge_15s_for_normal_connect_and_uses_4s_for_offline_probe() {
+    let sock = ssh::RemoteEndpoint::Socket(PathBuf::from("/tmp/krill.sock"));
+    let bridge = ssh::RemoteEndpoint::Bridge;
+
+    assert_eq!(endpoint_ready_timeout(&sock, false), NORMAL_READY_TIMEOUT);
+    assert_eq!(endpoint_ready_timeout(&sock, true), OFFLINE_READY_TIMEOUT);
+    assert_eq!(endpoint_ready_timeout(&bridge, true), OFFLINE_READY_TIMEOUT);
+    #[cfg(unix)]
+    assert_eq!(
+        endpoint_ready_timeout(&bridge, false),
+        ssh::bridge::READY_TIMEOUT
+    );
+    #[cfg(unix)]
+    assert_eq!(ssh::bridge::READY_TIMEOUT, Duration::from_secs(15));
+    assert_eq!(OFFLINE_READY_TIMEOUT, Duration::from_secs(4));
+}
+
+#[test]
+fn clear_backoff_resets_offline_and_retry_state_without_rotating_epoch() {
+    let host = RemoteHostSpec {
+        id: "clear-bo".into(),
+        label: "Clear".into(),
+        address: "owen@clear-bo.local".into(),
+        port: None,
+        identity_file: None,
+        remote_socket: None,
+    };
+    let mgr = HostManager::new();
+    mgr.sync_specs(std::slice::from_ref(&host));
+    let key = mgr.offline_key(&host);
+    OFFLINE.lock().unwrap().insert(
+        key.clone(),
+        (Instant::now() + Duration::from_secs(60), "down".into()),
+    );
+    let epoch_before = {
+        let slot = mgr.slot("clear-bo").unwrap();
+        let mut s = slot.lock().unwrap();
+        s.failures = OFFLINE_AFTER_FAILURES;
+        s.next_retry_at = Some(Instant::now() + Duration::from_secs(60));
+        s.status = HostStatus::Disconnected;
+        s.transport_epoch.load(Ordering::Acquire)
+    };
+    let target = mgr
+        .target_for(&HostId::Remote("clear-bo".into()), None)
+        .unwrap();
+    target.reset_backoff();
+    assert!(!OFFLINE.lock().unwrap().contains_key(&key));
+    {
+        let slot = mgr.slot("clear-bo").unwrap();
+        let s = slot.lock().unwrap();
+        assert_eq!(s.failures, 0);
+        assert!(s.next_retry_at.is_none());
+        assert_eq!(s.status, HostStatus::Connecting);
+        assert_eq!(s.transport_epoch.load(Ordering::Acquire), epoch_before);
+    }
+}

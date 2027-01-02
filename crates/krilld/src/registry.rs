@@ -2038,7 +2038,9 @@ impl Registry {
                 Ok(Request::WaitStatus { .. }) if n.features & control::FEAT_WAIT_STATUS == 0 => {
                     Reply::Failed(Failure::BadRequest)
                 }
-                Ok(Request::Sidebar) if n.features & control::FEAT_SIDEBAR == 0 => {
+                Ok(Request::Sidebar | Request::SidebarSince { .. })
+                    if n.features & control::FEAT_SIDEBAR == 0 =>
+                {
                     Reply::Failed(Failure::BadRequest)
                 }
                 Ok(Request::Cold { .. }) if n.features & control::FEAT_COLD == 0 => {
@@ -2435,61 +2437,21 @@ impl Registry {
             Request::Close { session } => self.close(peer, session),
             Request::States => Ok(self.states(peer)),
             Request::SessionAccounts => Ok(self.session_accounts(peer)),
-            Request::Sidebar => {
-                let sessions: Vec<_> = {
-                    let st = lock(&self.state);
-                    st.sessions
-                        .iter()
-                        .filter(|_| peer.scope.full())
-                        .map(|(&id, e)| {
-                            let live = !st.exited.contains_key(&id)
-                                && scope::session_of(e.pid, &st.roots) == Some(id);
-                            (id, e.pid, live, e.cwd.clone(), e.session.tap())
-                        })
-                        .collect()
-                };
-                // Use the same fallback as session creation/resume. Windows cannot query another
-                // process's cwd, and a restored engine may not have received a shell report yet.
-                // 한 요청 안에서 같은 raw 경로의 canonicalize 결과를 재사용한다.
-                let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
-                let entries: Vec<_> = sessions
-                    .into_iter()
-                    .map(|(id, pid, live, initial, tap)| {
-                        let cwd = self.resolve_session_cwd(id, pid, live, initial, &tap, |dir| {
-                            if let Some(cached) = canonical_cache.get(&dir) {
-                                return cached.clone();
-                            }
-                            let resolved = canonicalize_sidebar_path(&dir);
-                            canonical_cache.insert(dir, resolved.clone());
-                            resolved
-                        });
-                        (id, cwd)
-                    })
-                    .collect();
-                let state = self.state_dir();
-                let projects_dir = if peer.scope.full() {
-                    state.as_deref()
+            Request::Sidebar => self.build_sidebar_data(peer).map(Reply::Sidebar),
+            Request::SidebarSince { since } => self.build_sidebar_data(peer).map(|data| {
+                let revision = sidebar_data_revision(&data);
+                if since != 0 && revision == since {
+                    Reply::SidebarSince {
+                        revision,
+                        data: None,
+                    }
                 } else {
-                    None
-                };
-                sidebar::snapshot_with_projects(&self.sidebar, &entries, projects_dir).map(
-                    |mut data| {
-                        if peer.scope.full() {
-                            data.closed_sessions = self.closed_sidebar_ranges();
-                        }
-                        if let Some(dir) = state {
-                            data.prompt_histories =
-                                krill_proto::git::load_session_prompt_histories(&dir)
-                                    .into_iter()
-                                    .filter(|(id, _)| {
-                                        data.sessions.iter().any(|s| s.session == *id)
-                                    })
-                                    .collect();
-                        }
-                        Reply::Sidebar(data)
-                    },
-                )
-            }
+                    Reply::SidebarSince {
+                        revision,
+                        data: Some(Box::new(data)),
+                    }
+                }
+            }),
             Request::WorktreeRefs { repo } => {
                 if peer.authorize("worktree-refs", SessionId(0), &self.audit) {
                     Ok(crate::git::worktree_refs::serve(&repo))
@@ -2701,6 +2663,57 @@ impl Registry {
         };
         let st = lock(&self.state);
         st.sessions.get(&id)?.session.tap().size().ok()
+    }
+
+    fn build_sidebar_data(&self, peer: &Peer) -> Result<control::SidebarData, Failure> {
+        let sessions: Vec<_> = {
+            let st = lock(&self.state);
+            st.sessions
+                .iter()
+                .filter(|_| peer.scope.full())
+                .map(|(&id, e)| {
+                    let live = !st.exited.contains_key(&id)
+                        && scope::session_of(e.pid, &st.roots) == Some(id);
+                    (id, e.pid, live, e.cwd.clone(), e.session.tap())
+                })
+                .collect()
+        };
+        // Use the same fallback as session creation/resume. Windows cannot query another
+        // process's cwd, and a restored engine may not have received a shell report yet.
+        // 한 요청 안에서 같은 raw 경로의 canonicalize 결과를 재사용한다.
+        let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let entries: Vec<_> = sessions
+            .into_iter()
+            .map(|(id, pid, live, initial, tap)| {
+                let cwd = self.resolve_session_cwd(id, pid, live, initial, &tap, |dir| {
+                    if let Some(cached) = canonical_cache.get(&dir) {
+                        return cached.clone();
+                    }
+                    let resolved = canonicalize_sidebar_path(&dir);
+                    canonical_cache.insert(dir, resolved.clone());
+                    resolved
+                });
+                (id, cwd)
+            })
+            .collect();
+        let state = self.state_dir();
+        let projects_dir = if peer.scope.full() {
+            state.as_deref()
+        } else {
+            None
+        };
+        sidebar::snapshot_with_projects(&self.sidebar, &entries, projects_dir).map(|mut data| {
+            if peer.scope.full() {
+                data.closed_sessions = self.closed_sidebar_ranges();
+            }
+            if let Some(dir) = state {
+                data.prompt_histories = krill_proto::git::load_session_prompt_histories(&dir)
+                    .into_iter()
+                    .filter(|(id, _)| data.sessions.iter().any(|s| s.session == *id))
+                    .collect();
+            }
+            data
+        })
     }
 
     fn session_cwd(&self, id: SessionId) -> Option<PathBuf> {
@@ -11361,6 +11374,57 @@ pub(crate) const fn agent_state_label(state: control::AgentState) -> &'static st
     }
 }
 
+fn sidebar_data_revision(data: &control::SidebarData) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&data.sessions.len().to_le_bytes());
+    for s in &data.sessions {
+        mix(&s.session.0.to_le_bytes());
+        mix(&s.cwd.len().to_le_bytes());
+        mix(&s.cwd);
+    }
+    mix(&data.repositories.len().to_le_bytes());
+    for r in &data.repositories {
+        mix(&r.repo.len().to_le_bytes());
+        mix(&r.repo);
+        mix(&r.worktrees.len().to_le_bytes());
+        for wt in &r.worktrees {
+            mix(&wt.len().to_le_bytes());
+            mix(wt);
+        }
+    }
+    mix(&data.branches.len().to_le_bytes());
+    for (wt, branch) in &data.branches {
+        mix(&wt.len().to_le_bytes());
+        mix(wt);
+        mix(&branch.len().to_le_bytes());
+        mix(branch.as_bytes());
+    }
+    mix(&data.prompt_histories.len().to_le_bytes());
+    for (id, history) in &data.prompt_histories {
+        mix(&id.0.to_le_bytes());
+        mix(&history.total_turns.to_le_bytes());
+        mix(&history.turns.len().to_le_bytes());
+        for turn in &history.turns {
+            mix(&turn.turn.to_le_bytes());
+            mix(&turn.unix_ns.to_le_bytes());
+            mix(&turn.text.len().to_le_bytes());
+            mix(turn.text.as_bytes());
+        }
+    }
+    mix(&data.closed_sessions.ranges().len().to_le_bytes());
+    for range in data.closed_sessions.ranges() {
+        mix(&range.start.0.to_le_bytes());
+        mix(&range.end.0.to_le_bytes());
+    }
+    h.max(1)
+}
+
 fn read_only(req: &Request) -> bool {
     matches!(
         req,
@@ -11377,6 +11441,7 @@ fn read_only(req: &Request) -> bool {
             | Request::WorktreeRefs { .. }
             | Request::WaitStatus { .. }
             | Request::Sidebar
+            | Request::SidebarSince { .. }
             | Request::AgentLaunch { .. }
             | Request::AgentSettings { permission: None }
             | Request::AgentExplain { .. }

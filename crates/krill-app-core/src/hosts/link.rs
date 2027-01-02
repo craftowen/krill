@@ -59,6 +59,88 @@ impl OwnedChildren {
     }
 }
 
+/// iroh 호스트 연속 실패 백오프(2s → 4s → 8s → 16s → 32s → 60s → 120s → 180s → 300s 상한).
+/// 오프라인 피어가 10~12초 타임아웃으로 수천 번 재시도되지 않게 막고, 연결 복귀·수동 재연결 시 즉시 푼다.
+const LINK_BACKOFF_SCHEDULE: [Duration; 9] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(32),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(180),
+    Duration::from_secs(300),
+];
+const LINK_OFFLINE_PROBE_AFTER_FAILURES: u32 = 3;
+const LINK_TIMEOUTS_BEFORE_BACKOFF: u32 = 2;
+const LINK_NORMAL_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const LINK_OFFLINE_READY_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Default)]
+struct LinkBackoff {
+    failures: u32,
+    consecutive_timeouts: u32,
+    next_retry_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl LinkBackoff {
+    fn delay(failures: u32) -> Duration {
+        let idx = usize::try_from(failures.saturating_sub(1))
+            .unwrap_or(LINK_BACKOFF_SCHEDULE.len() - 1)
+            .min(LINK_BACKOFF_SCHEDULE.len() - 1);
+        LINK_BACKOFF_SCHEDULE
+            .get(idx)
+            .copied()
+            .unwrap_or(Duration::from_secs(300))
+    }
+
+    fn active_error(&self, now: Instant) -> Option<String> {
+        let until = self.next_retry_at?;
+        if now < until {
+            Some(
+                self.last_error
+                    .clone()
+                    .unwrap_or_else(|| text::ERR_UNAVAILABLE.get().to_owned()),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn record_failure(&mut self, error: String, now: Instant) -> Duration {
+        self.consecutive_timeouts = 0;
+        self.failures = self.failures.saturating_add(1);
+        let delay = Self::delay(self.failures);
+        self.next_retry_at = Some(now + delay);
+        self.last_error = Some(error);
+        delay
+    }
+
+    fn record_timeout(&mut self, error: String, now: Instant) -> Option<Duration> {
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        if self.consecutive_timeouts < LINK_TIMEOUTS_BEFORE_BACKOFF {
+            self.last_error = Some(error);
+            return None;
+        }
+        self.consecutive_timeouts = 0;
+        Some(self.record_failure(error, now))
+    }
+
+    fn reset(&mut self) -> bool {
+        let had = self.failures > 0
+            || self.consecutive_timeouts > 0
+            || self.next_retry_at.is_some()
+            || self.last_error.is_some();
+        self.failures = 0;
+        self.consecutive_timeouts = 0;
+        self.next_retry_at = None;
+        self.last_error = None;
+        had
+    }
+}
+
 #[derive(Debug)]
 struct Slot {
     state_dir: PathBuf,
@@ -72,6 +154,8 @@ struct Slot {
     restart: AtomicBool,
     starting: AtomicUsize,
     paired_at_ms: AtomicU64,
+    transport_epoch: AtomicU64,
+    backoff: Mutex<LinkBackoff>,
     owned: Mutex<BTreeSet<u32>>,
     children: Arc<OwnedChildren>,
     suspended: Arc<Mutex<BTreeSet<String>>>,
@@ -150,6 +234,8 @@ impl LinkHosts {
                         restart: AtomicBool::new(false),
                         starting: AtomicUsize::new(0),
                         paired_at_ms: AtomicU64::new(paired_at),
+                        transport_epoch: AtomicU64::new(0),
+                        backoff: Mutex::new(LinkBackoff::default()),
                         owned: Mutex::new(BTreeSet::new()),
                         children: self.children.clone(),
                         suspended: self.suspended.clone(),
@@ -191,6 +277,10 @@ impl LinkHosts {
             if repaired {
                 slot.revoked.store(false, Ordering::Release);
                 slot.restart.store(true, Ordering::Release);
+                slot.reset_backoff();
+            } else if info.status == HostStatus::Connected {
+                // Peer recovered: clear circuit breaker immediately so polls resume without waiting.
+                slot.reset_backoff();
             } else if info.error.is_some()
                 && !slot.restart.load(Ordering::Acquire)
                 && slot.starting.load(Ordering::Acquire) == 0
@@ -279,6 +369,8 @@ impl LinkHosts {
             slot.paired_at_ms.store(paired_at, Ordering::Release);
             slot.revoked.store(false, Ordering::Release);
             slot.restart.store(true, Ordering::Release);
+            slot.reset_backoff();
+            slot.transport_epoch.fetch_add(1, Ordering::Release);
             if let Some(lease) = slot.lease.lock().ok().and_then(|lease| lease.upgrade()) {
                 lease.stop();
             }
@@ -418,6 +510,54 @@ impl Slot {
         self.children.changed.notify_all();
     }
 
+    fn reset_backoff(&self) {
+        if let Ok(mut backoff) = self.backoff.lock() {
+            backoff.reset();
+        }
+    }
+
+    fn record_failure(&self, error: String) -> Duration {
+        self.backoff.lock().map_or(Duration::from_secs(2), |mut b| {
+            b.record_failure(error, Instant::now())
+        })
+    }
+
+    fn record_outcome(&self, ok: bool, err: Option<&io::Error>) {
+        if ok {
+            self.reset_backoff();
+            return;
+        }
+        let Some(err) = err else {
+            return;
+        };
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return;
+        }
+        if err.kind() == io::ErrorKind::TimedOut {
+            if let Ok(mut backoff) = self.backoff.lock() {
+                backoff.record_timeout(err.to_string(), Instant::now());
+            }
+            return;
+        }
+        self.record_failure(err.to_string());
+    }
+
+    fn active_backoff_error(&self) -> Option<String> {
+        self.backoff
+            .lock()
+            .ok()
+            .and_then(|b| b.active_error(Instant::now()))
+    }
+
+    fn ready_timeout(&self) -> Duration {
+        let failures = self.backoff.lock().map_or(0, |b| b.failures);
+        if failures >= LINK_OFFLINE_PROBE_AFTER_FAILURES {
+            LINK_OFFLINE_READY_TIMEOUT
+        } else {
+            LINK_NORMAL_READY_TIMEOUT
+        }
+    }
+
     fn connector(self: &Arc<Self>) -> RemoteConnector {
         let lease = if let Ok(mut cached) = self.lease.lock() {
             if let Some(lease) = cached.upgrade() {
@@ -443,14 +583,34 @@ impl Slot {
             })
         };
         let connect = lease.clone();
-        let errors = lease;
+        let errors = lease.clone();
+        let epoch_slot = self.clone();
+        let outcome_slot = self.clone();
+        let epoch_outcome_slot = self.clone();
+        let reset_slot = self.clone();
         let lifetime = self.clone();
-        RemoteConnector::new(move || connect.ensure(), |_, _| {})
-            .with_error_mapper(move |err| errors.user_error(&err))
-            .with_lifetime(self.identity.clone(), move || {
-                !lifetime.removed.load(Ordering::Acquire)
-                    && !lifetime.closed.load(Ordering::Acquire)
-            })
+        RemoteConnector::new(move || connect.ensure(), {
+            move |ok, err| {
+                outcome_slot.record_outcome(ok, err);
+            }
+        })
+        .with_ensure_socket_epoch(move || {
+            let sock = lease.ensure()?;
+            let epoch = lease.slot.transport_epoch.load(Ordering::Acquire);
+            Ok((sock, epoch))
+        })
+        .with_epoch_outcome(move |expected_epoch, ok, err| {
+            if epoch_outcome_slot.transport_epoch.load(Ordering::Acquire) != expected_epoch {
+                return;
+            }
+            epoch_outcome_slot.record_outcome(ok, err);
+        })
+        .with_transport_epoch(move || epoch_slot.transport_epoch.load(Ordering::Acquire))
+        .with_reset_backoff(move || reset_slot.reset_backoff())
+        .with_error_mapper(move |err| errors.user_error(&err))
+        .with_lifetime(self.identity.clone(), move || {
+            !lifetime.removed.load(Ordering::Acquire) && !lifetime.closed.load(Ordering::Acquire)
+        })
     }
 }
 
@@ -515,11 +675,18 @@ impl Lease {
             .map_err(io::Error::other)?;
         let _starting = Starting::enter(&self.slot.starting);
         let restart = self.slot.restart.swap(false, Ordering::AcqRel);
-        if !restart && self.slot.revoked.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                text::ERR_REVOKED.get(),
-            ));
+        if restart {
+            self.slot.reset_backoff();
+        } else {
+            if self.slot.revoked.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    text::ERR_REVOKED.get(),
+                ));
+            }
+            if let Some(message) = self.slot.active_backoff_error() {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, message));
+            }
         }
         let mut child = self
             .child
@@ -603,7 +770,11 @@ impl Lease {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|err| self.user_error(&err))?;
+                .map_err(|err| {
+                    let mapped = self.user_error(&err);
+                    self.slot.record_failure(mapped.to_string());
+                    mapped
+                })?;
             self.slot
                 .owned
                 .lock()
@@ -614,7 +785,7 @@ impl Lease {
             *child = Some(process);
             self.child_generation.store(generation, Ordering::Release);
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + self.slot.ready_timeout();
         loop {
             if self.slot.closed.load(Ordering::Acquire)
                 || self.generation.load(Ordering::Acquire) != generation
@@ -626,16 +797,21 @@ impl Lease {
             {
                 self.slot.forget_child(process.id());
                 *child = None;
-                return Err(self.user_error(&io::Error::from(io::ErrorKind::ConnectionRefused)));
+                let mapped = self.user_error(&io::Error::from(io::ErrorKind::ConnectionRefused));
+                self.slot.record_failure(mapped.to_string());
+                return Err(mapped);
             }
             if socket.exists()
                 && krill_link_core::host_status(&self.slot.state_dir, &self.slot.host.id)
                     .is_ok_and(|status| status.pid == child.as_ref().map(Child::id))
             {
+                self.slot.reset_backoff();
                 return Ok(socket);
             }
             if Instant::now() >= deadline {
-                return Err(self.user_error(&io::Error::from(io::ErrorKind::TimedOut)));
+                let mapped = self.user_error(&io::Error::from(io::ErrorKind::TimedOut));
+                self.slot.record_failure(mapped.to_string());
+                return Err(mapped);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1081,6 +1257,8 @@ mod tests {
             restart: AtomicBool::new(false),
             starting: AtomicUsize::new(0),
             paired_at_ms: AtomicU64::new(0),
+            transport_epoch: AtomicU64::new(0),
+            backoff: Mutex::new(LinkBackoff::default()),
             owned: Mutex::new(BTreeSet::new()),
             children: Arc::new(OwnedChildren::default()),
             suspended: Arc::new(Mutex::new(BTreeSet::new())),
@@ -1415,6 +1593,8 @@ mod tests {
                 restart: AtomicBool::new(false),
                 starting: AtomicUsize::new(0),
                 paired_at_ms: AtomicU64::new(0),
+                transport_epoch: AtomicU64::new(0),
+                backoff: Mutex::new(LinkBackoff::default()),
                 suspended: Arc::clone(&service.suspended),
             });
             service
@@ -1638,6 +1818,146 @@ mod tests {
         // Matching PID removes the file.
         clear_status_file_if_pid(&dir, host_id, 999_002);
         assert!(!status_path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn link_backoff_escalates_caps_at_300s_and_resets_immediately_on_recovery() {
+        assert_eq!(LinkBackoff::delay(1), Duration::from_secs(2));
+        assert_eq!(LinkBackoff::delay(2), Duration::from_secs(4));
+        assert_eq!(LinkBackoff::delay(3), Duration::from_secs(8));
+        assert_eq!(LinkBackoff::delay(6), Duration::from_secs(60));
+        assert_eq!(LinkBackoff::delay(7), Duration::from_secs(120));
+        assert_eq!(LinkBackoff::delay(8), Duration::from_secs(180));
+        assert_eq!(LinkBackoff::delay(9), Duration::from_secs(300));
+        assert_eq!(LinkBackoff::delay(99), Duration::from_secs(300));
+
+        let now = Instant::now();
+        let mut backoff = LinkBackoff::default();
+        assert!(backoff.active_error(now).is_none());
+        let d1 = backoff.record_failure("offline".into(), now);
+        assert_eq!(d1, Duration::from_secs(2));
+        assert_eq!(backoff.active_error(now).as_deref(), Some("offline"));
+        assert!(backoff.active_error(now + Duration::from_secs(2)).is_none());
+
+        assert!(backoff.reset());
+        assert_eq!(backoff.failures, 0);
+        assert!(backoff.active_error(now).is_none());
+        assert!(!backoff.reset());
+    }
+
+    #[test]
+    fn link_backoff_tolerates_single_timeout_before_engaging_circuit_breaker() {
+        let now = Instant::now();
+        let mut backoff = LinkBackoff::default();
+        // Single slow RPC timeout does not engage backoff or lower ready timeout.
+        assert_eq!(backoff.record_timeout("slow rpc".into(), now), None);
+        assert_eq!(backoff.failures, 0);
+        assert!(backoff.active_error(now).is_none());
+
+        // Success clears the timeout streak.
+        assert!(backoff.reset());
+        assert_eq!(backoff.consecutive_timeouts, 0);
+        assert_eq!(backoff.record_timeout("slow rpc".into(), now), None);
+        assert!(backoff.active_error(now).is_none());
+
+        // Second consecutive timeout engages backoff.
+        assert_eq!(
+            backoff.record_timeout("slow rpc again".into(), now),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(backoff.failures, 1);
+        assert_eq!(backoff.active_error(now).as_deref(), Some("slow rpc again"));
+
+        // Non-timeout real failure engages backoff immediately and clears timeout streak.
+        assert!(backoff.reset());
+        assert_eq!(backoff.record_timeout("slow".into(), now), None);
+        assert_eq!(
+            backoff.record_failure("refused".into(), now),
+            Duration::from_secs(2)
+        );
+        assert_eq!(backoff.consecutive_timeouts, 0);
+        assert_eq!(backoff.failures, 1);
+    }
+
+    #[test]
+    fn link_lease_short_circuits_during_backoff_and_paired_resets_immediately() {
+        let dir = std::env::temp_dir().join(format!("krill-link-cb-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = krill_link_core::RemoteHost {
+            id: "cb-host".into(),
+            name: "CB".into(),
+            node_id: "a".repeat(64),
+            relay_url: None,
+            addr_hints: Vec::new(),
+            added_at: 0,
+        };
+        krill_link_core::save_hosts(&dir, std::slice::from_ref(&host)).unwrap();
+        let missing_bin = dir.join("missing-krill-link");
+        let service = LinkHosts::shared(dir.clone(), missing_bin);
+        let hosts = service.registrations().unwrap();
+        let target = hosts[0].target();
+        let hello =
+            krill_proto::daemon::client_hello(krill_proto::ipc::ClientRole::App, "link-cb-test");
+
+        // First attempt records failure and engages backoff.
+        assert!(target.connect(&hello).is_err());
+        let slot = service
+            .slots
+            .lock()
+            .unwrap()
+            .get("cb-host")
+            .unwrap()
+            .clone();
+        assert!(slot.active_backoff_error().is_some());
+        let epoch_before = target.transport_epoch();
+
+        // Second attempt while in backoff fails fast without spawning.
+        let started = Instant::now();
+        let err = target.connect(&hello).unwrap_err();
+        assert!(
+            matches!(err, krill_proto::daemon::Error::Io(ref e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // Manual reconnect / re-pair clears backoff immediately and advances transport epoch.
+        service.paired("cb-host");
+        assert!(slot.active_backoff_error().is_none());
+        assert!(target.transport_epoch() > epoch_before);
+
+        // Reporting failure 3 times lowers ready_timeout for offline probes.
+        for _ in 0..LINK_OFFLINE_PROBE_AFTER_FAILURES {
+            slot.record_failure("offline".into());
+        }
+        assert_eq!(slot.ready_timeout(), LINK_OFFLINE_READY_TIMEOUT);
+
+        // Connected status in registrations() immediately clears circuit breaker.
+        let status_path = krill_link_core::host_status_path(&dir, "cb-host").unwrap();
+        std::fs::create_dir_all(status_path.parent().unwrap()).unwrap();
+        let status = krill_link_core::HostTunnelStatus {
+            host_id: "cb-host".into(),
+            host_name: "CB".into(),
+            node_id: "node-cb".into(),
+            socket_path: krill_link_core::host_socket_path(&dir, "cb-host").unwrap(),
+            state: krill_link_core::TunnelState::Connected,
+            route: krill_link_core::RouteKind::Direct,
+            remote_addr: None,
+            rtt_ms: None,
+            reconnect_attempt: 0,
+            updated_at_ms: now_unix_ms(),
+            pid: Some(12345),
+            build: krill_proto::build_id().to_owned(),
+            last_error: None,
+            last_error_kind: None,
+            streams: Vec::new(),
+        };
+        std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+        let _ = service.registrations().unwrap();
+        assert!(slot.active_backoff_error().is_none());
+        assert_eq!(slot.ready_timeout(), LINK_NORMAL_READY_TIMEOUT);
+
+        service.shutdown();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

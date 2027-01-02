@@ -316,6 +316,11 @@ pub enum Request {
     SetUiPrefs {
         prefs: UiPrefs,
     },
+    /// `FEAT_SIDEBAR` required. Returns [`Reply::SidebarSince`] with `data: None` when the
+    /// daemon's sidebar revision matches `since`, avoiding full payload retransmission.
+    SidebarSince {
+        since: u64,
+    },
 }
 
 /// Maximum UTF-8 byte length of [`UiPrefs::language`].
@@ -1632,6 +1637,11 @@ pub enum Reply {
     },
     /// [`Request::GetUiPrefs`] / [`Request::SetUiPrefs`]의 응답(Item #59).
     UiPrefs(UiPrefs),
+    /// [`Request::SidebarSince`]의 응답. `data`가 `None`이면 `since`와 동일한 스냅샷이다.
+    SidebarSince {
+        revision: u64,
+        data: Option<Box<SidebarData>>,
+    },
 }
 
 /// Maximum number of diagnostic string entries attached to an explain trace.
@@ -1913,6 +1923,78 @@ impl Msg for Request {
 }
 /// Postcard variant discriminant for [`Reply::Bot`] (0-indexed variant 33).
 const REPLY_BOT_TAG: u8 = 33;
+/// Postcard variant discriminant for [`Reply::SidebarSince`] (0-indexed variant 46).
+const REPLY_SIDEBAR_SINCE_TAG: u8 = 46;
+
+fn append_sidebar_tail(body: &mut Vec<u8>, data: &SidebarData) -> Result<(), crate::ipc::Error> {
+    let has_closed = !data.closed_sessions.is_empty();
+    if !data.branches.is_empty() || !data.prompt_histories.is_empty() || has_closed {
+        body.extend(postcard::to_stdvec(&data.branches).map_err(crate::ipc::Error::Codec)?);
+    }
+    if !data.prompt_histories.is_empty() || has_closed {
+        body.extend(postcard::to_stdvec(&data.prompt_histories).map_err(crate::ipc::Error::Codec)?);
+    }
+    if has_closed {
+        body.extend(
+            postcard::to_stdvec(data.closed_sessions.ranges()).map_err(crate::ipc::Error::Codec)?,
+        );
+    }
+    Ok(())
+}
+
+fn decode_sidebar_tail(rest: &[u8], data: &mut SidebarData) -> Result<(), crate::ipc::Error> {
+    let (Branches(branches), tail) =
+        postcard::take_from_bytes::<Branches>(rest).map_err(crate::ipc::Error::Codec)?;
+    let branches: Vec<_> = branches
+        .into_iter()
+        .map(|Branch(path, branch)| (path, branch))
+        .collect();
+    if branches.len() > 512
+        || branches.iter().any(|(path, branch)| {
+            path.is_empty()
+                || path.len() > 4096
+                || branch.is_empty()
+                || branch.len() > MAX_TITLE_TEXT
+        })
+    {
+        return Err(crate::ipc::Error::Codec(
+            postcard::Error::DeserializeBadEncoding,
+        ));
+    }
+    data.branches = branches;
+    if !tail.is_empty() {
+        let (histories, tail) =
+            postcard::take_from_bytes::<PromptHistories>(tail).map_err(crate::ipc::Error::Codec)?;
+        data.prompt_histories = histories
+            .0
+            .into_iter()
+            .map(|PromptHistory(id, history)| {
+                (
+                    id,
+                    crate::git::SessionPromptHistory {
+                        total_turns: history.total_turns,
+                        turns: history
+                            .turns
+                            .into_iter()
+                            .map(|turn| crate::git::SessionPromptTurn {
+                                text: turn.text,
+                                unix_ns: turn.unix_ns,
+                                turn: turn.turn,
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        if !tail.is_empty() {
+            let (ClosedWire(ranges), _) =
+                postcard::take_from_bytes::<ClosedWire>(tail).map_err(crate::ipc::Error::Codec)?;
+            data.closed_sessions = ClosedSessionRanges::from_canonical_wire(ranges)
+                .map_err(|_| crate::ipc::Error::Codec(postcard::Error::DeserializeBadEncoding))?;
+        }
+    }
+    Ok(())
+}
 
 impl Msg for Reply {
     const KIND: u8 = kind::REPLY;
@@ -1991,22 +2073,15 @@ impl Msg for Reply {
         }
         if let Self::Sidebar(data) = self {
             let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
-            let has_closed = !data.closed_sessions.is_empty();
-            if !data.branches.is_empty() || !data.prompt_histories.is_empty() || has_closed {
-                body.extend(postcard::to_stdvec(&data.branches).map_err(crate::ipc::Error::Codec)?);
-            }
-            if !data.prompt_histories.is_empty() || has_closed {
-                body.extend(
-                    postcard::to_stdvec(&data.prompt_histories)
-                        .map_err(crate::ipc::Error::Codec)?,
-                );
-            }
-            if has_closed {
-                body.extend(
-                    postcard::to_stdvec(data.closed_sessions.ranges())
-                        .map_err(crate::ipc::Error::Codec)?,
-                );
-            }
+            append_sidebar_tail(&mut body, data)?;
+            return crate::ipc::encode_frame(Self::KIND, &body);
+        }
+        if let Self::SidebarSince {
+            data: Some(data), ..
+        } = self
+        {
+            let mut body = postcard::to_stdvec(self).map_err(crate::ipc::Error::Codec)?;
+            append_sidebar_tail(&mut body, data)?;
             return crate::ipc::encode_frame(Self::KIND, &body);
         }
         if let Self::Bot(resp) = self {
@@ -2140,62 +2215,20 @@ impl Msg for Reply {
             }
             return Ok(reply);
         }
-        if kind == Self::KIND && body.first() == Some(&14) {
+        if kind == Self::KIND && matches!(body.first().copied(), Some(14 | REPLY_SIDEBAR_SINCE_TAG))
+        {
             let (mut reply, rest) =
                 postcard::take_from_bytes::<Self>(body).map_err(crate::ipc::Error::Codec)?;
-            if !rest.is_empty()
-                && let Self::Sidebar(data) = &mut reply
-            {
-                let (Branches(branches), tail) = postcard::take_from_bytes::<Branches>(rest)
-                    .map_err(crate::ipc::Error::Codec)?;
-                let branches: Vec<_> = branches
-                    .into_iter()
-                    .map(|Branch(path, branch)| (path, branch))
-                    .collect();
-                if branches.len() > 512
-                    || branches.iter().any(|(path, branch)| {
-                        path.is_empty()
-                            || path.len() > 4096
-                            || branch.is_empty()
-                            || branch.len() > MAX_TITLE_TEXT
-                    })
-                {
-                    return Err(crate::ipc::Error::Codec(
-                        postcard::Error::DeserializeBadEncoding,
-                    ));
-                }
-                data.branches = branches;
-                if !tail.is_empty() {
-                    let (histories, tail) = postcard::take_from_bytes::<PromptHistories>(tail)
-                        .map_err(crate::ipc::Error::Codec)?;
-                    data.prompt_histories = histories
-                        .0
-                        .into_iter()
-                        .map(|PromptHistory(id, history)| {
-                            (
-                                id,
-                                crate::git::SessionPromptHistory {
-                                    total_turns: history.total_turns,
-                                    turns: history
-                                        .turns
-                                        .into_iter()
-                                        .map(|turn| crate::git::SessionPromptTurn {
-                                            text: turn.text,
-                                            unix_ns: turn.unix_ns,
-                                            turn: turn.turn,
-                                        })
-                                        .collect(),
-                                },
-                            )
-                        })
-                        .collect();
-                    if !tail.is_empty() {
-                        let (ClosedWire(ranges), _) = postcard::take_from_bytes::<ClosedWire>(tail)
-                            .map_err(crate::ipc::Error::Codec)?;
-                        data.closed_sessions = ClosedSessionRanges::from_canonical_wire(ranges)
-                            .map_err(|_| {
-                                crate::ipc::Error::Codec(postcard::Error::DeserializeBadEncoding)
-                            })?;
+            if !rest.is_empty() {
+                match &mut reply {
+                    Self::Sidebar(data) => decode_sidebar_tail(rest, data)?,
+                    Self::SidebarSince {
+                        data: Some(data), ..
+                    } => decode_sidebar_tail(rest, data)?,
+                    _ => {
+                        return Err(crate::ipc::Error::Codec(
+                            postcard::Error::DeserializeBadEncoding,
+                        ));
                     }
                 }
             }

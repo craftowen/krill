@@ -217,17 +217,43 @@ impl SshOptions {
 
     /// 소켓 포워딩 터널(`Tunnel::start`)용 ssh 인자 목록.
     pub fn tunnel_args(&self, local: &Path, remote: &Path) -> Vec<String> {
-        let effective = effective_config(&self.destination, self.port);
-        self.tunnel_args_with_config(local, remote, effective.as_deref())
+        self.tunnel_args_with_timeout(local, remote, 10)
     }
 
+    /// 소켓 포워딩 터널(`Tunnel::start`)용 ssh 인자 목록(커스텀 `ConnectTimeout` 지정).
+    pub fn tunnel_args_with_timeout(
+        &self,
+        local: &Path,
+        remote: &Path,
+        connect_timeout_secs: u16,
+    ) -> Vec<String> {
+        let effective = effective_config(&self.destination, self.port);
+        self.tunnel_args_with_config_and_timeout(
+            local,
+            remote,
+            effective.as_deref(),
+            connect_timeout_secs,
+        )
+    }
+
+    #[cfg(test)]
     fn tunnel_args_with_config(
         &self,
         local: &Path,
         remote: &Path,
         effective: Option<&str>,
     ) -> Vec<String> {
-        let mut args = self.common_args_with_config(10, effective);
+        self.tunnel_args_with_config_and_timeout(local, remote, effective, 10)
+    }
+
+    fn tunnel_args_with_config_and_timeout(
+        &self,
+        local: &Path,
+        remote: &Path,
+        effective: Option<&str>,
+        connect_timeout_secs: u16,
+    ) -> Vec<String> {
+        let mut args = self.common_args_with_config(connect_timeout_secs, effective);
         let forward = format!("{}:{}", local.display(), remote.display());
         args.extend([
             "-o".to_owned(),
@@ -251,12 +277,26 @@ impl SshOptions {
 
     /// 원격 `$HOME`·소켓 번들 조회([`remote_query`])용 ssh 인자 목록.
     pub fn remote_home_args(&self) -> Vec<String> {
-        let effective = effective_config(&self.destination, self.port);
-        self.remote_home_args_with_config(effective.as_deref())
+        self.remote_home_args_with_timeout(5)
     }
 
+    /// 원격 `$HOME`·소켓 번들 조회([`remote_query`])용 ssh 인자 목록(커스텀 `ConnectTimeout` 지정).
+    pub fn remote_home_args_with_timeout(&self, connect_timeout_secs: u16) -> Vec<String> {
+        let effective = effective_config(&self.destination, self.port);
+        self.remote_home_args_with_config_and_timeout(effective.as_deref(), connect_timeout_secs)
+    }
+
+    #[cfg(test)]
     fn remote_home_args_with_config(&self, effective: Option<&str>) -> Vec<String> {
-        let mut args = self.common_args_with_config(5, effective);
+        self.remote_home_args_with_config_and_timeout(effective, 5)
+    }
+
+    fn remote_home_args_with_config_and_timeout(
+        &self,
+        effective: Option<&str>,
+        connect_timeout_secs: u16,
+    ) -> Vec<String> {
+        let mut args = self.common_args_with_config(connect_timeout_secs, effective);
         args.extend([self.destination.clone(), remote_query()]);
         args
     }
@@ -610,6 +650,22 @@ pub fn resolve_remote_endpoint_with_linger_and_program(
     opts: &SshOptions,
     ssh_bin: &std::ffi::OsStr,
 ) -> io::Result<(RemoteEndpoint, crate::managed::LingerStatus)> {
+    resolve_remote_endpoint_with_linger_program_and_timeouts(
+        opts,
+        ssh_bin,
+        5,
+        Duration::from_secs(30),
+    )
+}
+
+/// 커스텀 `ConnectTimeout`·명령 상한으로 원격 엔드포인트와 Linux linger 상태를 조회한다.
+/// 오프라인 서킷 브레이커 프로브에서는 짧은 타임아웃을 써서 백그라운드 워커 점유를 줄인다.
+pub fn resolve_remote_endpoint_with_linger_program_and_timeouts(
+    opts: &SshOptions,
+    ssh_bin: &std::ffi::OsStr,
+    connect_timeout_secs: u16,
+    query_timeout: Duration,
+) -> io::Result<(RemoteEndpoint, crate::managed::LingerStatus)> {
     if let Some(sock) = explicit_remote_socket(opts)? {
         return Ok((
             RemoteEndpoint::Socket(sock),
@@ -617,14 +673,21 @@ pub fn resolve_remote_endpoint_with_linger_and_program(
         ));
     }
     opts.validate()?;
-    let out = run_ssh_output(ssh_bin, &opts.remote_home_args(), Duration::from_secs(30))?;
+    let out = run_ssh_output(
+        ssh_bin,
+        &opts.remote_home_args_with_timeout(connect_timeout_secs),
+        query_timeout,
+    )?;
     if out.status.success() {
         let home = String::from_utf8(out.stdout)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let linger = parse_remote_query_linger(&home);
         return remote_socket_for_home(&home).map(|sock| (RemoteEndpoint::Socket(sock), linger));
     }
-    if bridge::reached_remote(out.status) && bridge::probe(opts, ssh_bin)?.is_some() {
+    if bridge::reached_remote(out.status)
+        && bridge::probe_with_timeouts(opts, ssh_bin, connect_timeout_secs, query_timeout)?
+            .is_some()
+    {
         return Ok((
             RemoteEndpoint::Bridge,
             crate::managed::LingerStatus::NotApplicable,
@@ -943,15 +1006,67 @@ impl Tunnel {
         remote: &RemoteEndpoint,
         ssh_bin: &std::ffi::OsStr,
     ) -> io::Result<Self> {
+        #[cfg(unix)]
+        let ready_timeout = match remote {
+            RemoteEndpoint::Socket(_) => READY_TIMEOUT,
+            RemoteEndpoint::Bridge => bridge::READY_TIMEOUT,
+        };
+        #[cfg(not(unix))]
+        let ready_timeout = Duration::from_secs(10);
+        Self::start_endpoint_with_program_and_timeouts(
+            opts,
+            local,
+            remote,
+            ssh_bin,
+            10,
+            ready_timeout,
+        )
+    }
+
+    /// 커스텀 `ConnectTimeout`·준비 대기 상한으로 소켓 포워딩 또는 원격 중계 터널을 연다.
+    pub fn start_endpoint_with_program_and_timeouts(
+        opts: &SshOptions,
+        local: PathBuf,
+        remote: &RemoteEndpoint,
+        ssh_bin: &std::ffi::OsStr,
+        connect_timeout_secs: u16,
+        ready_timeout: Duration,
+    ) -> io::Result<Self> {
         match remote {
-            RemoteEndpoint::Socket(path) => Self::start_at_with_program(opts, local, path, ssh_bin),
+            RemoteEndpoint::Socket(path) => {
+                #[cfg(unix)]
+                {
+                    Self::start_at_with_program_and_timeouts(
+                        opts,
+                        local,
+                        path,
+                        ssh_bin,
+                        connect_timeout_secs,
+                        ready_timeout,
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (connect_timeout_secs, ready_timeout);
+                    Self::start_at_with_program(opts, local, path, ssh_bin)
+                }
+            }
             #[cfg(unix)]
-            RemoteEndpoint::Bridge => Self::start_bridge_with_program(opts, local, ssh_bin),
+            RemoteEndpoint::Bridge => Self::start_bridge_with_program_and_timeouts(
+                opts,
+                local,
+                ssh_bin,
+                connect_timeout_secs,
+                ready_timeout,
+            ),
             #[cfg(windows)]
-            RemoteEndpoint::Bridge => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "connecting to a Windows remote host from Windows is not supported yet",
-            )),
+            RemoteEndpoint::Bridge => {
+                let _ = (connect_timeout_secs, ready_timeout);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "connecting to a Windows remote host from Windows is not supported yet",
+                ))
+            }
         }
     }
 
@@ -969,6 +1084,17 @@ impl Tunnel {
         remote: &Path,
         ssh_bin: &std::ffi::OsStr,
     ) -> io::Result<Self> {
+        Self::start_at_with_program_and_timeouts(opts, local, remote, ssh_bin, 10, READY_TIMEOUT)
+    }
+
+    pub fn start_at_with_program_and_timeouts(
+        opts: &SshOptions,
+        local: PathBuf,
+        remote: &Path,
+        ssh_bin: &std::ffi::OsStr,
+        connect_timeout_secs: u16,
+        ready_timeout: Duration,
+    ) -> io::Result<Self> {
         opts.validate()?;
         if !valid_local_socket(&local) || !remote.to_str().is_some_and(valid_remote_socket) {
             return Err(io::Error::new(
@@ -984,7 +1110,7 @@ impl Tunnel {
         let mut cmd = Command::new(ssh_bin);
         scrub_local_locale_env(&mut cmd);
         let mut child = cmd
-            .args(opts.tunnel_args(&local, remote))
+            .args(opts.tunnel_args_with_timeout(&local, remote, connect_timeout_secs))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1030,7 +1156,7 @@ impl Tunnel {
                 ),
             }
         };
-        let deadline = Instant::now() + READY_TIMEOUT;
+        let deadline = Instant::now() + ready_timeout;
         loop {
             if local.exists() {
                 if let Some(status) = child.try_wait()? {
@@ -1070,16 +1196,40 @@ impl Tunnel {
     }
 
     /// 원격 중계 터널: 로컬 소켓 연결마다 원격 `krill __bridge`를 실행한다([`RemoteEndpoint::Bridge`]).
+    #[cfg(test)]
     pub fn start_bridge_with_program(
         opts: &SshOptions,
         local: PathBuf,
         ssh_bin: &std::ffi::OsStr,
     ) -> io::Result<Self> {
+        Self::start_bridge_with_program_and_timeouts(
+            opts,
+            local,
+            ssh_bin,
+            10,
+            bridge::READY_TIMEOUT,
+        )
+    }
+
+    pub fn start_bridge_with_program_and_timeouts(
+        opts: &SshOptions,
+        local: PathBuf,
+        ssh_bin: &std::ffi::OsStr,
+        connect_timeout_secs: u16,
+        ready_timeout: Duration,
+    ) -> io::Result<Self> {
         opts.validate()?;
         prepare_local(&local)?;
         let listener = UnixListener::bind(&local)?;
         let control = bridge::control_path(&local);
-        match bridge::Relay::start(opts, listener, control.as_deref(), ssh_bin) {
+        match bridge::Relay::start_with_timeout(
+            opts,
+            listener,
+            control.as_deref(),
+            ssh_bin,
+            connect_timeout_secs,
+            ready_timeout,
+        ) {
             Ok((child, relay)) => Ok(Self {
                 child,
                 socket: local,
