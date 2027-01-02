@@ -217,6 +217,7 @@ function fixture(options = {}) {
   if (options.voice) sandbox.KrillMobile.voice = options.voice;
   if (options.botsUi) sandbox.KrillMobile.botsUi = options.botsUi;
   if (options.localDb) sandbox.KrillMobile.localDb = options.localDb;
+  if (options.chatStorage) sandbox.KrillMobile.chatStorage = options.chatStorage;
   if (options.outbox) sandbox.KrillMobile.outbox = options.outbox;
   if (options.extraCtx) Object.assign(ctx, options.extraCtx);
   if (options.orchestration) state.snapshot.orchestration = options.orchestration;
@@ -920,7 +921,7 @@ async function renderBudgets() {
   await flush();
   cache.dispose();
   cache.state.chatCache.clear();
-  for (let n = 0; n < 20; n++)
+  for (let n = 0; n < 30; n++)
     cache.state.chatCache.set(n, { items: [], retainedBytes: 100 });
   cache.state.drafts.set(0, "unsent");
   cache.state.chatCache.get(1).photo = { status: "ready" };
@@ -929,9 +930,9 @@ async function renderBudgets() {
   cache.state.chatCache.get(4).live = { items: [], offset: 1 };
   cache.state.chatCache.get(5).questionDraft = { selected: [1] };
   cache.M.chat.pruneCache(cache.state);
-  assert.equal(cache.state.chatCache.size, 8);
+  assert.equal(cache.state.chatCache.size, 24);
   for (const n of [0, 1, 2, 3, 4, 5]) assert(cache.state.chatCache.has(n));
-  cache.state.chatCache.set(99, { retainedBytes: 9 * 1024 * 1024 });
+  cache.state.chatCache.set(99, { retainedBytes: 25 * 1024 * 1024 });
   cache.M.chat.pruneCache(cache.state);
   assert(
     !cache.state.chatCache.has(99),
@@ -4982,6 +4983,8 @@ async function main() {
   await botParallelSends();
   await botWorkRows();
   await delegationAndMentionRegressions();
+  await chatStorageHydrateAndDeltaSync();
+  await chatCacheSafetyRegressions();
 }
 
 async function agyStartupAndModelApplyUx() {
@@ -14097,6 +14100,227 @@ async function delegationAndMentionRegressions() {
     fNoCap.dispose();
   }
   console.log("PASS delegationAndMentionRegressions: backoff, active refresh, terminal stop, push reset, choiceIndex preservation, no unsupported flicker");
+}
+async function chatStorageHydrateAndDeltaSync() {
+  const rpcCalls = [];
+  const written = [];
+  const stored = {
+    key: "scope-test\0" + "7",
+    scope: "scope-test",
+    host: "h1",
+    sessionId: 7,
+    at: Date.now() - 1000,
+    agent: "claude",
+    bound: true,
+    offset: 120,
+    generation: "gen-1",
+    pages: [{ start: 0, next: 120 }],
+    items: [{ id: "c1", kind: "assistant", text: "Cached hello" }],
+  };
+  let nextPollReply = {
+    bound: true,
+    generation: "gen-1",
+    page_start: 120,
+    next_offset: 140,
+    agent: "claude",
+    items: [{ id: "c2", kind: "assistant", text: "Delta world" }],
+  };
+  const f = fixture({
+    capabilities: { chat_tail: true },
+    chatStorage: {
+      peek: () => null,
+      read: async (scope, sid) => (scope === "scope-test" && sid === 7 ? stored : null),
+      write: async (rec) => { written.push(rec); return true; },
+      remove: async () => true,
+    },
+    extraCtx: {
+      getConnections: () => [{ id: "h1", active: true, cacheScope: "scope-test" }],
+    },
+    handler: async (req) => {
+      rpcCalls.push(req);
+      if (req.action === "chat_poll") return nextPollReply;
+      return {};
+    },
+  });
+  await flush();
+  await flush();
+  const findByClass = (node, cls) => {
+    if (!node) return null;
+    if (String(node.className || "").split(/\s+/).includes(cls)) return node;
+    for (const c of node.children || []) {
+      const hit = findByClass(c, cls);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const firstPoll = rpcCalls.find((r) => r.action === "chat_poll");
+  assert(firstPoll, "chat_poll runs after async chatStorage hydration");
+  assert.equal(firstPoll.offset, 120, "hydrated chat sends offset delta poll");
+  assert.equal(firstPoll.latest, undefined, "hydrated chat omits latest:true on first poll");
+  assert.equal(findByClass(f.root, "chat-skeleton").hidden, true, "skeleton stays hidden after IDB hydration");
+  assert(findByClass(f.root, "chat-feed").textContent.includes("Cached hello"), "cached message rendered immediately");
+  assert(findByClass(f.root, "chat-feed").textContent.includes("Delta world"), "delta message appended");
+  // Trigger debounce flush (200ms timer) and verify chatStorage.write received updated transcript.
+  for (const [k, fn] of [...f.timers]) { f.timers.delete(k); (typeof fn === "function" ? fn : fn?.fn)?.(); }
+  await flush();
+  assert(written.length >= 1, "debounced chatStorage.write persists updated transcript");
+  assert.equal(written.at(-1).offset, 140, "persisted offset reflects latest delta");
+  // Generation mismatch / reset triggers automatic latest:true fallback and refreshes cache.
+  rpcCalls.length = 0;
+  nextPollReply = { bound: true, generation: "gen-2", reset: true, page_start: 0, next_offset: 10, agent: "claude", items: [{ id: "r1", kind: "assistant", text: "Fresh tail" }] };
+  await f.entry.pollNow();
+  await flush();
+  const polls = rpcCalls.filter((r) => r.action === "chat_poll");
+  assert(polls.some((r) => r.latest === true), "generation mismatch falls back to latest:true");
+  assert(findByClass(f.root, "chat-feed").textContent.includes("Fresh tail"), "fresh tail replaces stale cache");
+  f.dispose();
+  console.log("PASS chatStorage instant restore + offset delta poll + generation mismatch fallback");
+}
+async function chatCacheSafetyRegressions() {
+  const findByClass = (node, cls) => {
+    if (!node) return null;
+    if (String(node.className || "").split(/\s+/).includes(cls)) return node;
+    for (const c of node.children || []) {
+      const hit = findByClass(c, cls);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  // 1a. MEDIUM-2: delayed chatStorage.read() cannot restore after clearContext() (clearEpoch guard).
+  let resolveRead1;
+  const f1 = fixture({
+    capabilities: { chat_tail: true },
+    chatStorage: {
+      peek: () => null,
+      read: () => new Promise((r) => { resolveRead1 = r; }),
+      write: async () => true,
+      remove: async () => true,
+    },
+    extraCtx: { getConnections: () => [{ id: "h1", active: true, cacheScope: "sc-race" }] },
+    handler: async (req) => {
+      if (req.action === "chat_poll") return { bound: true, generation: "g1", page_start: 0, next_offset: 0, agent: "claude", items: [] };
+      if (req.action === "bots.chat.clear") return { cleared: true, cleared_at_ms: 5000 };
+      return {};
+    },
+  });
+  await Promise.resolve();
+  assert.equal(typeof resolveRead1, "function", "chatStorage.read started before clearContext");
+  await f1.clearContext?.();
+  resolveRead1({ scope: "sc-race", host: "h1", sessionId: 7, at: Date.now(), agent: "claude", bound: true, offset: 50, generation: "old", items: [{ id: "stale", kind: "assistant", text: "STALE_AFTER_CLEAR" }] });
+  await flush();
+  await flush();
+  assert(!findByClass(f1.root, "chat-feed").textContent.includes("STALE_AFTER_CLEAR"), "delayed read must not restore cleared cache");
+  f1.dispose();
+  // 1b. MEDIUM-2: delayed chatStorage.read() cannot restore after chatLocalCache flips false.
+  let resolveRead1b;
+  const f1b = fixture({
+    capabilities: { chat_tail: true },
+    chatStorage: {
+      peek: () => null,
+      read: () => new Promise((r) => { resolveRead1b = r; }),
+      write: async () => true,
+      remove: async () => true,
+    },
+    extraCtx: { getConnections: () => [{ id: "h1", active: true, cacheScope: "sc-race2" }] },
+    handler: async (req) => {
+      if (req.action === "chat_poll") return { bound: true, generation: "g1b", page_start: 0, next_offset: 0, agent: "claude", items: [] };
+      return {};
+    },
+  });
+  await Promise.resolve();
+  assert.equal(typeof resolveRead1b, "function", "chatStorage.read started before disabling cache");
+  (f1b.state.preferences ||= {}).chatLocalCache = false;
+  resolveRead1b({ scope: "sc-race2", host: "h1", sessionId: 7, at: Date.now(), agent: "claude", bound: true, offset: 50, generation: "old", items: [{ id: "stale2", kind: "assistant", text: "STALE_AFTER_DISABLE" }] });
+  await flush();
+  await flush();
+  assert(!findByClass(f1b.root, "chat-feed").textContent.includes("STALE_AFTER_DISABLE"), "delayed read must not restore when chatLocalCache=false");
+  f1b.dispose();
+
+  // 2. LOW #5: stalled chatStorage.read() does not block startInitialPoll beyond 120ms timer.
+  const calls2 = [];
+  const f2 = fixture({
+    capabilities: { chat_tail: true },
+    chatStorage: {
+      peek: () => null,
+      read: () => new Promise(() => {}), // never resolves
+      write: async () => true,
+    },
+    localDb: { get: () => null, set: () => {}, ready: async () => 0, del: () => {} },
+    extraCtx: { getConnections: () => [{ id: "h1", active: true, cacheScope: "sc-stall" }] },
+    handler: async (req) => {
+      calls2.push(req);
+      if (req.action === "chat_poll") return { bound: true, generation: "g2", page_start: 0, next_offset: 5, agent: "claude", items: [{ id: "live", kind: "assistant", text: "Live after timeout" }] };
+      return {};
+    },
+  });
+  assert.equal(calls2.filter((r) => r.action === "chat_poll").length, 0, "waits briefly for hydration before timer");
+  for (const [k, fn] of [...f2.timers]) { f2.timers.delete(k); (typeof fn === "function" ? fn : fn?.fn)?.(); }
+  await flush();
+  assert(calls2.some((r) => r.action === "chat_poll"), "120ms hydration timeout triggers initial poll even when IDB hangs");
+  assert(findByClass(f2.root, "chat-feed").textContent.includes("Live after timeout"));
+  f2.dispose();
+
+  // 3. MEDIUM-3: chatLocalCache=false blocks both localDb and chatStorage reads/writes for chat.
+  const dbOps = [];
+  const f3 = fixture({
+    capabilities: { chat_tail: true },
+    localDb: {
+      get: () => { dbOps.push("local.get"); return { items: [{ id: "x", kind: "assistant", text: "SHOULD_NOT_LOAD" }], bound: true, offset: 9 }; },
+      set: () => { dbOps.push("local.set"); },
+      ready: async () => { dbOps.push("local.ready"); return 0; },
+      del: () => {},
+    },
+    chatStorage: {
+      peek: () => { dbOps.push("chat.peek"); return null; },
+      read: async () => { dbOps.push("chat.read"); return null; },
+      write: async () => { dbOps.push("chat.write"); return true; },
+    },
+    extraCtx: { getConnections: () => [{ id: "h1", active: true, cacheScope: "sc-off" }] },
+    handler: async (req) => {
+      if (req.action === "chat_poll") return { bound: true, generation: "g3", page_start: 0, next_offset: 3, agent: "claude", items: [{ id: "n1", kind: "assistant", text: "No cache msg" }] };
+      return {};
+    },
+  });
+  (f3.state.preferences ||= {}).chatLocalCache = false;
+  await f3.entry.pollNow();
+  await flush();
+  for (const [k, fn] of [...f3.timers]) { f3.timers.delete(k); (typeof fn === "function" ? fn : fn?.fn)?.(); }
+  await flush();
+  assert(!dbOps.includes("local.set") && !dbOps.includes("chat.write"), "chatLocalCache=false must not write localDb or chatStorage");
+  f3.dispose();
+
+  // 4. LOW #10: cleared_at_ms update + non-empty items on delta poll handles page_start:0 and page_start>0 recovery.
+  const calls4 = [];
+  let pollMode = "init";
+  const f4 = fixture({
+    capabilities: { chat_tail: true },
+    handler: async (req) => {
+      if (req.action === "chat_poll") {
+        calls4.push(req);
+        if (pollMode === "init") return { bound: true, generation: "g4", cleared_at_ms: 1000, page_start: 0, next_offset: 10, agent: "claude", items: [{ id: "i1", kind: "assistant", text: "Before clear" }] };
+        if (pollMode === "clear_zero") return { bound: true, generation: "g5", cleared_at_ms: 2000, page_start: 0, next_offset: 5, agent: "claude", items: [{ id: "i2", kind: "assistant", text: "After clear zero" }] };
+        if (pollMode === "clear_mid") {
+          if (req.latest) return { bound: true, generation: "g6", cleared_at_ms: 3000, page_start: 0, next_offset: 20, agent: "claude", items: [{ id: "i3", kind: "assistant", text: "Recovered after clear" }] };
+          return { bound: true, generation: "g6", cleared_at_ms: 3000, page_start: 15, next_offset: 20, agent: "claude", items: [{ id: "partial", kind: "assistant", text: "Partial" }] };
+        }
+      }
+      return {};
+    },
+  });
+  await flush();
+  pollMode = "clear_zero";
+  await f4.entry.pollNow();
+  await flush();
+  assert(!findByClass(f4.root, "chat-feed").textContent.includes("Before clear"), "old transcript cleared on cleared_at_ms advance");
+  assert(findByClass(f4.root, "chat-feed").textContent.includes("After clear zero"), "new page_start=0 items rendered cleanly");
+  calls4.length = 0;
+  pollMode = "clear_mid";
+  await f4.entry.pollNow();
+  await flush();
+  assert(calls4.some((r) => r.latest === true), "cleared_at_ms with page_start>0 triggers latest:true recovery");
+  assert(findByClass(f4.root, "chat-feed").textContent.includes("Recovered after clear"), "recovered transcript replaces partial slice");
+  f4.dispose();
+  console.log("PASS chatCacheSafetyRegressions: clearEpoch/pref guards, 120ms timeout, localDb gating, cross-client clear recovery");
 }
 main().catch((error) => {
   console.error(error);

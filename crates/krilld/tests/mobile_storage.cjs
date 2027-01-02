@@ -221,3 +221,132 @@ test('localDb skips IDB openCursor scan below limit, retries warm after transien
  assert.equal(shaCalls,1,'memoized removalKey computes SHA-256 once across repeated profiles() calls');
  f.cache.close();
 });
+test('chatStorage enforces scope isolation, secret stripping, 7d TTL, LRU limits, quota fallback, and storage invalidation cascade',async()=>{
+ const makeChatIdb=()=>{
+  const rows=new Map(),queue=[],indexes=[];let initialized=false,failQuota=false;
+  const api={rows,indexes,get failQuota(){return failQuota;},set failQuota(v){failQuota=v;},
+   open(name,version){assert.equal(name,'krill-mobile-chat-cache');assert.equal(version,1);const req={};queue.push(()=>{const db={objectStoreNames:{contains:()=>initialized},createObjectStore(sn,opts){initialized=true;assert.equal(sn,'transcripts');assert.equal(opts.keyPath,'key');return {createIndex(n,kp,o){indexes.push([n,kp,o?.unique]);}};},close(){},transaction(){const tx={abort(){tx.aborted=true;tx.onabort?.();},objectStore(){const curOver=list=>{const r={};let i=0;const step=()=>{const k=list[i++];r.result=k===undefined?null:{value:clone(rows.get(k)),delete:()=>rows.delete(k),continue:()=>queue.unshift(step)};r.onsuccess?.();};queue.push(step);return r;};return {get(k){const r={};queue.push(()=>{r.result=clone(rows.get(k));r.onsuccess?.();});return r;},put(rec){queue.push(()=>{if(failQuota){tx.error={name:'QuotaExceededError'};tx.aborted=true;tx.onerror?.();}else rows.set(rec.key,clone(rec));});},delete(k){queue.push(()=>rows.delete(k));},clear(){queue.push(()=>rows.clear());},openCursor(){return curOver([...rows.keys()]);},index(n){return {openCursor(val){return curOver([...rows.keys()].filter(k=>rows.get(k)?.[n]===val));}};}};}};queueMicrotask(()=>queue.push(()=>{if(!tx.aborted)tx.oncomplete?.();}));return tx;}};req.result=db;if(!initialized)req.onupgradeneeded?.();req.onsuccess?.();});return req;},
+   async drain(){for(let i=0;i<120;i++){await Promise.resolve();if(queue.length)queue.shift()();}},
+  };
+  return api;
+ };
+ const chatIdb=makeChatIdb(),channels=[],store=new Map(),f=fixture(undefined,store,channels);
+ const chat=f.context.KrillMobile.storage.createChatStorage({indexedDB:chatIdb,now:f.at,maxSessions:3,maxBytes:16*1024});
+ const meta=f.context.KrillMobile.storage.create({indexedDB:f.db,storage:f.context.localStorage,chatStorage:chat,now:f.at,broadcast:true});
+ const scopeA=meta.identity(host,auth).scope,scopeB=meta.identity('relay:host-b',{device_id:'dev-b',credential:'b'.repeat(64)}).scope;
+ const w1=chat.write({scope:scopeA,host,sessionId:1,agent:'claude',bound:true,offset:10,generation:'g1',pages:[{start:0,next:10}],items:[{id:'m1',kind:'assistant',text:'hello',secret:'DROP',credential:'DROP',token:'DROP',_retainedBytes:999}],extraSecret:'DROP'});
+ const w2=chat.write({scope:scopeB,host:'relay:host-b',sessionId:1,agent:'codex',bound:true,offset:20,generation:'g2',items:[{id:'m2',kind:'assistant',text:'other'}]});
+ await chatIdb.drain();await w1;await w2;
+ assert.deepEqual(chatIdb.indexes.map(x=>x[0]).sort(),['at','host','scope']);
+ const rawPersisted=JSON.stringify([...chatIdb.rows.values()]);
+ assert(!rawPersisted.includes('DROP'),'secrets and internal fields are stripped');
+ assert(!rawPersisted.includes('_retainedBytes'),'_retainedBytes stripped');
+ assert.equal((await chat.read(scopeA,1)).agent,'claude','scope A reads its own session 1');
+ assert.equal((await chat.read(scopeB,1)).agent,'codex','scope B reads isolated session 1');
+ await chatIdb.drain();
+ // LRU session eviction (maxSessions = 3)
+ await f.tick(10);const w3=chat.write({scope:scopeA,host,sessionId:2,agent:'claude',bound:true,offset:5,generation:'g1',items:[{id:'m3',text:'two'}]});await chatIdb.drain();await w3;
+ await f.tick(10);const w4=chat.write({scope:scopeA,host,sessionId:3,agent:'claude',bound:true,offset:5,generation:'g1',items:[{id:'m4',text:'three'}]});await chatIdb.drain();await w4;
+ assert.equal(chat.size,3,'LRU caps memory at maxSessions');
+ assert.equal(chatIdb.rows.size,3,'LRU caps IndexedDB at maxSessions');
+ assert.equal(chat.peek(scopeA,1),null,'oldest untouched record evicted');
+ // TTL 7d expiry
+ await f.tick(7*86400000+1);
+ const expiredRead=chat.read(scopeA,3);await chatIdb.drain();
+ assert.equal(await expiredRead,null,'record expires after 7 days');
+ // Invalidate / removeHost / clear cascade
+ const w5=chat.write({scope:scopeA,host,sessionId:9,agent:'claude',bound:true,offset:1,generation:'g1',items:[{id:'m5',text:'keep-test'}]});
+ const w6=chat.write({scope:scopeB,host:'relay:host-b',sessionId:9,agent:'codex',bound:true,offset:1,generation:'g2',items:[{id:'m6',text:'b-test'}]});
+ await chatIdb.drain();await w5;await w6;
+ const inv=meta.removeHost(host);await f.flush();await chatIdb.drain();await inv;
+ assert.equal(chat.peek(scopeA,9),null,'removeHost clears matching host chat cache');
+ assert.equal((await chat.read(scopeB,9)).agent,'codex','removeHost preserves other host chat cache');
+ const clr=meta.clear();await f.flush();await chatIdb.drain();await clr;
+ assert.equal(chat.size,0,'clear wipes chatStorage memory');
+ assert.equal(chatIdb.rows.size,0,'clear wipes chatStorage IDB');
+ // QuotaExceededError falls back quietly to memory-only
+ chatIdb.failQuota=true;
+ const wq=chat.write({scope:scopeA,host,sessionId:42,agent:'claude',bound:true,offset:3,generation:'gq',items:[{id:'mq',text:'mem-only'}]});
+ await chatIdb.drain();
+ assert.equal(await wq,false,'quota error resolves false instead of throwing');
+ assert.equal(chat.peek(scopeA,42).items[0].text,'mem-only','memory cache stays usable on quota failure');
+ chat.close();meta.close();f.cache.close();
+});
+test('chatStorage read epoch guards prevent resurrection, recursive strip removes nested secrets, clearKind & cross-tab clear/authChanged work',async()=>{
+ const makeChatIdb=()=>{
+  const rows=new Map(),queue=[];let initialized=false,paused=false;
+  const api={rows,get paused(){return paused;},set paused(v){paused=v;},
+   open(){const req={};queue.push(()=>{const db={objectStoreNames:{contains:()=>initialized},createObjectStore(){initialized=true;return {createIndex(){}};},close(){},transaction(){const tx={abort(){tx.aborted=true;tx.onabort?.();},objectStore(){const curOver=list=>{const r={};let i=0;const step=()=>{const k=list[i++];r.result=k===undefined?null:{value:clone(rows.get(k)),delete:()=>rows.delete(k),continue:()=>queue.unshift(step)};r.onsuccess?.();};queue.push(step);return r;};return {get(k){const r={};queue.push(()=>{r.result=clone(rows.get(k));r.onsuccess?.();});return r;},put(rec){queue.push(()=>rows.set(rec.key,clone(rec)));},delete(k){queue.push(()=>rows.delete(k));},clear(){queue.push(()=>rows.clear());},openCursor(){return curOver([...rows.keys()]);},index(n){return {openCursor(val){return curOver([...rows.keys()].filter(k=>rows.get(k)?.[n]===val));}};}};}};queueMicrotask(()=>queue.push(()=>{if(!tx.aborted)tx.oncomplete?.();}));return tx;}};req.result=db;if(!initialized)req.onupgradeneeded?.();req.onsuccess?.();});return req;},
+   async drain(){for(let i=0;i<160;i++){await Promise.resolve();if(!paused&&queue.length)queue.shift()();}},
+  };return api;
+ };
+ const chatIdb=makeChatIdb(),channels=[],store=new Map([['krill-mobile-hosts-v1',JSON.stringify({active:host,hosts:[{id:host,...auth}]})]]);
+ const f1=fixture(undefined,store,channels);
+ const chat1=f1.context.KrillMobile.storage.createChatStorage({indexedDB:chatIdb,now:f1.at,maxSessions:10,maxBytes:64*1024,broadcast:true});
+ const meta1=f1.context.KrillMobile.storage.create({indexedDB:f1.db,storage:f1.context.localStorage,chatStorage:chat1,now:f1.at,broadcast:true});
+ const scopeA=meta1.identity(host,auth).scope;
+ // 1. Recursive sensitive key stripping (nested objects, arrays, circular refs).
+ const cyc={id:'c1',text:'keep',meta:{nested:{password:'PASS_DROP',api_key:'KEY_DROP',access_token:'ATK_DROP',authorization:'AUTH_DROP',cookie:'CK_DROP',private_key:'PK_DROP',ok:'VISIBLE'},arr:[{secret:'S_DROP',label:'ok'}]}};
+ cyc.self=cyc;
+ const ws=chat1.write({scope:scopeA,host,sessionId:5,agent:'claude',bound:true,offset:2,generation:'g1',pages:[{start:0,next:2,secret:'PAGE_DROP'}],items:[cyc]});
+ await chatIdb.drain();await ws;
+ const raw=JSON.stringify([...chatIdb.rows.values()]);
+ for(const bad of ['PASS_DROP','KEY_DROP','ATK_DROP','AUTH_DROP','CK_DROP','PK_DROP','S_DROP','PAGE_DROP'])assert(!raw.includes(bad),`must strip ${bad}`);
+ assert(raw.includes('VISIBLE'),'non-sensitive nested fields stay intact');
+ // 2. Read epoch guard against remove(), purgeHost(), clear(), and newer write().
+ for(const race of ['remove','write','purgeHost','clear']){
+  const f2=fixture(f1.db,store,channels);
+  const chat2=f2.context.KrillMobile.storage.createChatStorage({indexedDB:chatIdb,now:f2.at,maxSessions:10,maxBytes:64*1024,broadcast:true});
+  const wp=chat1.write({scope:scopeA,host,sessionId:10,agent:'claude',bound:true,offset:1,generation:'old',items:[{id:'old',text:'old'}]});
+  await chatIdb.drain();await wp;
+  chatIdb.paused=true;
+  const rP=chat2.read(scopeA,10);
+  await Promise.resolve();
+  let mut;
+  if(race==='remove')mut=chat2.remove(scopeA,10,false);
+  else if(race==='write')mut=chat2.write({scope:scopeA,host,sessionId:10,agent:'codex',bound:true,offset:99,generation:'new',items:[{id:'new',text:'new'}]});
+  else if(race==='purgeHost')mut=chat2.purgeHost(host,null,false);
+  else mut=chat2.clear(false);
+  chatIdb.paused=false;await chatIdb.drain();await mut;
+  assert.equal(await rP,null,`read returns null when raced with ${race}`);
+  if(race==='write')assert.equal(chat2.peek(scopeA,10).generation,'new','stale read cannot overwrite newer write');
+  else assert.equal(chat2.peek(scopeA,10),null,`stale read cannot resurrect after ${race}`);
+  chat2.close();f2.cache.close();
+ }
+ // 3. BroadcastChannel chat_clear propagates across tabs and cancels in-flight read.
+ const f2=fixture(f1.db,store,channels);
+ const chat2=f2.context.KrillMobile.storage.createChatStorage({indexedDB:chatIdb,now:f2.at,maxSessions:10,maxBytes:64*1024,broadcast:true});
+ const wc=chat1.write({scope:scopeA,host,sessionId:20,agent:'claude',bound:true,offset:3,generation:'gc',items:[{id:'m',text:'x'}]});
+ await chatIdb.drain();await wc;
+ const r20=chat2.read(scopeA,20);await chatIdb.drain();await r20;
+ assert(chat2.peek(scopeA,20),'tab2 populated');
+ chat1.clear();await chatIdb.drain();
+ assert.equal(chat2.peek(scopeA,20),null,'chat_clear broadcast wipes tab2 memory immediately');
+ // 4. Unregistered host in chatStorage is purged on krill-mobile-hosts-v1 storage event.
+ const ghostHost='relay:unregistered';
+ const ghostScope=meta1.identity(ghostHost,{device_id:'gd',credential:'d'.repeat(64)}).scope;
+ const wg=chat1.write({scope:ghostScope,host:ghostHost,sessionId:7,agent:'claude',bound:true,offset:1,generation:'gg',items:[{id:'g',text:'ghost'}]});
+ await chatIdb.drain();await wg;
+ store.set('krill-mobile-hosts-v1',JSON.stringify({active:host,hosts:[{id:host,...auth}]}));
+ const evH=new Event('storage');evH.key='krill-mobile-hosts-v1';f1.events.dispatchEvent(evH);
+ await f1.flush();await chatIdb.drain();
+ assert.equal(chat1.peek(ghostScope,7),null,'unregistered host purged on authChanged');
+ // 5. localDb.clearKind('chat') wipes only chat entries and preserves hub/ws metadata.
+ const ldbIdb=makeChatIdb();
+ const ldb=f1.context.KrillMobile.storage.createLocalDb({indexedDB:ldbIdb,now:f1.at});
+ const ls1=ldb.set(host,scopeA,'hub','main',{bots:[]});await ldbIdb.drain();await ls1;
+ const ls2=ldb.set(host,scopeA,'chat','55',{items:[{id:'c'}]});await ldbIdb.drain();await ls2;
+ const lc=ldb.clearKind('chat');await ldbIdb.drain();await lc;
+ assert(ldb.get(host,scopeA,'hub','main'),'hub survives clearKind(chat)');
+ assert.equal(ldb.get(host,scopeA,'chat','55'),null,'chat cleared by clearKind(chat)');
+ // 6. storage event for krill-mobile-ui-v1 with chatLocalCache=false clears chat caches.
+ const wu=chat1.write({scope:scopeA,host,sessionId:30,agent:'claude',bound:true,offset:2,generation:'gu',items:[{id:'u',text:'ui'}]});
+ await chatIdb.drain();await wu;
+ f1.context.KrillMobile.localDb.set(host,scopeA,'chat','30',{items:[{id:'u'}]});
+ store.set('krill-mobile-ui-v1',JSON.stringify({chatLocalCache:false}));
+ const evU=new Event('storage');evU.key='krill-mobile-ui-v1';f1.events.dispatchEvent(evU);
+ await f1.flush();await chatIdb.drain();
+ assert.equal(chat1.peek(scopeA,30),null,'chatLocalCache=false storage event clears chatStorage');
+ assert.equal(f1.context.KrillMobile.localDb.get(host,scopeA,'chat','30'),null,'chatLocalCache=false storage event clears localDb chat');
+ chat1.close();chat2.close();meta1.close();f1.cache.close();f2.cache.close();ldb.close();
+});

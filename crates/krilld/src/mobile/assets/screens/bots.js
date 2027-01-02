@@ -714,9 +714,10 @@ if (!gv || typeof gv !== "object") return null;
 const msgs = Array.isArray(gv.messages) ? gv.messages.slice(-40) : [];
 return { ...gv, messages: msgs };
 }
-function savePrefetchedChatToDb(ctx, bucket, sid, res, reqOffset = 0) {
+function savePrefetchedChatToDb(ctx, bucket, sid, res, reqOffset = 0, prevChatOverride = null, fromDisk = false) {
 if (!res || !res.bound) return;
-const prev = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(sid)) : null;
+const cacheOn = ctx.state?.preferences?.chatLocalCache !== false;
+const prev = prevChatOverride || (bucket.persistable && cacheOn ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(sid)) : null);
 const cleared = typeof res.cleared_at_ms === "number" && res.cleared_at_ms > (prev?.clearedAtMs || 0);
 const start = typeof res.page_start === "number" ? res.page_start : (res.reset || cleared ? 0 : (Number.isSafeInteger(reqOffset) && reqOffset >= 0 ? reqOffset : 0));
 const rawItems = Array.isArray(res.items) ? res.items : [];
@@ -742,8 +743,8 @@ const prevPages = !res.reset && !cleared && Array.isArray(prev?.pages)
 ? prev.pages.filter((p) => p && typeof p === "object" && !Array.isArray(p) && Number.isSafeInteger(p.start) && Number.isSafeInteger(p.next))
 : [];
 const pages = typeof res.next_offset === "number" && Number.isSafeInteger(start) && start >= 0 && res.next_offset >= 0 && start !== res.next_offset
-? [...prevPages.filter((p) => p.start !== start), { start, next: res.next_offset }].slice(-2)
-: prevPages.slice(-2);
+? [...prevPages.filter((p) => p.start !== start), { start, next: res.next_offset }].slice(-4)
+: prevPages.slice(-4);
 const now = Date.now();
 const snap = {
 items: tail,
@@ -753,12 +754,28 @@ agent: res.agent || prev?.agent || "",
 bound: true,
 clearedAtMs: typeof res.cleared_at_ms === "number" ? res.cleared_at_ms : prev?.clearedAtMs,
 botNotes: Array.isArray(res.bot_notes) ? res.bot_notes.slice(-20) : (prev?.botNotes || []),
-pages,
+pages: pages.slice(-2),
 lastSuccess: now,
 ...(trunc ? { truncated: 1 } : {}),
 at: now,
 };
-if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "chat", String(sid), snap);
+const unchanged = !incoming.length && !res.reset && !cleared && prev?.bound && prev.offset === snap.offset && (!res.generation || !prev.generation || prev.generation === res.generation);
+if (bucket.persistable && cacheOn && !(unchanged && fromDisk)) {
+M.localDb?.set?.(bucket.hostId, bucket.scope, "chat", String(sid), snap);
+M.chatStorage?.write?.({
+scope: bucket.scope,
+host: bucket.hostId,
+sessionId: sid,
+at: now,
+agent: snap.agent,
+bound: true,
+offset: snap.offset,
+generation: snap.generation,
+...(typeof snap.clearedAtMs === "number" ? { clearedAtMs: snap.clearedAtMs } : {}),
+pages,
+items: merged.slice(-1000).map((it) => { const c = { ...it }; delete c._retainedBytes; return c; }),
+});
+}
 const activeHost = (ctx.getConnections?.() || []).find((h) => h.active)?.id ?? null;
 if ((bucket.hostId === activeHost || bucket.hostId === "local") && ctx.state) {
 const cm = ctx.state.chatCache || (ctx.state.chatCache = new Map());
@@ -781,18 +798,28 @@ pages: snap.pages,
 }
 }
 }
+function isHostConnReady(ctx, hostId) {
+const conns = typeof ctx.getConnections === "function" ? ctx.getConnections() : [];
+if (!conns.length) return !ctx.state?.cached && ctx.state?.connection?.phase === "ready";
+const match = hostId ? conns.find((h) => h?.id === hostId) : (conns.find((h) => h?.active) || conns[0]);
+return Boolean(match && match.connection?.phase === "ready" && !match.cached);
+}
 function scheduleBotsPrefetch(ctx, hostOutcomes) {
-if (ctx.signal?.aborted || globalThis.document?.hidden || typeof setTimeout !== "function") return;
+const cacheOn = () => ctx.state?.preferences?.chatLocalCache !== false;
+if (ctx.signal?.aborted || globalThis.document?.hidden || typeof setTimeout !== "function" || !cacheOn()) return;
 const timer = setTimeout(async () => {
-if (ctx.signal?.aborted || globalThis.document?.hidden) return;
+if (ctx.signal?.aborted || globalThis.document?.hidden || !cacheOn()) return;
 const now = Date.now();
 for (const outcome of hostOutcomes || []) {
+if (ctx.signal?.aborted || globalThis.document?.hidden || !cacheOn()) break;
 const hid = outcome?.host?.id ?? null;
+if (!isHostConnReady(ctx, hid)) continue;
 const bucket = botsCacheBucket(ctx, hid);
-if (!bucket?.hub || bucket.prefetching || now - (bucket.prefetchedAt || 0) < 25000) continue;
+if (!bucket?.hub || bucket.prefetching || now - (bucket.prefetchedAt || 0) < 30000) continue;
 bucket.prefetching = true;
+let completed = true;
+const canRun = () => !ctx.signal?.aborted && !globalThis.document?.hidden && isHostConnReady(ctx, hid) && cacheOn();
 try {
-const tasks = [];
 const hBots = (bucket.hub.bots || []).filter((b) => b && !b.paused);
 const hSessions = bucket.hub.sessions || [];
 const hItems = bucket.hub.items || [];
@@ -805,94 +832,60 @@ if (s.bot_id === b.id) ts = Math.max(ts, Number(s.last_activity_at_ms || s.creat
 }
 return needs + work + ts;
 };
-const topBots = [...hBots].sort((a, b) => scoreBot(b) - scoreBot(a)).slice(0, 6);
-const supportsBundle = hostSupportsBotsBundle(ctx, hid);
+const topBots = [...hBots].sort((a, b) => scoreBot(b) - scoreBot(a)).slice(0, 3);
 for (const b of topBots) {
-const fKey = `${b.id}:0:0`;
-const cachedWs = bucket.details.get(fKey) || (bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "ws", fKey) : null);
-if (supportsBundle && (!cachedWs || now - (cachedWs.at || 0) > 20000)) {
-tasks.push(async () => {
-const etagKey = `${fKey}:0`;
-const req = withWaitingCap(ctx, hid, {
-action: "bots.workspace",
-bot_id: b.id,
-include_closed: false,
-include_snoozed: false,
-include_rail: false,
-...(cachedWs?.etagKey === etagKey && cachedWs?.etag ? { since: cachedWs.etag } : {}),
-});
-const res = await rpcHost(ctx, hid, req);
-if (ctx.signal?.aborted) return;
-if (res?.unchanged && cachedWs) {
-cachedWs.at = Date.now();
-bucket.details.set(fKey, cachedWs);
-return;
-}
-if (!res || !res.bot) return;
-const detailRec = {
-bot: res.bot,
-items: res.items || [],
-itemsCursor: res.items_next_cursor || null,
-statuses: res.statuses || [],
-suggestions: res.suggestions || [],
-offers: Array.isArray(res.offers) ? res.offers : [],
-requests: res.requests || [],
-upcoming: res.upcoming && typeof res.upcoming === "object" ? res.upcoming : null,
-sessions: (res.sessions || []).filter((s) => s.bot_id === b.id),
-etag: typeof res.etag === "string" ? res.etag : null,
-etagKey,
-at: Date.now(),
-};
-bucket.details.set(fKey, detailRec);
-if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "ws", fKey, detailRec);
-});
-}
+if (!canRun()) { completed = false; break; }
 const bSess = hSessions.filter((s) => s.bot_id === b.id);
 const homeSid = pickDefaultBotSession(bSess, bucket.activeSessions.get(b.id));
-if (Number.isSafeInteger(homeSid) && homeSid > 0) {
-const prevChat = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(homeSid)) : null;
-if (!prevChat || now - (prevChat.at || 0) > 20000) {
-tasks.push(async () => {
-const prevOff = prevChat?.bound && typeof prevChat.offset === "number" ? prevChat.offset : 0;
-const res = await rpcHost(ctx, hid, {
+if (!Number.isSafeInteger(homeSid) || homeSid <= 0) continue;
+const memEntry = ctx.state?.chatCache?.get?.(homeSid) || null;
+const diskHit = bucket.persistable && M.chatStorage?.read
+? await M.chatStorage.read(bucket.scope, homeSid).catch(() => null)
+: null;
+if (!canRun()) { completed = false; break; }
+const prevLocal = bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "chat", String(homeSid)) : null;
+const prevChat = (memEntry?.loaded && memEntry.items?.length ? memEntry : null) || diskHit || prevLocal;
+const cachedAt = Number(prevChat?.lastSuccess || prevChat?.at || 0);
+if (prevChat && cachedAt > 0 && now - cachedAt < 30000) continue;
+const prevOff = prevChat?.bound && typeof prevChat.offset === "number" && prevChat.offset > 0 ? prevChat.offset : 0;
+try {
+let res = await rpcHost(ctx, hid, {
 action: "chat_poll",
 session: homeSid,
 offset: prevOff,
 ...(prevOff ? {} : { latest: true }),
-});
-if (ctx.signal?.aborted) return;
-savePrefetchedChatToDb(ctx, bucket, homeSid, res, prevOff);
-});
+}, { priority: "low" });
+if (!canRun()) { completed = false; break; }
+const genChanged = Boolean(prevChat?.generation && res?.generation && prevChat.generation !== res.generation);
+const clearedChanged = typeof res?.cleared_at_ms === "number" && res.cleared_at_ms > (prevChat?.clearedAtMs || 0);
+if (prevOff > 0 && res && (res.reset || genChanged || clearedChanged || !res.bound)) {
+res = await rpcHost(ctx, hid, {
+action: "chat_poll",
+session: homeSid,
+offset: 0,
+latest: true,
+}, { priority: "low" });
+if (!canRun()) { completed = false; break; }
+if (clearedChanged && res && !res.bound && !(res.items || []).length && bucket.persistable) {
+M.chatStorage?.remove?.(bucket.scope, homeSid);
+M.localDb?.del?.(bucket.hostId, bucket.scope, "chat", String(homeSid));
+} else {
+savePrefetchedChatToDb(ctx, bucket, homeSid, res, 0, null, false);
+}
+} else {
+savePrefetchedChatToDb(ctx, bucket, homeSid, res, prevOff, prevChat, prevChat === diskHit && !!diskHit);
+}
+} catch {
+if (ctx.signal?.aborted) { completed = false; break; }
 }
 }
-}
-const topGroups = [...(bucket.hub.groups || [])]
-.sort((a, b) => Number(b?.updated_at_ms || 0) - Number(a?.updated_at_ms || 0))
-.slice(0, 2);
-for (const g of topGroups) {
-if (!g?.id) continue;
-const prevGrp = bucket.groups.get(g.id) || (bucket.persistable ? M.localDb?.get?.(bucket.hostId, bucket.scope, "group", g.id) : null);
-if (!prevGrp || now - (prevGrp._at || 0) > 20000) {
-tasks.push(async () => {
-const res = await rpcHost(ctx, hid, { action: "bots.groups.read", group_id: g.id, limit: 40 });
-if (ctx.signal?.aborted || !res?.group) return;
-const compact = { ...compactGroupForDb(res.group), _at: Date.now() };
-bucket.groups.set(g.id, compact);
-if (bucket.persistable) M.localDb?.set?.(bucket.hostId, bucket.scope, "group", g.id, compact);
-});
-}
-}
-for (let i = 0; i < tasks.length; i += 3) {
-if (ctx.signal?.aborted || globalThis.document?.hidden) break;
-await Promise.allSettled(tasks.slice(i, i + 3).map((fn) => fn()));
-if (i + 3 < tasks.length) await new Promise((r) => setTimeout(r, 60));
-}
-bucket.prefetchedAt = Date.now();
+if (completed) bucket.prefetchedAt = Date.now();
 } finally {
 bucket.prefetching = false;
 }
 }
-}, 200);
+}, 800);
+ctx.signal?.addEventListener?.("abort", () => clearTimeout(timer), { once: true });
 timer.unref?.();
 }
 function invalidateBotsCache(ctx, hostId, botId) {
@@ -952,7 +945,7 @@ const runBatch = (ids) => {
 const batch = ids.slice(0, 32);
 const rest = ids.slice(32);
 for (const id of batch) bucket.avatarInFlight.add(id);
-rpcHost(ctx, hostId, { action: "bots.avatars.read", bot_ids: batch })
+rpcHost(ctx, hostId, { action: "bots.avatars.read", bot_ids: batch }, { priority: "low" })
 .then((res) => {
 let changed = false;
 const map = res?.avatars && typeof res.avatars === "object" ? res.avatars : {};
@@ -975,7 +968,7 @@ return;
 }
 for (const id of missing) {
 bucket.avatarInFlight.add(id);
-rpcHost(ctx, hostId, { action: "bots.avatar.read", bot_id: id })
+rpcHost(ctx, hostId, { action: "bots.avatar.read", bot_id: id }, { priority: "low" })
 .then((av) => {
 bucket.avatarInFlight.delete(id);
 if (finishAvatar(id, av)) notify();
@@ -994,6 +987,7 @@ safeStorageRemove(`${BOTS_SEED_PREFIX}${bucket.hostId}`);
 botsCacheBuckets.clear();
 multiPicks.clear();
 M.localDb?.clear?.();
+M.chatStorage?.clear?.();
 return;
 }
 for (const [k, bucket] of botsCacheBuckets.entries()) {
@@ -1002,6 +996,7 @@ if (bucket.hostId === hostId) botsCacheBuckets.delete(k);
 pruneMultiPicks(null, hostId);
 safeStorageRemove(`${BOTS_SEED_PREFIX}${hostId}`);
 M.localDb?.purgeHost?.(hostId);
+M.chatStorage?.purgeHost?.(hostId);
 },
 invalidate: invalidateBotsCache,
 findHost(botId) {
@@ -1378,9 +1373,9 @@ const s = String(bot?.avatar || "").trim();
 badge.textContent = (s && !/^(?:upload:|(?:mascot:)?[a-z]\d$)|\./i.test(s) && [...s].length <= 4 ? s : "") || bot?.emoji || String(bot?.name || "B").slice(0, 1).toUpperCase();
 return badge;
 }
-const rpcHost = (ctx, hostId, req) => {
+const rpcHost = (ctx, hostId, req, opts) => {
 try {
-return Promise.resolve(hostId && ctx.rpcForHost ? ctx.rpcForHost(hostId, req) : ctx.rpc(req));
+return Promise.resolve(hostId && ctx.rpcForHost ? ctx.rpcForHost(hostId, req, opts) : ctx.rpc(req, opts));
 } catch (e) {
 return Promise.reject(e);
 }
