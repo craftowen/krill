@@ -99,9 +99,10 @@ pub trait BuiltinMcpHandler: Send + Sync {
         arguments: &Value,
     ) -> Result<String, String>;
 
-    /// Returns `true` when `bot_id` has orchestrator permission (`can_orchestrate_bots = true`)
-    /// so `tools/list` exposes bot-delegation and cross-bot read tools only to orchestrators.
-    fn can_orchestrate_bots(&self, _bot_id: &BotId) -> bool {
+    /// Returns `true` when `(bot_id, session_id)` is an owner-private session of an orchestrator
+    /// bot (`can_orchestrate_bots = true`) so `tools/list` exposes bot-delegation and cross-bot
+    /// read tools only to authorized sessions.
+    fn can_orchestrate_bots(&self, _bot_id: &BotId, _session_id: Option<SessionId>) -> bool {
         false
     }
 }
@@ -1144,7 +1145,7 @@ fn handle_builtin_mcp_request(
         "ping" => json!({ "jsonrpc": "2.0", "id": resp_id, "result": {} }),
         "tools/list" => {
             let include_orchestrator =
-                handler.is_some_and(|h| h.can_orchestrate_bots(&grant.bot_id));
+                handler.is_some_and(|h| h.can_orchestrate_bots(&grant.bot_id, grant.session_id));
             json!({
                 "jsonrpc": "2.0",
                 "id": resp_id,
@@ -2376,6 +2377,82 @@ mod tests {
 
         up_thread.join().unwrap();
         relay.unregister_bot(&bot_id);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn builtin_tools_list_checks_session_privacy_for_orchestrator_tools() {
+        struct PrivateOnlyOrchHandler(SessionId);
+        impl BuiltinMcpHandler for PrivateOnlyOrchHandler {
+            fn call_tool(
+                &self,
+                _ctx: &BuiltinMcpCallContext,
+                _tool_name: &str,
+                _arguments: &Value,
+            ) -> Result<String, String> {
+                Ok("ok".to_owned())
+            }
+
+            fn can_orchestrate_bots(&self, _bot_id: &BotId, session_id: Option<SessionId>) -> bool {
+                session_id == Some(self.0)
+            }
+        }
+
+        let dir = temp_dir("tools-list-privacy");
+        let secrets = Arc::new(SecretVault::with_static_key(dir.clone(), [0x55; 32]));
+        let private_sid = SessionId(11);
+        let group_sid = SessionId(22);
+        let relay = BotToolRelay::new(secrets);
+        relay.set_builtin_handler(Arc::new(PrivateOnlyOrchHandler(private_sid)));
+        let bot_id = BotId::new("bot-orch").unwrap();
+        let grant_priv = relay
+            .mint_grant_for_creds(&bot_id, vec!["krill".to_owned()])
+            .unwrap();
+        relay.bind_grant_session(&grant_priv.token, private_sid, None);
+        let grant_grp = relay
+            .mint_grant_for_creds(&bot_id, vec!["krill".to_owned()])
+            .unwrap();
+        relay.bind_grant_session(&grant_grp.token, group_sid, None);
+        let grant_unbound = relay
+            .mint_grant_for_creds(&bot_id, vec!["krill".to_owned()])
+            .unwrap();
+
+        let list_tools = |grant: &BotToolLaunchGrant| {
+            let url = format!("{}/bot-tools/krill/mcp", grant.base_url);
+            let resp = http_client::send(
+                &HttpRequest::post_json(
+                    &url,
+                    br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec(),
+                )
+                .with_header("Authorization", format!("Bearer {}", *grant.token))
+                .with_ssrf_policy(SsrfPolicy::AllowLoopback),
+            )
+            .unwrap();
+            assert_eq!(resp.status, 200);
+            let json: Value = resp.json().unwrap();
+            json["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(ToOwned::to_owned))
+                .collect::<Vec<_>>()
+        };
+
+        let priv_tools = list_tools(&grant_priv);
+        assert!(priv_tools.iter().any(|t| t == "bot_delegate"));
+        assert!(priv_tools.iter().any(|t| t == "bot_delegations_list"));
+        assert!(priv_tools.iter().any(|t| t == "bot_chat_read"));
+
+        for denied in [&grant_grp, &grant_unbound] {
+            let tools = list_tools(denied);
+            assert!(!tools.iter().any(|t| t == "bot_delegate"), "{tools:?}");
+            assert!(
+                !tools.iter().any(|t| t == "bot_delegations_list"),
+                "{tools:?}"
+            );
+            assert!(!tools.iter().any(|t| t == "bot_chat_read"), "{tools:?}");
+            assert_eq!(tools.len(), BUILTIN_MCP_TOOL_COUNT as usize);
+        }
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -298,6 +298,16 @@ impl BotsManager {
             Arc::downgrade(&manager.store),
             Arc::downgrade(&manager.groups),
         );
+        let mgr_weak_dlg = Arc::downgrade(&manager);
+        manager.runtime.attach_delegation_sink(Arc::new(
+            move |reg, session_id, turn_seq, is_error, detail| {
+                if let Some(mgr) = mgr_weak_dlg.upgrade() {
+                    mgr.on_delegation_session_turn_finished(
+                        reg, session_id, turn_seq, is_error, detail,
+                    );
+                }
+            },
+        ));
         manager
             .tool_relay
             .set_builtin_handler(Arc::new(DaemonBuiltinMcpHandler {
@@ -445,6 +455,10 @@ impl BotsManager {
             self.report_pending_restart_cuts(&cut_turns);
         }
         self.report_cut_lanes(registry, boot_ts);
+        self.reconcile_delegations_on_boot(registry, boot_ts);
+    }
+
+    pub(crate) fn reconcile_delegations_on_boot(&self, registry: &Registry, boot_ts: u64) {
         let dead_delegations = self
             .delegations
             .reconcile_live_sessions(|sid| self.has_work(sid), boot_ts)
@@ -454,6 +468,9 @@ impl BotsManager {
                 count = dead_delegations.len(),
                 "marked interrupted bot delegations as failed on boot"
             );
+            for delegation in &dead_delegations {
+                self.emit_delegation_callback(registry, delegation);
+            }
             registry.notify_orch();
         }
     }
@@ -1645,6 +1662,7 @@ impl BotsManager {
             link_id,
             mail_hop,
             origin,
+            None,
             on_bound,
             on_rollback,
         )
@@ -1652,7 +1670,7 @@ impl BotsManager {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "structured prompt dispatch with model-only context, origin, and turn_seq hooks"
+        reason = "structured prompt dispatch with model-only context, origin, delegation, and turn_seq hooks"
     )]
     fn deliver_prompt_structured_with_context_and_hooks(
         &self,
@@ -1665,6 +1683,7 @@ impl BotsManager {
         link_id: Option<String>,
         mail_hop: u32,
         origin: PromptOrigin,
+        delegation_id: Option<&str>,
         mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
         mut on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(u32, u64), runtime::BotStartError> {
@@ -1694,8 +1713,15 @@ impl BotsManager {
 
         // If the staged switch moved this session onto a PTY-only provider, wake via PTY fallback!
         if session.engine_mode != BotEngineMode::Structured {
-            let pid =
-                self.wake_at_rest_pty_session(registry, bot, session_id, Some(trimmed), ts)?;
+            let pid = self.wake_at_rest_pty_session_with_hooks(
+                registry,
+                bot,
+                session_id,
+                Some(trimmed),
+                ts,
+                on_bound,
+                on_rollback,
+            )?;
             if mail_hop > 0 {
                 self.runtime.set_active_mail_hop(session_id, mail_hop);
             }
@@ -1705,9 +1731,6 @@ impl BotsManager {
                     .ok();
             }
             let seq = self.runtime.active_turn_seq(session_id).unwrap_or(1);
-            if let Some(cb) = on_bound.as_mut() {
-                cb(session_id, seq);
-            }
             return Ok((pid, seq));
         }
 
@@ -1726,10 +1749,11 @@ impl BotsManager {
                     .set_last_owner_message_at_ms(session_id, ts)
                     .ok();
             }
-            let seq = self.runtime.enqueue_structured_turn(
+            let seq = self.runtime.enqueue_structured_turn_with_delegation(
                 session_id,
                 trimmed.to_owned(),
                 model_context_prefix,
+                delegation_id,
                 link_id,
                 mail_hop,
             );
@@ -2079,6 +2103,23 @@ impl BotsManager {
         prompt: Option<&str>,
         ts: u64,
     ) -> Result<u32, runtime::BotStartError> {
+        self.wake_at_rest_pty_session_with_hooks(registry, bot, session_id, prompt, ts, None, None)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PTY wake with optional delegation turn hooks"
+    )]
+    fn wake_at_rest_pty_session_with_hooks(
+        &self,
+        registry: &Registry,
+        bot: &BotConfig,
+        session_id: SessionId,
+        prompt: Option<&str>,
+        ts: u64,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<u32, runtime::BotStartError> {
         let session = self
             .journal
             .get_session(session_id)
@@ -2232,12 +2273,14 @@ impl BotsManager {
                 }
                 attached_handoff = true;
             }
-            self.runtime.deliver_owner_prompt(
+            self.runtime.deliver_owner_prompt_with_hooks(
                 registry,
                 &self.store,
                 &bot.id,
                 session_id,
                 &outbound,
+                on_bound,
+                on_rollback,
             )?;
             if attached_handoff {
                 self.journal
@@ -2369,7 +2412,8 @@ impl BotsManager {
                     if let Some(lane) = self.runtime.parallel_lane(session_id) {
                         self.ask_for_lane(reg, &lane, &req);
                     } else {
-                        self.on_delegation_session_needs_you(reg, session_id, &req);
+                        let active_seq = self.runtime.active_turn_seq(session_id);
+                        self.on_delegation_session_needs_you(reg, session_id, active_seq, &req);
                     }
                 }
                 let input = journal::JournalItemInput {
@@ -2498,8 +2542,8 @@ impl BotsManager {
                         )
                         .ok();
                 }
-                let completed_bot = if let Some(reg) = self.registry_weak().upgrade() {
-                    self.runtime.on_structured_turn_finished(
+                let completed = if let Some(reg) = self.registry_weak().upgrade() {
+                    self.runtime.on_structured_turn_finished_with_seq(
                         &reg,
                         &self.store,
                         self.connectors.get().map(Arc::as_ref),
@@ -2517,7 +2561,7 @@ impl BotsManager {
                 // Hand off staged-switch auto-commit and queued-turn drain OFF the driver's stdout
                 // reader thread so we never deadlock joining or awaiting the current driver.
                 let delegation_error_copy = error_text.clone();
-                if let Some(bot_id) = completed_bot {
+                if let Some((bot_id, completed_seq)) = completed {
                     let has_staged = self
                         .journal
                         .get_session(session_id)
@@ -2540,6 +2584,7 @@ impl BotsManager {
                         self.on_delegation_session_turn_finished(
                             &reg,
                             session_id,
+                            completed_seq,
                             is_error,
                             delegation_error_copy.as_deref(),
                         );
@@ -2977,6 +3022,7 @@ impl BotsManager {
         if registry.is_session_live(session_id) {
             registry.kill_bot_session_keep_id(session_id);
         }
+        self.on_delegation_session_canceled(registry, session_id, "chat context cleared");
         self.journal
             .fail_all_active_for_session(session_id, None, "chat context cleared", ts)
             .ok();
@@ -3813,6 +3859,7 @@ impl BotsManager {
                     PromptOrigin::Owner,
                     None,
                     None,
+                    None,
                 )?;
                 return Ok(None);
             }
@@ -4456,6 +4503,9 @@ impl BotsManager {
     /// tool relay token, active group turns, connector router state, cron session tracking,
     /// external conversation link bindings, and daemon chat turn log.
     pub(crate) fn cleanup_removed_session(&self, session_id: SessionId, ts: u64) {
+        if let Some(reg) = self.registry_weak().upgrade() {
+            self.on_delegation_session_canceled(&reg, session_id, "session stopped or removed");
+        }
         self.cancel_removed_lane(session_id);
         self.runtime
             .on_session_removed(&self.tool_relay, session_id);
@@ -6070,7 +6120,12 @@ impl BotsManager {
                 active_only,
                 limit,
             } => match self.delegations.list(bot_id.as_ref(), active_only, limit) {
-                Ok(list) => BotRpcResponse::BotDelegations(list),
+                Ok(list) => {
+                    BotRpcResponse::BotDelegations(orchestrator::cap_delegations_response_bytes(
+                        list,
+                        orchestrator::MAX_LIST_BOT_DELEGATIONS_BYTES,
+                    ))
+                }
                 Err(err) => BotRpcResponse::Error(err.to_string()),
             },
             BotRpcRequest::GetBotDelegation { delegation_id } => {
@@ -9138,6 +9193,25 @@ impl BotsManager {
         mail_hop: u32,
         ts: u64,
     ) -> Result<(SessionId, bool), String> {
+        self.deliver_or_wake_bot_with_mail_hop_in_with_hooks(
+            registry, bot_id, prompt, mail_hop, ts, None, None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "home delivery/wake with optional hooks"
+    )]
+    pub(crate) fn deliver_or_wake_bot_with_mail_hop_in_with_hooks(
+        &self,
+        registry: &Registry,
+        bot_id: &BotId,
+        prompt: &str,
+        mail_hop: u32,
+        ts: u64,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<(SessionId, bool), String> {
         let bot = self.store.get_bot(bot_id).ok().flatten();
         if let Some(ref b) = bot
             && b.paused
@@ -9159,12 +9233,31 @@ impl BotsManager {
         {
             drop(home_guard);
             if rec.engine_mode == BotEngineMode::Structured {
-                self.deliver_prompt_structured(registry, b, sid, prompt, false, None, mail_hop)
-                    .map_err(|err| err.message())?;
+                self.deliver_prompt_structured_with_hooks(
+                    registry,
+                    b,
+                    sid,
+                    prompt,
+                    false,
+                    None,
+                    mail_hop,
+                    PromptOrigin::NonOwner,
+                    on_bound,
+                    on_rollback,
+                )
+                .map_err(|err| err.message())?;
                 return Ok((sid, rec.lifecycle == BotSessionLifecycle::AtRest));
             }
-            self.wake_at_rest_pty_session(registry, b, sid, Some(prompt), ts)
-                .map_err(|err| err.message())?;
+            self.wake_at_rest_pty_session_with_hooks(
+                registry,
+                b,
+                sid,
+                Some(prompt),
+                ts,
+                on_bound,
+                on_rollback,
+            )
+            .map_err(|err| err.message())?;
             if mail_hop > 0 {
                 self.runtime.set_active_mail_hop(sid, mail_hop);
             }
@@ -9182,12 +9275,23 @@ impl BotsManager {
                 .create_at_rest_bot_session(registry, b, None, BotSessionKind::Home, None, None, ts)
                 .map_err(|err| err.message())?;
             drop(home_guard);
-            self.deliver_prompt_structured(registry, b, sid, prompt, false, None, mail_hop)
-                .map_err(|err| err.message())?;
+            self.deliver_prompt_structured_with_hooks(
+                registry,
+                b,
+                sid,
+                prompt,
+                false,
+                None,
+                mail_hop,
+                PromptOrigin::NonOwner,
+                on_bound,
+                on_rollback,
+            )
+            .map_err(|err| err.message())?;
             return Ok((sid, true));
         }
         drop(home_guard);
-        self.runtime.deliver_or_wake_bot_with_mail_hop(
+        self.runtime.deliver_or_wake_bot_with_mail_hop_and_hooks(
             registry,
             &self.store,
             &self.secrets,
@@ -9197,6 +9301,8 @@ impl BotsManager {
             prompt,
             mail_hop,
             ts,
+            on_bound,
+            on_rollback,
         )
     }
 
@@ -11240,10 +11346,12 @@ impl BuiltinMcpHandler for DaemonBuiltinMcpHandler {
         }
     }
 
-    fn can_orchestrate_bots(&self, bot_id: &BotId) -> bool {
-        self.manager
-            .upgrade()
-            .is_some_and(|mgr| caller_can_orchestrate_bots(&mgr.store, bot_id))
+    fn can_orchestrate_bots(&self, bot_id: &BotId, session_id: Option<SessionId>) -> bool {
+        self.manager.upgrade().is_some_and(|mgr| {
+            let is_private =
+                session_id.is_some_and(|sid| mgr.runtime.is_owner_private_session(bot_id, sid));
+            is_private && caller_can_orchestrate_bots(&mgr.store, bot_id)
+        })
     }
 }
 

@@ -2165,6 +2165,23 @@ impl BotChatJournal {
         })
     }
 
+    #[cfg(test)]
+    pub fn item_meta_json_for_test(&self, session_id: SessionId, item_key: &str) -> Option<String> {
+        let sid_i64 = u64_to_i64(session_id.0);
+        self.with_conn(|conn| {
+            let meta = conn
+                .query_row(
+                    "SELECT meta_json FROM bot_chat_items WHERE session_id = ?1 AND item_key = ?2",
+                    params![sid_i64, item_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok();
+            Ok(meta)
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Reads an O(1)-bounded tail window of non-divider journal rows strictly after
     /// `boundary_seq`, enforcing both `max_rows` (default 256) and `max_bytes` (default 128 KiB),
     /// and returns them in chronological (`seq ASC`) order for cross-provider transcript handoff.

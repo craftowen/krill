@@ -399,9 +399,9 @@ impl BotStore {
             None => None,
         };
         cfg.template_id.clone_from(&base.template_id);
-        cfg.can_orchestrate_bots = base
+        cfg.can_orchestrate_bots = params
             .can_orchestrate_bots
-            .or(params.can_orchestrate_bots)
+            .or(base.can_orchestrate_bots)
             .unwrap_or(false);
 
         let initial_soul = base

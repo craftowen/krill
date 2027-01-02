@@ -28,6 +28,8 @@ struct PersistedDelegation {
     #[serde(flatten)]
     delegation: BotDelegation,
     #[serde(default)]
+    target_turn_seq: Option<u64>,
+    #[serde(default)]
     completion_callback_sent: bool,
     #[serde(default)]
     needs_you_callback_sent: bool,
@@ -37,6 +39,7 @@ impl From<BotDelegation> for PersistedDelegation {
     fn from(delegation: BotDelegation) -> Self {
         Self {
             delegation,
+            target_turn_seq: None,
             completion_callback_sent: false,
             needs_you_callback_sent: false,
         }
@@ -153,11 +156,18 @@ impl DelegationStore {
         Ok(out)
     }
 
-    pub fn update(
+    /// Atomically binds or rebinds a non-terminal delegation to its target session, optional
+    /// sequence number, and optional parallel lane item. Returns `Some((snapshot, target_changed))`
+    /// where `target_changed` is `true` when the session or item moved.
+    pub fn bind_target(
         &self,
         delegation_id: &str,
-        mutate: impl FnOnce(&mut BotDelegation),
-    ) -> io::Result<Option<BotDelegation>> {
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+        item_uid: Option<String>,
+        item_number: Option<u32>,
+        now_ms: u64,
+    ) -> io::Result<Option<(BotDelegation, bool)>> {
         let mut guard = lock(&self.state);
         let entries = self.ensure_loaded(&mut guard)?;
         let Some(entry) = entries
@@ -166,17 +176,28 @@ impl DelegationStore {
         else {
             return Ok(None);
         };
-        mutate(&mut entry.delegation);
+        if entry.delegation.status.is_terminal() {
+            return Ok(None);
+        }
+        let target_changed = entry.delegation.target_session_id != Some(session_id)
+            || entry.delegation.target_item_uid != item_uid
+            || entry.delegation.target_item_number != item_number;
+        entry.delegation.target_session_id = Some(session_id);
+        entry.target_turn_seq = turn_seq;
+        entry.delegation.target_item_uid = item_uid;
+        entry.delegation.target_item_number = item_number;
+        entry.delegation.updated_at_ms = now_ms;
         let snapshot = entry.delegation.clone();
         self.persist(entries)?;
-        Ok(Some(snapshot))
+        Ok(Some((snapshot, target_changed)))
     }
 
-    /// Finds the most recent non-terminal delegation targeting `session_id` (used for depth/cycle
-    /// inheritance when a delegated bot delegates further downstream).
-    pub fn latest_active_for_target_session(
+    /// Finds the most recent non-terminal delegation targeting `(session_id, turn_seq)` (used for
+    /// depth/cycle inheritance when a delegated bot delegates further downstream).
+    pub fn latest_active_for_target_session_seq(
         &self,
         session_id: SessionId,
+        turn_seq: Option<u64>,
     ) -> io::Result<Option<BotDelegation>> {
         let mut guard = lock(&self.state);
         let entries = self.ensure_loaded(&mut guard)?;
@@ -186,6 +207,7 @@ impl DelegationStore {
             .find(|e| {
                 !e.delegation.status.is_terminal()
                     && e.delegation.target_session_id == Some(session_id)
+                    && turn_seq_matches(e.target_turn_seq, turn_seq)
             })
             .map(|e| e.delegation.clone()))
     }
@@ -202,6 +224,28 @@ impl DelegationStore {
             .filter(|e| {
                 !e.delegation.status.is_terminal()
                     && e.delegation.target_session_id == Some(session_id)
+            })
+            .map(|e| e.delegation.clone())
+            .collect())
+    }
+
+    /// Returns all non-terminal, non-item delegations strictly correlated to
+    /// `(session_id, turn_seq)`. Legacy records without `target_turn_seq` still match, while
+    /// sequence-tagged delegations never match an untracked (`None`) or different-sequence turn.
+    pub fn active_for_target_session_seq(
+        &self,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+    ) -> io::Result<Vec<BotDelegation>> {
+        let mut guard = lock(&self.state);
+        let entries = self.ensure_loaded(&mut guard)?;
+        Ok(entries
+            .iter()
+            .filter(|e| {
+                !e.delegation.status.is_terminal()
+                    && e.delegation.target_item_uid.is_none()
+                    && e.delegation.target_session_id == Some(session_id)
+                    && turn_seq_matches(e.target_turn_seq, turn_seq)
             })
             .map(|e| e.delegation.clone())
             .collect())
@@ -327,6 +371,25 @@ impl DelegationStore {
     pub fn len(&self) -> usize {
         let mut guard = lock(&self.state);
         self.ensure_loaded(&mut guard).map_or(0, |v| v.len())
+    }
+
+    #[cfg(all(test, unix))]
+    pub fn target_turn_seq(&self, delegation_id: &str) -> Option<u64> {
+        let mut guard = lock(&self.state);
+        self.ensure_loaded(&mut guard)
+            .ok()?
+            .iter()
+            .find(|e| e.delegation.delegation_id == delegation_id)
+            .and_then(|e| e.target_turn_seq)
+    }
+}
+
+/// Strict sequence correlation matching `groups.rs::on_bot_turn_finished_seq`.
+fn turn_seq_matches(expected: Option<u64>, actual: Option<u64>) -> bool {
+    match (expected, actual) {
+        (Some(exp), Some(act)) => exp == act,
+        (None, _) => true,
+        (Some(_), None) => false,
     }
 }
 

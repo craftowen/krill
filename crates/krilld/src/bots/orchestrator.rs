@@ -19,6 +19,9 @@ use crate::registry::Registry;
 use crate::session::lock;
 
 const DELEGATION_SUMMARY_MAX_BYTES: usize = 2048;
+/// Cumulative JSON byte budget for `ListBotDelegations` responses (well under `ipc::MAX_FRAME`).
+pub(crate) const MAX_LIST_BOT_DELEGATIONS_BYTES: usize = 512 * 1024;
+const MAX_LIST_DELEGATION_FIELD_BYTES: usize = 16 * 1024;
 
 impl BotsManager {
     /// Delegates `prompt` to `to_bot`, routing structured targets through their Home parallel
@@ -52,8 +55,9 @@ impl BotsManager {
         }
 
         let parent = from_session_id.and_then(|sid| {
+            let active_seq = self.runtime.active_turn_seq(sid);
             self.delegations
-                .latest_active_for_target_session(sid)
+                .latest_active_for_target_session_seq(sid, active_seq)
                 .ok()
                 .flatten()
         });
@@ -121,19 +125,17 @@ impl BotsManager {
             &target,
             trimmed_prompt,
             &context_prefix,
+            &delegation_id,
             ts,
         );
 
         match dispatch_res {
             Ok((target_sid, item_uid, item_number)) => {
-                let updated = self
+                // Re-read the persisted record without overwriting `target_turn_seq` or any fast
+                // terminal transition that already raced in after `on_bound`.
+                let current = self
                     .delegations
-                    .update(&delegation_id, |d| {
-                        d.target_session_id = Some(target_sid);
-                        d.target_item_uid.clone_from(&item_uid);
-                        d.target_item_number = item_number;
-                        d.updated_at_ms = now_ms();
-                    })
+                    .get(&delegation_id)
                     .ok()
                     .flatten()
                     .unwrap_or(BotDelegation {
@@ -143,19 +145,10 @@ impl BotsManager {
                         ..persisted
                     });
                 registry.notify_orch();
-                Ok(updated)
+                Ok(current)
             }
             Err(err) => {
-                if let Ok(Some(failed)) = self.delegations.claim_terminal(
-                    &delegation_id,
-                    BotDelegationStatus::Failed,
-                    None,
-                    Some(err.clone()),
-                    now_ms(),
-                ) {
-                    self.append_delegation_row(&failed, "failed", Some(&err));
-                    registry.notify_orch();
-                }
+                self.fail_delegation(registry, &delegation_id, &err);
                 Err(err)
             }
         }
@@ -167,6 +160,7 @@ impl BotsManager {
         target: &BotConfig,
         prompt: &str,
         context_prefix: &str,
+        delegation_id: &str,
         ts: u64,
     ) -> Result<(SessionId, Option<String>, Option<u32>), String> {
         let home_lock = self.runtime.home_launch_lock(&target.id);
@@ -181,7 +175,14 @@ impl BotsManager {
         {
             drop(home_guard);
             let placed = self
-                .take_delegated_message(registry, target, &rec, prompt, context_prefix)
+                .take_delegated_message(
+                    registry,
+                    target,
+                    &rec,
+                    prompt,
+                    context_prefix,
+                    delegation_id,
+                )
                 .map_err(|err| err.message())?;
             return Ok((placed.session_id, placed.item_uid, placed.item_number));
         }
@@ -207,16 +208,118 @@ impl BotsManager {
                 .ok_or_else(|| format!("bot home session {} missing", home_sid.0))?;
             drop(home_guard);
             let placed = self
-                .take_delegated_message(registry, target, &rec, prompt, context_prefix)
+                .take_delegated_message(
+                    registry,
+                    target,
+                    &rec,
+                    prompt,
+                    context_prefix,
+                    delegation_id,
+                )
                 .map_err(|err| err.message())?;
             return Ok((placed.session_id, placed.item_uid, placed.item_number));
         }
 
         drop(home_guard);
         let combined = format!("{context_prefix}\n\n{prompt}");
-        let (sid, _woke) =
-            self.deliver_or_wake_bot_with_mail_hop_in(registry, &target.id, &combined, 0, ts)?;
+        let mut on_bound = |bound_sid: SessionId, bound_seq: u64| {
+            self.bind_delegation_target(
+                registry,
+                delegation_id,
+                bound_sid,
+                Some(bound_seq),
+                None,
+                None,
+                false,
+            );
+        };
+        let mut on_rollback = |_rb_sid: SessionId, _rb_seq: u64| {
+            self.fail_delegation(registry, delegation_id, "delegated turn dispatch failed");
+        };
+        let (sid, _woke) = self.deliver_or_wake_bot_with_mail_hop_in_with_hooks(
+            registry,
+            &target.id,
+            &combined,
+            0,
+            ts,
+            Some(&mut on_bound),
+            Some(&mut on_rollback),
+        )?;
         Ok((sid, None, None))
+    }
+
+    /// Atomically binds or rebinds a delegation to `(session_id, turn_seq, item_uid, item_number)`.
+    /// When `update_row_on_move` is `true` and the target session or item changed, also updates
+    /// the sender session's `krill:delegation:created` journal row metadata in place.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "delegation target binding fields"
+    )]
+    pub(crate) fn bind_delegation_target(
+        &self,
+        registry: &Registry,
+        delegation_id: &str,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+        item_uid: Option<String>,
+        item_number: Option<u32>,
+        update_row_on_move: bool,
+    ) -> Option<BotDelegation> {
+        let updated_opt = self
+            .delegations
+            .bind_target(
+                delegation_id,
+                session_id,
+                turn_seq,
+                item_uid,
+                item_number,
+                now_ms(),
+            )
+            .ok()
+            .flatten()?;
+        let (updated, changed) = updated_opt;
+        if update_row_on_move && changed {
+            self.append_delegation_row(&updated, "created", None);
+        }
+        registry.notify_orch();
+        Some(updated)
+    }
+
+    /// Rebinds a delegation after parallel routing or promotion moved it to a new target
+    /// session/item, updating both the delegation store and the sender's `krill:delegation:created`
+    /// row metadata atomically.
+    pub(crate) fn rebind_delegation_target(
+        &self,
+        registry: &Registry,
+        delegation_id: &str,
+        new_session_id: SessionId,
+        new_turn_seq: Option<u64>,
+        item_uid: Option<String>,
+        item_number: Option<u32>,
+    ) -> Option<BotDelegation> {
+        self.bind_delegation_target(
+            registry,
+            delegation_id,
+            new_session_id,
+            new_turn_seq,
+            item_uid,
+            item_number,
+            true,
+        )
+    }
+
+    pub(crate) fn fail_delegation(&self, registry: &Registry, delegation_id: &str, error: &str) {
+        let msg = clamp_utf8(error.trim(), DELEGATION_SUMMARY_MAX_BYTES);
+        if let Ok(Some(failed)) = self.delegations.claim_terminal(
+            delegation_id,
+            BotDelegationStatus::Failed,
+            None,
+            Some(msg.clone()),
+            now_ms(),
+        ) {
+            self.append_delegation_row(&failed, "failed", Some(&msg));
+            registry.notify_orch();
+        }
     }
 
     pub(crate) fn on_delegation_item_needs_you(
@@ -302,9 +405,13 @@ impl BotsManager {
         &self,
         registry: &Registry,
         session_id: SessionId,
+        turn_seq: Option<u64>,
         prompt: &StructuredPendingPrompt,
     ) {
-        let Ok(list) = self.delegations.active_for_target_session(session_id) else {
+        let Ok(list) = self
+            .delegations
+            .active_for_target_session_seq(session_id, turn_seq)
+        else {
             return;
         };
         if list.is_empty() {
@@ -319,10 +426,6 @@ impl BotsManager {
             .then(|| clamp_utf8(&reason_joined, DELEGATION_SUMMARY_MAX_BYTES));
         let ts = now_ms();
         for d in list {
-            if d.target_item_uid.is_some() {
-                // Parallel lane items handle needs-you via `ask_for_lane`.
-                continue;
-            }
             if let Ok(Some(updated)) =
                 self.delegations
                     .claim_needs_you(&d.delegation_id, reason.clone(), ts)
@@ -336,14 +439,18 @@ impl BotsManager {
         &self,
         registry: &Registry,
         session_id: SessionId,
+        turn_seq: Option<u64>,
         is_error: bool,
-        error_text: Option<&str>,
+        detail: Option<&str>,
     ) {
         if self.runtime.parallel_lane(session_id).is_some() {
             // Parallel lane completions are reported from `finish_lane_turn`.
             return;
         }
-        let Ok(list) = self.delegations.active_for_target_session(session_id) else {
+        let Ok(list) = self
+            .delegations
+            .active_for_target_session_seq(session_id, turn_seq)
+        else {
             return;
         };
         if list.is_empty() {
@@ -353,12 +460,16 @@ impl BotsManager {
         let summary = if is_error {
             None
         } else {
-            self.lane_answer(session_id)
+            detail
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| self.lane_answer(session_id))
                 .map(|s| clamp_utf8(&s, DELEGATION_SUMMARY_MAX_BYTES))
         };
         let error = is_error.then(|| {
             clamp_utf8(
-                error_text
+                detail
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("delegated turn failed"),
@@ -371,9 +482,6 @@ impl BotsManager {
             BotDelegationStatus::Completed
         };
         for d in list {
-            if d.target_item_uid.is_some() {
-                continue;
-            }
             if let Ok(Some(updated)) = self.delegations.claim_terminal(
                 &d.delegation_id,
                 status,
@@ -416,7 +524,36 @@ impl BotsManager {
         }
     }
 
-    fn emit_delegation_callback(&self, registry: &Registry, delegation: &BotDelegation) {
+    /// Cancels all non-terminal delegations (`Running` and `NeedsYou`) targeting `session_id`
+    /// when a session is stopped, reset, cleared, or removed cleanly.
+    pub(crate) fn on_delegation_session_canceled(
+        &self,
+        registry: &Registry,
+        session_id: SessionId,
+        reason: &str,
+    ) {
+        let Ok(list) = self.delegations.active_for_target_session(session_id) else {
+            return;
+        };
+        if list.is_empty() {
+            return;
+        }
+        let ts = now_ms();
+        let note = Some(clamp_utf8(reason, DELEGATION_SUMMARY_MAX_BYTES));
+        for d in list {
+            if let Ok(Some(updated)) = self.delegations.claim_terminal(
+                &d.delegation_id,
+                BotDelegationStatus::Canceled,
+                None,
+                note.clone(),
+                ts,
+            ) {
+                self.emit_delegation_callback(registry, &updated);
+            }
+        }
+    }
+
+    pub(crate) fn emit_delegation_callback(&self, registry: &Registry, delegation: &BotDelegation) {
         let event = delegation.status.as_str();
         let detail = match delegation.status {
             BotDelegationStatus::Completed => delegation.result_summary.as_deref(),
@@ -431,6 +568,12 @@ impl BotsManager {
         let Some(ref from_bot_id) = delegation.from_bot_id else {
             return;
         };
+        let Some(sender_bot) = self.store.get_bot(from_bot_id).ok().flatten() else {
+            return;
+        };
+        if sender_bot.paused {
+            return;
+        }
         let target_label = self
             .store
             .get_bot(&delegation.to_bot_id)
@@ -472,8 +615,6 @@ impl BotsManager {
             && let Ok(Some(rec)) = self.journal.get_session(from_sid)
             && rec.lifecycle != BotSessionLifecycle::Closed
             && rec.engine_mode == BotEngineMode::Structured
-            && let Ok(Some(sender_bot)) = self.store.get_bot(from_bot_id)
-            && !sender_bot.paused
             && self
                 .deliver_prompt_structured_with_context_and_hooks(
                     registry,
@@ -485,6 +626,7 @@ impl BotsManager {
                     None,
                     0,
                     PromptOrigin::NonOwner,
+                    None,
                     None,
                     None,
                 )
@@ -545,8 +687,13 @@ impl BotsManager {
             "status": delegation.status.as_str(),
             "depth": delegation.depth,
         });
+        let item_key = if event == "created" {
+            format!("delegation:{}:created", delegation.delegation_id)
+        } else {
+            format!("delegation:{}:{event}:{key}", delegation.delegation_id)
+        };
         let row = JournalItemInput {
-            item_key: format!("delegation:{}:{event}:{key}", delegation.delegation_id),
+            item_key,
             turn_id: String::new(),
             fence,
             kind: JournalItemKind::Notice,
@@ -623,10 +770,15 @@ impl BotsManager {
         let mut messages: Vec<BotChatReadMessage> = Vec::new();
         let mut truncated = false;
 
-        let journal_rows = self
+        let mut journal_rows = self
             .journal
-            .recent_conversation_excerpt(target_sid, 0, None, max_messages)
+            .recent_conversation_excerpt(target_sid, 0, None, max_messages.saturating_add(1))
             .unwrap_or_default();
+        if journal_rows.len() > max_messages {
+            truncated = true;
+            let drop_oldest = journal_rows.len().saturating_sub(max_messages);
+            journal_rows.drain(..drop_oldest);
+        }
         if journal_rows.is_empty() {
             let log_path = chat_log::log_path(&self.state_dir, target_sid);
             if log_path.exists() {
@@ -727,6 +879,33 @@ fn truncate_utf8_with_flag(text: &str, max_bytes: usize) -> (String, bool) {
 
 fn clamp_utf8(text: &str, max_bytes: usize) -> String {
     truncate_utf8_with_flag(text, max_bytes).0
+}
+
+/// Bounds a `ListBotDelegations` response strictly within `max_bytes` (preserving newest entries
+/// first and clamping oversized string fields safely on UTF-8 boundaries).
+pub(crate) fn cap_delegations_response_bytes(
+    list: Vec<BotDelegation>,
+    max_bytes: usize,
+) -> Vec<BotDelegation> {
+    let mut out = Vec::new();
+    let mut used = 2usize; // `[]`
+    for mut d in list {
+        d.prompt = clamp_utf8(&d.prompt, MAX_LIST_DELEGATION_FIELD_BYTES);
+        if let Some(ref mut summary) = d.result_summary {
+            *summary = clamp_utf8(summary, DELEGATION_SUMMARY_MAX_BYTES);
+        }
+        if let Some(ref mut err) = d.error {
+            *err = clamp_utf8(err, DELEGATION_SUMMARY_MAX_BYTES);
+        }
+        let encoded_len = serde_json::to_vec(&d).map_or(0, |b| b.len());
+        let cost = encoded_len.saturating_add(usize::from(!out.is_empty()));
+        if !out.is_empty() && used.saturating_add(cost) > max_bytes {
+            break;
+        }
+        used = used.saturating_add(cost);
+        out.push(d);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1264,8 +1443,9 @@ while True:
             registry: Arc::downgrade(&fx.reg),
             manager: Arc::downgrade(fx.mgr()),
         };
-        assert!(handler.can_orchestrate_bots(&orch.id));
-        assert!(!handler.can_orchestrate_bots(&worker.id));
+        assert!(handler.can_orchestrate_bots(&orch.id, Some(orch_sid)));
+        assert!(!handler.can_orchestrate_bots(&orch.id, None));
+        assert!(!handler.can_orchestrate_bots(&worker.id, Some(worker_sid)));
 
         let denied = handler.call_tool(
             &BuiltinMcpCallContext {
@@ -1290,5 +1470,859 @@ while True:
             )
             .unwrap();
         assert!(allowed.contains("recent_chats"), "{allowed}");
+    }
+
+    #[test]
+    fn queued_home_delegation_waits_for_its_own_turn_seq() {
+        use crate::bots::router::{RouteRequest, TurnRoute, TurnRouter};
+        struct AlwaysHomeQueue;
+        impl TurnRouter for AlwaysHomeQueue {
+            fn route(&self, _req: &RouteRequest) -> Option<TurnRoute> {
+                Some(TurnRoute::DirectHomeQueue)
+            }
+        }
+
+        let fx = Fixture::with_fake("orch-seq-bind", FAKE_CLAUDE_ORCH);
+        *lock(&fx.mgr().turn_router_override) = Some(Arc::new(AlwaysHomeQueue));
+        let orch = make_bot(&fx, "Chief", true);
+        let worker = make_bot(&fx, "Worker", false);
+        let orch_sid = start_home(&fx, &orch);
+        let worker_home = start_home(&fx, &worker);
+
+        let hold_path = fx.state.join("fake/hold");
+        std::fs::write(&hold_path, "HOLD_ONE\nHOLD_TWO\n").unwrap();
+
+        let dlg1 = fx
+            .mgr()
+            .delegate_bot_task(
+                &fx.reg,
+                Some(&orch.id),
+                Some(orch_sid),
+                worker.id.as_str(),
+                Some("First".to_owned()),
+                "HOLD_ONE first home turn",
+            )
+            .unwrap();
+        wait("worker busy on dlg1", || fx.mgr().is_busy(worker_home));
+        let seq1 = fx.mgr().runtime.active_turn_seq(worker_home);
+        assert!(seq1.is_some());
+
+        // Ambiguous prompt avoids RuleRouter SpawnParallel and queues on Home via AlwaysHomeQueue.
+        let dlg2 = fx
+            .mgr()
+            .delegate_bot_task(
+                &fx.reg,
+                Some(&orch.id),
+                Some(orch_sid),
+                worker.id.as_str(),
+                Some("Second".to_owned()),
+                "HOLD_TWO continue later",
+            )
+            .unwrap();
+        assert_eq!(dlg2.target_session_id, Some(worker_home));
+        assert!(dlg2.target_item_uid.is_none());
+        let seq2_queued = fx.mgr().delegations.target_turn_seq(&dlg2.delegation_id);
+        assert!(seq2_queued.is_some());
+        assert_ne!(seq2_queued, seq1);
+
+        // NeedsYou on turn 1 must NOT transition queued dlg2.
+        fx.mgr().on_delegation_session_needs_you(
+            &fx.reg,
+            worker_home,
+            seq1,
+            &StructuredPendingPrompt {
+                request_id: "req-1".to_owned(),
+                kind: "permission".to_owned(),
+                tool_name: "Bash".to_owned(),
+                title: "Confirm".to_owned(),
+                text: "Run cmd?".to_owned(),
+                multi_select: false,
+                options: Vec::new(),
+            },
+        );
+        assert_eq!(
+            fx.mgr()
+                .delegations
+                .get(&dlg1.delegation_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            BotDelegationStatus::NeedsYou
+        );
+        assert_eq!(
+            fx.mgr()
+                .delegations
+                .get(&dlg2.delegation_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            BotDelegationStatus::Running
+        );
+
+        // Release only HOLD_ONE -> dlg1 completes while dlg2 remains Running (no premature callback).
+        std::fs::write(&hold_path, "HOLD_TWO\n").unwrap();
+        wait("dlg1 completed", || {
+            fx.mgr()
+                .delegations
+                .get(&dlg1.delegation_id)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.status == BotDelegationStatus::Completed)
+        });
+        assert_eq!(
+            fx.mgr()
+                .delegations
+                .get(&dlg2.delegation_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            BotDelegationStatus::Running
+        );
+        let premature_row = fx
+            .mgr()
+            .journal
+            .poll_items(orch_sid, 0)
+            .ok()
+            .flatten()
+            .is_some_and(|snap| {
+                snap.items.iter().any(|r| {
+                    r.tool_name == format!("{CHAT_DELEGATION_ROW_PREFIX}completed")
+                        && r.tool_id == dlg2.delegation_id
+                })
+            });
+        assert!(!premature_row, "dlg2 must not complete when dlg1 finishes");
+
+        // Release HOLD_TWO -> dlg2 completes on its own rebound turn_seq and records its row.
+        std::fs::remove_file(&hold_path).ok();
+        wait("dlg2 completed and row logged", || {
+            let done = fx
+                .mgr()
+                .delegations
+                .get(&dlg2.delegation_id)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.status == BotDelegationStatus::Completed);
+            let logged = fx
+                .mgr()
+                .journal
+                .poll_items(orch_sid, 0)
+                .ok()
+                .flatten()
+                .is_some_and(|snap| {
+                    snap.items.iter().any(|r| {
+                        r.tool_name == format!("{CHAT_DELEGATION_ROW_PREFIX}completed")
+                            && r.tool_id == dlg2.delegation_id
+                    })
+                });
+            done && logged
+        });
+    }
+
+    #[test]
+    fn prebound_delegation_prevents_depth_and_cycle_bypass_and_handles_fast_finish() {
+        let fx = Fixture::with_fake("orch-prebind", FAKE_CLAUDE_ORCH);
+        let orch = make_bot(&fx, "Chief", true);
+        let bot_a = make_bot(&fx, "Alpha", true);
+        let bot_b = make_bot(&fx, "Beta", true);
+        let orch_sid = start_home(&fx, &orch);
+        let sid_a = start_home(&fx, &bot_a);
+
+        // Simulate running turn seq=1 (from orch -> bot_a) and a queued unrelated turn seq=2 (from bot_b -> bot_a).
+        fx.mgr()
+            .runtime
+            .set_turn_meta_for_test(sid_a, 1, Some(1), None);
+        fx.mgr()
+            .delegations
+            .insert(BotDelegation {
+                delegation_id: "dlg-running-1".to_owned(),
+                from_bot_id: Some(orch.id.clone()),
+                from_session_id: Some(orch_sid),
+                to_bot_id: bot_a.id.clone(),
+                target_session_id: None,
+                target_item_uid: None,
+                target_item_number: None,
+                title: None,
+                prompt: "active".to_owned(),
+                depth: 1,
+                chain: vec![orch.id.clone()],
+                status: BotDelegationStatus::Running,
+                result_summary: None,
+                error: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                completed_at_ms: None,
+            })
+            .unwrap();
+        fx.mgr().bind_delegation_target(
+            &fx.reg,
+            "dlg-running-1",
+            sid_a,
+            Some(1),
+            None,
+            None,
+            false,
+        );
+        fx.mgr()
+            .delegations
+            .insert(BotDelegation {
+                delegation_id: "dlg-queued-2".to_owned(),
+                from_bot_id: Some(bot_b.id.clone()),
+                from_session_id: None,
+                to_bot_id: bot_a.id.clone(),
+                target_session_id: None,
+                target_item_uid: None,
+                target_item_number: None,
+                title: None,
+                prompt: "queued".to_owned(),
+                depth: 1,
+                chain: vec![bot_b.id.clone()],
+                status: BotDelegationStatus::Running,
+                result_summary: None,
+                error: None,
+                created_at_ms: 101,
+                updated_at_ms: 101,
+                completed_at_ms: None,
+            })
+            .unwrap();
+        fx.mgr()
+            .bind_delegation_target(&fx.reg, "dlg-queued-2", sid_a, Some(2), None, None, false);
+
+        // Must inherit dlg-running-1 (seq 1), NOT dlg-queued-2 (seq 2), so delegating back to orch is a cycle.
+        let err = fx
+            .mgr()
+            .delegate_bot_task(
+                &fx.reg,
+                Some(&bot_a.id),
+                Some(sid_a),
+                orch.id.as_str(),
+                None,
+                "cycle back",
+            )
+            .unwrap_err();
+        assert!(err.contains("cycle"), "expected cycle error, got: {err}");
+
+        // Fast completion on bot_b must persist Completed without post-dispatch overwrite.
+        let dlg_fast = fx
+            .mgr()
+            .delegate_bot_task(
+                &fx.reg,
+                Some(&orch.id),
+                Some(orch_sid),
+                bot_b.id.as_str(),
+                Some("Fast".to_owned()),
+                "즉시 끝나는 작업",
+            )
+            .unwrap();
+        wait("fast delegation completed", || {
+            fx.mgr()
+                .delegations
+                .get(&dlg_fast.delegation_id)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.status == BotDelegationStatus::Completed)
+        });
+    }
+
+    #[test]
+    fn judge_in_background_rebinds_delegation_to_parallel_lane_and_row_meta() {
+        use crate::bots::router::{RouteRequest, TurnRoute, TurnRouter};
+        struct AlwaysSpawnParallel;
+        impl TurnRouter for AlwaysSpawnParallel {
+            fn route(&self, _req: &RouteRequest) -> Option<TurnRoute> {
+                Some(TurnRoute::SpawnParallel {
+                    title: "Judged parallel".to_owned(),
+                    resolved_brief: "handle in lane".to_owned(),
+                    write_intent: false,
+                })
+            }
+        }
+
+        let fx = Fixture::with_fake("orch-judge-rebind", FAKE_CLAUDE_ORCH);
+        *lock(&fx.mgr().turn_router_override) = Some(Arc::new(AlwaysSpawnParallel));
+        let orch = make_bot(&fx, "Chief", true);
+        let worker = make_bot(&fx, "Worker", false);
+        let orch_sid = start_home(&fx, &orch);
+        let worker_home = start_home(&fx, &worker);
+
+        let hold_path = fx.state.join("fake/hold");
+        std::fs::write(&hold_path, "HOLD_HOME\n").unwrap();
+        let dlg_home = fx
+            .mgr()
+            .delegate_bot_task(
+                &fx.reg,
+                Some(&orch.id),
+                Some(orch_sid),
+                worker.id.as_str(),
+                Some("Home hold".to_owned()),
+                "HOLD_HOME main work",
+            )
+            .unwrap();
+        wait("worker home busy", || fx.mgr().is_busy(worker_home));
+
+        // Ambiguous prompt -> RuleRouter returns None -> queued on Home -> judge_in_background moves to lane!
+        let dlg_judged = fx
+            .mgr()
+            .delegate_bot_task(
+                &fx.reg,
+                Some(&orch.id),
+                Some(orch_sid),
+                worker.id.as_str(),
+                Some("Judged".to_owned()),
+                "HOLD_HOME_LATER 확인",
+            )
+            .unwrap();
+        wait(
+            "judge_in_background rebound delegation to parallel lane",
+            || {
+                fx.mgr()
+                    .delegations
+                    .get(&dlg_judged.delegation_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|d| {
+                        d.target_session_id.is_some()
+                            && d.target_session_id != Some(worker_home)
+                            && d.target_item_uid.is_some()
+                            && d.target_item_number.is_some()
+                    })
+            },
+        );
+
+        let rebound = fx
+            .mgr()
+            .delegations
+            .get(&dlg_judged.delegation_id)
+            .unwrap()
+            .unwrap();
+        let meta_raw = fx
+            .mgr()
+            .journal
+            .item_meta_json_for_test(
+                orch_sid,
+                &format!("delegation:{}:created", dlg_judged.delegation_id),
+            )
+            .expect("created row meta_json must exist");
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(
+            meta.get("target_session_id")
+                .and_then(serde_json::Value::as_u64),
+            rebound.target_session_id.map(|s| s.0)
+        );
+        assert_eq!(
+            meta.get("target_item_uid").and_then(|v| v.as_str()),
+            rebound.target_item_uid.as_deref()
+        );
+        assert_eq!(
+            meta.get("target_item_number")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok()),
+            rebound.target_item_number
+        );
+
+        std::fs::remove_file(&hold_path).ok();
+        wait("home and judged parallel delegations complete", || {
+            fx.mgr()
+                .delegations
+                .get(&dlg_home.delegation_id)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.status == BotDelegationStatus::Completed)
+                && fx
+                    .mgr()
+                    .delegations
+                    .get(&dlg_judged.delegation_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|d| d.status == BotDelegationStatus::Completed)
+        });
+    }
+
+    #[test]
+    fn boot_reconcile_emits_failed_row_and_sender_callback_for_dead_delegations() {
+        let fx = Fixture::with_fake("orch-reconcile-cb", FAKE_CLAUDE_ORCH);
+        let orch = make_bot(&fx, "Chief", true);
+        let paused_orch = make_bot(&fx, "PausedChief", true);
+        let worker = make_bot(&fx, "Worker", false);
+        let orch_sid = start_home(&fx, &orch);
+        let paused_sid = start_home(&fx, &paused_orch);
+
+        fx.mgr()
+            .store()
+            .update_bot(
+                UpdateBotParams {
+                    bot_id: paused_orch.id.clone(),
+                    name: None,
+                    description: None,
+                    emoji: FieldPatch::Unchanged,
+                    avatar: FieldPatch::Unchanged,
+                    agent_id: None,
+                    model: FieldPatch::Unchanged,
+                    effort: FieldPatch::Unchanged,
+                    permission_mode: None,
+                    workspace: FieldPatch::Unchanged,
+                    paused: Some(true),
+                    first_run_completed: None,
+                    notifications: None,
+                    schedules: None,
+                    look_around: None,
+                    memory_tidy: None,
+                    mcp_tools: None,
+                    can_orchestrate_bots: None,
+                },
+                2_000,
+            )
+            .unwrap();
+
+        for (id, from_bot, from_sid, dead_sid) in [
+            ("dlg-boot-dead", &orch.id, orch_sid, SessionId(99_999)),
+            (
+                "dlg-boot-paused",
+                &paused_orch.id,
+                paused_sid,
+                SessionId(99_998),
+            ),
+        ] {
+            fx.mgr()
+                .delegations
+                .insert(BotDelegation {
+                    delegation_id: id.to_owned(),
+                    from_bot_id: Some(from_bot.clone()),
+                    from_session_id: Some(from_sid),
+                    to_bot_id: worker.id.clone(),
+                    target_session_id: Some(dead_sid),
+                    target_item_uid: None,
+                    target_item_number: None,
+                    title: None,
+                    prompt: "interrupted work".to_owned(),
+                    depth: 1,
+                    chain: vec![from_bot.clone()],
+                    status: BotDelegationStatus::Running,
+                    result_summary: None,
+                    error: None,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    completed_at_ms: None,
+                })
+                .unwrap();
+        }
+
+        fx.mgr().reconcile_delegations_on_boot(&fx.reg, 5_000);
+        // Second call must be idempotent (no duplicate rows).
+        fx.mgr().reconcile_delegations_on_boot(&fx.reg, 5_500);
+
+        for (id, from_sid) in [("dlg-boot-dead", orch_sid), ("dlg-boot-paused", paused_sid)] {
+            assert_eq!(
+                fx.mgr().delegations.get(id).unwrap().unwrap().status,
+                BotDelegationStatus::Failed
+            );
+            let snap = fx.mgr().journal.poll_items(from_sid, 0).unwrap().unwrap();
+            let failed_rows = snap
+                .items
+                .iter()
+                .filter(|r| {
+                    r.tool_name == format!("{CHAT_DELEGATION_ROW_PREFIX}failed") && r.tool_id == id
+                })
+                .count();
+            assert_eq!(failed_rows, 1, "expected exactly 1 failed row for {id}");
+        }
+
+        wait("sender callback delivered to active orchestrator", || {
+            read_prompts(&fx)
+                .iter()
+                .any(|p| p.contains("dlg-boot-dead") && p.contains("failed"))
+        });
+        assert!(
+            !read_prompts(&fx)
+                .iter()
+                .any(|p| p.contains("dlg-boot-paused")),
+            "paused sender must not receive callback turn"
+        );
+    }
+
+    #[test]
+    fn pty_delegation_completes_and_fails_via_runtime_sink() {
+        let fx = Fixture::with_fake("orch-pty-sink", FAKE_CLAUDE_ORCH);
+        let orch = make_bot(&fx, "Chief", true);
+        let worker = make_bot(&fx, "PtyWorker", false);
+        let orch_sid = start_home(&fx, &orch);
+        let pty_sid = fx
+            .mgr()
+            .create_at_rest_bot_session(
+                &fx.reg,
+                &worker,
+                None,
+                BotSessionKind::Home,
+                None,
+                None,
+                100,
+            )
+            .unwrap();
+        if let Some(binding) = lock(fx.mgr().runtime.sessions_for_test()).get_mut(&pty_sid) {
+            binding.owner_turn_pending = true;
+        }
+        fx.mgr()
+            .runtime
+            .set_turn_meta_for_test(pty_sid, 1, Some(1), None);
+        fx.mgr()
+            .delegations
+            .insert(BotDelegation {
+                delegation_id: "dlg-pty-ok".to_owned(),
+                from_bot_id: Some(orch.id.clone()),
+                from_session_id: Some(orch_sid),
+                to_bot_id: worker.id.clone(),
+                target_session_id: None,
+                target_item_uid: None,
+                target_item_number: None,
+                title: None,
+                prompt: "pty ok".to_owned(),
+                depth: 1,
+                chain: vec![orch.id.clone()],
+                status: BotDelegationStatus::Running,
+                result_summary: None,
+                error: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                completed_at_ms: None,
+            })
+            .unwrap();
+        fx.mgr()
+            .bind_delegation_target(&fx.reg, "dlg-pty-ok", pty_sid, Some(1), None, None, false);
+
+        fx.mgr()
+            .runtime
+            .on_inferred_turn_done(&fx.reg, fx.mgr().store(), None, None, pty_sid);
+        assert_eq!(
+            fx.mgr()
+                .delegations
+                .get("dlg-pty-ok")
+                .unwrap()
+                .unwrap()
+                .status,
+            BotDelegationStatus::Completed
+        );
+
+        // Now test PTY StopFailure on turn_seq=2 without affecting queued turn_seq=3.
+        if let Some(binding) = lock(fx.mgr().runtime.sessions_for_test()).get_mut(&pty_sid) {
+            binding.owner_turn_pending = true;
+        }
+        fx.mgr()
+            .runtime
+            .set_turn_meta_for_test(pty_sid, 2, Some(2), None);
+        for (id, seq) in [("dlg-pty-fail-2", 2_u64), ("dlg-pty-wait-3", 3_u64)] {
+            fx.mgr()
+                .delegations
+                .insert(BotDelegation {
+                    delegation_id: id.to_owned(),
+                    from_bot_id: Some(orch.id.clone()),
+                    from_session_id: Some(orch_sid),
+                    to_bot_id: worker.id.clone(),
+                    target_session_id: None,
+                    target_item_uid: None,
+                    target_item_number: None,
+                    title: None,
+                    prompt: id.to_owned(),
+                    depth: 1,
+                    chain: vec![orch.id.clone()],
+                    status: BotDelegationStatus::Running,
+                    result_summary: None,
+                    error: None,
+                    created_at_ms: 200,
+                    updated_at_ms: 200,
+                    completed_at_ms: None,
+                })
+                .unwrap();
+            fx.mgr()
+                .bind_delegation_target(&fx.reg, id, pty_sid, Some(seq), None, None, false);
+        }
+        let fail_ev = krill_proto::hook::HookEvent {
+            id: krill_proto::hook::EventId {
+                pid: 9901,
+                unix_ns: 1_000_000,
+            },
+            agent: "claude".to_owned(),
+            ppid: 9901,
+            input: krill_proto::hook::Input::Complete,
+            payload: json!({
+                "hook_event_name": "StopFailure",
+                "error": "provider error",
+            })
+            .to_string()
+            .into_bytes(),
+        };
+        fx.mgr().runtime.on_hook_event_with_groups(
+            &fx.reg,
+            fx.mgr().store(),
+            None,
+            None,
+            pty_sid,
+            &fail_ev,
+        );
+        assert_eq!(
+            fx.mgr()
+                .delegations
+                .get("dlg-pty-fail-2")
+                .unwrap()
+                .unwrap()
+                .status,
+            BotDelegationStatus::Failed
+        );
+        assert_eq!(
+            fx.mgr()
+                .delegations
+                .get("dlg-pty-wait-3")
+                .unwrap()
+                .unwrap()
+                .status,
+            BotDelegationStatus::Running
+        );
+    }
+
+    #[test]
+    fn session_stop_reset_and_clear_cancel_running_and_needs_you_delegations() {
+        let fx = Fixture::with_fake("orch-cancel-stop", FAKE_CLAUDE_ORCH);
+        let orch = make_bot(&fx, "Chief", true);
+        let worker = make_bot(&fx, "Worker", false);
+        let orch_sid = start_home(&fx, &orch);
+        let worker_sid = start_home(&fx, &worker);
+
+        for (id, status) in [
+            ("dlg-cancel-run", BotDelegationStatus::Running),
+            ("dlg-cancel-needs", BotDelegationStatus::NeedsYou),
+        ] {
+            fx.mgr()
+                .delegations
+                .insert(BotDelegation {
+                    delegation_id: id.to_owned(),
+                    from_bot_id: Some(orch.id.clone()),
+                    from_session_id: Some(orch_sid),
+                    to_bot_id: worker.id.clone(),
+                    target_session_id: Some(worker_sid),
+                    target_item_uid: None,
+                    target_item_number: None,
+                    title: None,
+                    prompt: id.to_owned(),
+                    depth: 1,
+                    chain: vec![orch.id.clone()],
+                    status,
+                    result_summary: None,
+                    error: None,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    completed_at_ms: None,
+                })
+                .unwrap();
+        }
+        fx.mgr()
+            .clear_bot_chat_session(&fx.reg, &worker.id, worker_sid, 2_000)
+            .unwrap();
+        for id in ["dlg-cancel-run", "dlg-cancel-needs"] {
+            assert_eq!(
+                fx.mgr().delegations.get(id).unwrap().unwrap().status,
+                BotDelegationStatus::Canceled
+            );
+        }
+
+        // Now test StopBotSession / cleanup_removed_session canceling an active delegation.
+        let worker_sid2 = start_home(&fx, &worker);
+        fx.mgr()
+            .delegations
+            .insert(BotDelegation {
+                delegation_id: "dlg-cancel-stop".to_owned(),
+                from_bot_id: Some(orch.id.clone()),
+                from_session_id: Some(orch_sid),
+                to_bot_id: worker.id.clone(),
+                target_session_id: Some(worker_sid2),
+                target_item_uid: None,
+                target_item_number: None,
+                title: None,
+                prompt: "stop me".to_owned(),
+                depth: 1,
+                chain: vec![orch.id.clone()],
+                status: BotDelegationStatus::Running,
+                result_summary: None,
+                error: None,
+                created_at_ms: 300,
+                updated_at_ms: 300,
+                completed_at_ms: None,
+            })
+            .unwrap();
+        fx.mgr().cleanup_removed_session(worker_sid2, 3_000);
+        assert_eq!(
+            fx.mgr()
+                .delegations
+                .get("dlg-cancel-stop")
+                .unwrap()
+                .unwrap()
+                .status,
+            BotDelegationStatus::Canceled
+        );
+        let snap = fx.mgr().journal.poll_items(orch_sid, 0).unwrap().unwrap();
+        for id in ["dlg-cancel-run", "dlg-cancel-needs", "dlg-cancel-stop"] {
+            assert!(
+                snap.items.iter().any(|r| {
+                    r.tool_name == format!("{CHAT_DELEGATION_ROW_PREFIX}canceled")
+                        && r.tool_id == id
+                }),
+                "missing canceled row for {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn low_fixes_create_v2_precedence_journal_truncated_list_cap_and_tools_list_privacy() {
+        use krill_proto::bots::CreateBotV2Params;
+
+        let fx = Fixture::with_fake("orch-low-fixes", FAKE_CLAUDE_ORCH);
+
+        // 1) CreateBotV2Params top-level overrides base.
+        let make_v2 = |name: &str, top: Option<bool>, base: Option<bool>| {
+            fx.mgr()
+                .store()
+                .create_bot_v2(
+                    CreateBotV2Params {
+                        base: CreateBotParams {
+                            name: name.to_owned(),
+                            agent_id: "claude".to_owned(),
+                            description: format!("{name} bot"),
+                            emoji: None,
+                            avatar: None,
+                            model: None,
+                            effort: None,
+                            permission_mode: Some(Permission::Yolo),
+                            workspace: None,
+                            template_id: None,
+                            initial_soul: None,
+                            can_orchestrate_bots: base,
+                        },
+                        slug: None,
+                        avatar_color: None,
+                        skills: Vec::new(),
+                        events: Vec::new(),
+                        can_orchestrate_bots: top,
+                    },
+                    1_000,
+                )
+                .unwrap()
+        };
+        let b_true = make_v2("TopTrue", Some(true), Some(false));
+        let b_false = make_v2("TopFalse", Some(false), Some(true));
+        let b_inherit = make_v2("TopNone", None, Some(true));
+        assert!(b_true.can_orchestrate_bots);
+        assert!(!b_false.can_orchestrate_bots);
+        assert!(b_inherit.can_orchestrate_bots);
+
+        // 2) read_bot_chat sets truncated = true when journal rows exceed limit.
+        let worker_sid = start_home(&fx, &b_false);
+        for i in 0..5_u64 {
+            fx.mgr()
+                .journal
+                .append_item(
+                    worker_sid,
+                    &JournalItemInput {
+                        item_key: format!("msg-{i}"),
+                        turn_id: String::new(),
+                        fence: 1,
+                        kind: if i % 2 == 0 {
+                            JournalItemKind::User
+                        } else {
+                            JournalItemKind::Assistant
+                        },
+                        text: format!("message {i}"),
+                        title: String::new(),
+                        tool_name: String::new(),
+                        tool_id: String::new(),
+                        file_path: String::new(),
+                        is_error: false,
+                        multi_select: false,
+                        options: Vec::new(),
+                        meta_json: "{}".to_owned(),
+                    },
+                    100 + i,
+                )
+                .unwrap();
+        }
+        let limited = fx
+            .mgr()
+            .read_bot_chat(&fx.reg, &b_false.id, Some(worker_sid), Some(3))
+            .unwrap();
+        assert_eq!(limited.messages.len(), 3);
+        assert!(
+            limited.truncated,
+            "omitted older journal rows must set truncated=true"
+        );
+        let full = fx
+            .mgr()
+            .read_bot_chat(&fx.reg, &b_false.id, Some(worker_sid), Some(5))
+            .unwrap();
+        assert_eq!(full.messages.len(), 5);
+        assert!(!full.truncated);
+
+        // 3) ListBotDelegations enforces 512 KiB budget with UTF-8 safe truncation.
+        let giant = "가".repeat(20_000);
+        for i in 0..100_u64 {
+            fx.mgr()
+                .delegations
+                .insert(BotDelegation {
+                    delegation_id: format!("dlg-big-{i:03}"),
+                    from_bot_id: Some(b_true.id.clone()),
+                    from_session_id: None,
+                    to_bot_id: b_false.id.clone(),
+                    target_session_id: None,
+                    target_item_uid: None,
+                    target_item_number: None,
+                    title: None,
+                    prompt: giant.clone(),
+                    depth: 1,
+                    chain: vec![b_true.id.clone()],
+                    status: BotDelegationStatus::Completed,
+                    result_summary: Some(giant.clone()),
+                    error: None,
+                    created_at_ms: 1_000 + i,
+                    updated_at_ms: 1_000 + i,
+                    completed_at_ms: Some(1_001 + i),
+                })
+                .unwrap();
+        }
+        let list_resp = fx.mgr().handle_rpc(
+            &fx.reg,
+            BotRpcRequest::ListBotDelegations {
+                bot_id: None,
+                active_only: false,
+                limit: Some(100),
+            },
+        );
+        let BotRpcResponse::BotDelegations(items) = list_resp else {
+            panic!("expected BotDelegations");
+        };
+        let encoded = serde_json::to_vec(&items).unwrap();
+        assert!(
+            encoded.len() <= MAX_LIST_BOT_DELEGATIONS_BYTES,
+            "encoded {} > {MAX_LIST_BOT_DELEGATIONS_BYTES}",
+            encoded.len()
+        );
+        assert!(items.len() < 100);
+        assert_eq!(items[0].delegation_id, "dlg-big-099");
+
+        // 4) tools/list hides orchestrator tools from non-private / unbound sessions.
+        let private_sid = start_home(&fx, &b_true);
+        let group_sid = fx
+            .mgr()
+            .create_at_rest_bot_session(
+                &fx.reg,
+                &b_true,
+                None,
+                BotSessionKind::Group,
+                None,
+                Some(("grp-1".to_owned(), "thr-1".to_owned())),
+                2_000,
+            )
+            .unwrap();
+        let handler = DaemonBuiltinMcpHandler {
+            registry: Arc::downgrade(&fx.reg),
+            manager: Arc::downgrade(fx.mgr()),
+        };
+        assert!(handler.can_orchestrate_bots(&b_true.id, Some(private_sid)));
+        assert!(!handler.can_orchestrate_bots(&b_true.id, None));
+        assert!(!handler.can_orchestrate_bots(&b_true.id, Some(group_sid)));
     }
 }

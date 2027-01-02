@@ -270,6 +270,8 @@ pub(crate) struct QueuedBotTurn {
     /// Model-only context (which item a reply is about). Kept in memory: after a restart the
     /// message still runs, without it.
     pub context: Option<String>,
+    /// Delegation identifier if this queued turn executes a delegated task (in-memory only).
+    pub delegation_id: Option<String>,
     pub turn_seq: u64,
     pub link_id: Option<String>,
     pub mail_hop: u32,
@@ -414,6 +416,11 @@ impl std::fmt::Display for BotStartError {
     }
 }
 
+/// Callback invoked after a non-structured (PTY) bot turn finishes, fails, or exits.
+/// Arguments: `(registry, session_id, turn_seq, is_error, detail_or_reply)`.
+pub(crate) type DelegationTurnSink =
+    Arc<dyn Fn(&Registry, SessionId, Option<u64>, bool, Option<&str>) + Send + Sync>;
+
 struct RuntimeCallbacks {
     registry: Weak<Registry>,
     store: Weak<BotStore>,
@@ -463,6 +470,7 @@ struct RuntimeInner {
     message_preview_cache: Mutex<HashMap<SessionId, MessagePreviewCacheEntry>>,
     mail_hops: Mutex<HashMap<String, (u32, u64)>>,
     callbacks: Mutex<Option<RuntimeCallbacks>>,
+    delegation_sink: Mutex<Option<DelegationTurnSink>>,
     #[cfg(all(test, unix))]
     title_cli_override: Mutex<Option<PathBuf>>,
 }
@@ -485,6 +493,7 @@ impl Default for RuntimeInner {
             message_preview_cache: Mutex::new(HashMap::new()),
             mail_hops: Mutex::new(HashMap::new()),
             callbacks: Mutex::new(None),
+            delegation_sink: Mutex::new(None),
             #[cfg(all(test, unix))]
             title_cli_override: Mutex::new(None),
         }
@@ -612,6 +621,25 @@ impl BotRuntime {
     pub(crate) fn attach_connectors(&self, connectors: Weak<ConnectorManager>) {
         if let Some(cb) = lock(&self.inner.callbacks).as_ref() {
             *lock(&cb.connectors) = connectors;
+        }
+    }
+
+    /// Attaches the delegation turn completion/failure sink for PTY (non-structured) bot sessions.
+    pub(crate) fn attach_delegation_sink(&self, sink: DelegationTurnSink) {
+        *lock(&self.inner.delegation_sink) = Some(sink);
+    }
+
+    fn notify_delegation_turn_finished(
+        &self,
+        registry: &Registry,
+        session_id: SessionId,
+        turn_seq: Option<u64>,
+        is_error: bool,
+        detail: Option<&str>,
+    ) {
+        let sink = lock(&self.inner.delegation_sink).clone();
+        if let Some(sink) = sink {
+            sink(registry, session_id, turn_seq, is_error, detail);
         }
     }
 
@@ -974,6 +1002,7 @@ impl BotRuntime {
                     pending_turns.push_back(QueuedBotTurn {
                         prompt,
                         context: None,
+                        delegation_id: None,
                         turn_seq,
                         link_id: rec.link_id.clone(),
                         mail_hop: 0,
@@ -2543,11 +2572,28 @@ impl BotRuntime {
     }
 
     /// Enqueues a follow-up prompt behind an active structured turn.
+    #[cfg(all(test, unix))]
     pub(crate) fn enqueue_structured_turn(
         &self,
         session_id: SessionId,
         prompt: String,
         context: Option<&str>,
+        link_id: Option<String>,
+        mail_hop: u32,
+    ) -> u64 {
+        self.enqueue_structured_turn_with_delegation(
+            session_id, prompt, context, None, link_id, mail_hop,
+        )
+    }
+
+    /// Enqueues a follow-up prompt (optionally tagged with `delegation_id`) behind an active
+    /// structured turn.
+    pub(crate) fn enqueue_structured_turn_with_delegation(
+        &self,
+        session_id: SessionId,
+        prompt: String,
+        context: Option<&str>,
+        delegation_id: Option<&str>,
         link_id: Option<String>,
         mail_hop: u32,
     ) -> u64 {
@@ -2559,6 +2605,7 @@ impl BotRuntime {
             meta.pending_turns.push_back(QueuedBotTurn {
                 prompt,
                 context: context.map(str::to_owned),
+                delegation_id: delegation_id.map(str::to_owned),
                 turn_seq: seq,
                 link_id,
                 mail_hop,
@@ -2569,21 +2616,37 @@ impl BotRuntime {
         seq
     }
 
-    /// Removes the queued messages `matches(turn_seq, prompt)` accepts and returns them in order.
+    /// Removes the queued messages `matches(turn_seq, prompt)` accepts and returns their prompts
+    /// in order.
     pub(crate) fn take_queued_turns(
         &self,
         session_id: SessionId,
         matches: impl Fn(u64, &str) -> bool,
     ) -> Vec<String> {
+        self.take_queued_turns_full(session_id, matches)
+            .into_iter()
+            .map(|t| t.prompt)
+            .collect()
+    }
+
+    /// Removes the queued turns `matches(turn_seq, prompt)` accepts and returns the full
+    /// [`QueuedBotTurn`] entries (preserving `context` and `delegation_id`) in order.
+    pub(crate) fn take_queued_turns_full(
+        &self,
+        session_id: SessionId,
+        matches: impl Fn(u64, &str) -> bool,
+    ) -> Vec<QueuedBotTurn> {
         let mut taken = Vec::new();
         if let Some(meta) = lock(&self.inner.turn_meta).get_mut(&session_id) {
-            meta.pending_turns.retain(|turn| {
-                let hit = matches(turn.turn_seq, &turn.prompt);
-                if hit {
-                    taken.push(turn.prompt.clone());
+            let mut kept = VecDeque::with_capacity(meta.pending_turns.len());
+            for turn in meta.pending_turns.drain(..) {
+                if matches(turn.turn_seq, &turn.prompt) {
+                    taken.push(turn);
+                } else {
+                    kept.push_back(turn);
                 }
-                !hit
-            });
+            }
+            meta.pending_turns = kept;
         }
         if !taken.is_empty() {
             self.inner.persist_bindings();
@@ -2846,6 +2909,7 @@ impl BotRuntime {
     /// updates title generation, delivers group relays and external connector replies, and clears
     /// active turn state. Returns `Some(bot_id)` when a clean or non-external turn finished so the
     /// caller can auto-commit any `staged_switch` and drain queued turns.
+    #[cfg(all(test, unix))]
     #[expect(
         clippy::too_many_arguments,
         reason = "structured turn completion context"
@@ -2861,6 +2925,29 @@ impl BotRuntime {
         error_text: Option<&str>,
         ts: u64,
     ) -> Option<BotId> {
+        self.on_structured_turn_finished_with_seq(
+            registry, store, connectors, groups, session_id, is_error, error_text, ts,
+        )
+        .map(|(bot_id, _)| bot_id)
+    }
+
+    /// Same as [`Self::on_structured_turn_finished`], also returning the completed `turn_seq` so
+    /// callers can correlate delegations strictly against the finished turn.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "structured turn completion context"
+    )]
+    pub(crate) fn on_structured_turn_finished_with_seq(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        connectors: Option<&ConnectorManager>,
+        groups: Option<&GroupCoordinator>,
+        session_id: SessionId,
+        is_error: bool,
+        error_text: Option<&str>,
+        ts: u64,
+    ) -> Option<(BotId, Option<u64>)> {
         let (binding, completed_seq) = {
             let sessions = lock(&self.inner.sessions);
             let meta_map = lock(&self.inner.turn_meta);
@@ -2998,7 +3085,10 @@ impl BotRuntime {
                     &err_msg,
                 );
             }
-            return binding.link_id.is_none().then_some(binding.bot_id);
+            return binding
+                .link_id
+                .is_none()
+                .then_some((binding.bot_id, completed_seq));
         }
 
         if binding.owner_turn_pending {
@@ -3111,7 +3201,7 @@ impl BotRuntime {
                 allow_desktop_mirror,
             );
         }
-        Some(binding.bot_id)
+        Some((binding.bot_id, completed_seq))
     }
 
     /// Finds the newest dormant (non-live, non-closed, resumable) `Home` session for `bot_id`
@@ -4101,7 +4191,7 @@ impl BotRuntime {
         )
     }
 
-    #[expect(clippy::too_many_arguments, reason = "bot wake context")]
+    #[expect(clippy::too_many_arguments, reason = "PTY wake/delivery with mail hop")]
     pub(crate) fn deliver_or_wake_bot_with_mail_hop(
         &self,
         registry: &Registry,
@@ -4113,6 +4203,38 @@ impl BotRuntime {
         prompt: &str,
         mail_hop: u32,
         now_ms: u64,
+    ) -> Result<(SessionId, bool), String> {
+        self.deliver_or_wake_bot_with_mail_hop_and_hooks(
+            registry,
+            store,
+            secrets,
+            relay,
+            composio_base_url,
+            bot_id,
+            prompt,
+            mail_hop,
+            now_ms,
+            None,
+            None,
+        )
+    }
+
+    /// Same as [`Self::deliver_or_wake_bot_with_mail_hop`], invoking `on_bound(sid, turn_seq)`
+    /// before input delivery / queue release and `on_rollback(sid, turn_seq)` if delivery fails.
+    #[expect(clippy::too_many_arguments, reason = "PTY wake/delivery with hooks")]
+    pub(crate) fn deliver_or_wake_bot_with_mail_hop_and_hooks(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        secrets: &SecretVault,
+        relay: &BotToolRelay,
+        composio_base_url: &str,
+        bot_id: &BotId,
+        prompt: &str,
+        mail_hop: u32,
+        now_ms: u64,
+        mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<(SessionId, bool), String> {
         let bot = store.get_bot(bot_id).ok().flatten();
         // FLOW-12: Always honor `bot.paused` before waking or injecting into a live session.
@@ -4129,7 +4251,15 @@ impl BotRuntime {
         if let Some(sid) = self.live_session_for_bot_since(registry, bot_id, bot_created_at_ms) {
             drop(home_guard);
             self.deliver_or_queue_turn_with_link_hooks_and_hop(
-                registry, store, sid, bot_id, prompt, None, mail_hop, None, None,
+                registry,
+                store,
+                sid,
+                bot_id,
+                prompt,
+                None,
+                mail_hop,
+                on_bound,
+                on_rollback,
             )?;
             let _ = now_ms;
             return Ok((sid, false));
@@ -4150,6 +4280,13 @@ impl BotRuntime {
                             .or_default()
                             .active_mail_hop = mail_hop;
                     }
+                    let seq = lock(&self.inner.turn_meta)
+                        .get(&resumed_sid)
+                        .and_then(|m| m.active_turn_seq)
+                        .unwrap_or(1);
+                    if let Some(cb) = on_bound.as_deref_mut() {
+                        cb(resumed_sid, seq);
+                    }
                     drop(home_guard);
                     let _ = now_ms;
                     return Ok((resumed_sid, true));
@@ -4165,8 +4302,13 @@ impl BotRuntime {
                 }
             }
         }
+        let mut bound_wrapper = |sid: SessionId, seq: u64| {
+            if let Some(cb) = on_bound.as_deref_mut() {
+                cb(sid, seq);
+            }
+        };
         let (sid, _pid) = self
-            .start_bot_session_with_kind(
+            .start_bot_session_inner(
                 registry,
                 store,
                 secrets,
@@ -4176,7 +4318,9 @@ impl BotRuntime {
                 None,
                 Some(prompt),
                 None,
+                None,
                 BotSessionKind::Home,
+                Some(&mut bound_wrapper),
             )
             .map_err(|err| err.message())?;
         if mail_hop > 0 {
@@ -4348,6 +4492,25 @@ impl BotRuntime {
         session_id: SessionId,
         prompt: &str,
     ) -> Result<(), BotStartError> {
+        self.deliver_owner_prompt_with_hooks(
+            registry, store, bot_id, session_id, prompt, None, None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "owner/delegated PTY prompt hooks"
+    )]
+    pub(crate) fn deliver_owner_prompt_with_hooks(
+        &self,
+        registry: &Registry,
+        store: &BotStore,
+        bot_id: &BotId,
+        session_id: SessionId,
+        prompt: &str,
+        mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+        mut on_rollback: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<(), BotStartError> {
         struct PrevOwnerTurn {
             owner_turn_pending: bool,
             explicit_reply_posted: bool,
@@ -4483,6 +4646,7 @@ impl BotRuntime {
                 meta.pending_turns.push_back(QueuedBotTurn {
                     prompt: trimmed.to_owned(),
                     context: None,
+                    delegation_id: None,
                     turn_seq: seq,
                     link_id: None,
                     mail_hop: 0,
@@ -4571,6 +4735,12 @@ impl BotRuntime {
         };
         self.inner.persist_bindings();
 
+        if let Some(seq) = assigned_seq
+            && let Some(cb) = on_bound.as_mut()
+        {
+            cb(session_id, seq);
+        }
+
         let wire_prompt = match pending_recent_ctx {
             Some(ref ctx) => format!("{}\n\n{trimmed}", ctx.text),
             None => trimmed.to_owned(),
@@ -4597,6 +4767,11 @@ impl BotRuntime {
                 }
             }
             self.inner.persist_bindings();
+            if let Some(seq) = assigned_seq
+                && let Some(rb) = on_rollback.as_mut()
+            {
+                rb(session_id, seq);
+            }
             let msg = err.to_string();
             if err.kind() == io::ErrorKind::PermissionDenied || msg.contains("auth_required") {
                 return Err(BotStartError::Refused(BotSessionRefusal::auth_required(
@@ -4985,6 +5160,7 @@ impl BotRuntime {
                 meta.pending_turns.push_back(QueuedBotTurn {
                     prompt: prompt.to_owned(),
                     context: None,
+                    delegation_id: None,
                     turn_seq: seq,
                     link_id,
                     mail_hop,
@@ -6040,6 +6216,13 @@ impl BotRuntime {
                     &err_text,
                 );
             }
+            self.notify_delegation_turn_finished(
+                registry,
+                session_id,
+                completed_seq,
+                true,
+                Some(&err_text),
+            );
             // Hold queued messages behind a failed external-conversation turn so clicking Resume
             // retries the failed turn first and then drains queued messages in order (Orca #47233).
             if binding.link_id.is_none() {
@@ -6204,6 +6387,13 @@ impl BotRuntime {
                     &err_text,
                 );
             }
+            self.notify_delegation_turn_finished(
+                registry,
+                session_id,
+                completed_seq,
+                true,
+                Some(&err_text),
+            );
         }
         // DAEMON-7: Also fail every queued turn drained off the exited session so queued
         // group placeholders and external turns never remain stuck in `in_progress: true`.
@@ -6228,6 +6418,13 @@ impl BotRuntime {
                     &err_text,
                 );
             }
+            self.notify_delegation_turn_finished(
+                registry,
+                session_id,
+                Some(queued.turn_seq),
+                true,
+                Some(&err_text),
+            );
         }
         Some(err_text)
     }
@@ -6471,6 +6668,13 @@ impl BotRuntime {
                 allow_desktop_mirror,
             );
         }
+        self.notify_delegation_turn_finished(
+            registry,
+            session_id,
+            completed_seq,
+            false,
+            final_reply.as_deref(),
+        );
         self.inner.drain_next_queued_turn(
             registry,
             store,
@@ -7274,6 +7478,7 @@ impl BotRuntime {
                     meta.pending_turns.push_back(QueuedBotTurn {
                         prompt: queued_prompt,
                         context: None,
+                        delegation_id: None,
                         turn_seq: qseq,
                         link_id: Some(link.id.clone()),
                         mail_hop: 0,
@@ -10680,6 +10885,7 @@ mod tests {
                 pending_turns: VecDeque::from([QueuedBotTurn {
                     prompt: "Turn 2".to_owned(),
                     context: None,
+                    delegation_id: None,
                     turn_seq: 2,
                     link_id: None,
                     mail_hop: 0,
@@ -12164,6 +12370,7 @@ mod tests {
             m.pending_turns.push_back(QueuedBotTurn {
                 prompt: "Follow up after CI".to_owned(),
                 context: None,
+                delegation_id: None,
                 turn_seq: 5,
                 link_id: Some(slack_link.id.clone()),
                 mail_hop: 0,
@@ -13083,6 +13290,7 @@ mod tests {
             meta.pending_turns.push_back(QueuedBotTurn {
                 prompt: "queued follow-up".to_owned(),
                 context: None,
+                delegation_id: None,
                 turn_seq: 3,
                 link_id: None,
                 mail_hop: 0,
@@ -14766,6 +14974,7 @@ mod tests {
             meta.pending_turns.push_back(QueuedBotTurn {
                 prompt: "queued after restart".to_owned(),
                 context: None,
+                delegation_id: None,
                 turn_seq: 2,
                 link_id: None,
                 mail_hop: 0,
@@ -15420,6 +15629,7 @@ mod tests {
                 .push_back(QueuedBotTurn {
                     prompt: "queued follow-up".to_owned(),
                     context: None,
+                    delegation_id: None,
                     turn_seq: 2,
                     link_id: None,
                     mail_hop: 0,
