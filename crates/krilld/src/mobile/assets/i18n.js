@@ -1443,6 +1443,7 @@ update: "업데이트",
 "Delegation running": "진행 중",
 "Delegation failed": "실패",
 "Open target bot": "대상 봇 열기",
+"Target bot not found": "대상 봇을 찾을 수 없습니다",
 };
 function detectLanguage() {
 const nav = globalThis.navigator;

@@ -1774,13 +1774,15 @@ pub(crate) struct ChatState {
     /// What each bot's items ask and do now, read together with `bot_notes`.
     pub(super) bot_work: BTreeMap<BotKey, bot_work::BotWork>,
     /// Delegations originated by each bot, keyed by `(host, from_bot_id)`.
-    pub(super) delegations:
-        BTreeMap<BotKey, (std::time::Instant, Vec<krill_proto::bots::BotDelegation>)>,
-    pub(super) delegations_tasks: BTreeMap<BotKey, Task<()>>,
-    /// Individual delegation fetches keyed by `(host, delegation_id)` when absent from the list.
-    pub(super) delegation_by_id:
-        BTreeMap<(krill_app_core::hosts::HostId, String), krill_proto::bots::BotDelegation>,
-    pub(super) delegation_by_id_tasks: BTreeMap<(krill_app_core::hosts::HostId, String), Task<()>>,
+    delegations: BTreeMap<BotKey, bot_work::DelegationListCache>,
+    delegations_tasks: BTreeMap<BotKey, Task<()>>,
+    /// Individual delegation fetches keyed by `(host, delegation_id)` when absent from the list
+    /// or refreshed individually (tracks Ok/NotFound/Err timestamps for backoff).
+    delegation_by_id:
+        BTreeMap<(krill_app_core::hosts::HostId, String), bot_work::DelegationEntryCache>,
+    delegation_by_id_tasks: BTreeMap<(krill_app_core::hosts::HostId, String), Task<()>>,
+    /// Bounded timer that triggers a redraw while non-terminal delegation cards are visible.
+    delegation_poll_timer: Option<Task<()>>,
     /// Answers picked on decision cards, by the question they belong to.
     pub(super) decision_drafts: BTreeMap<(BotKey, String), decision_card::DecisionDraft>,
     /// Sizes of the files shown as cards.
@@ -13705,7 +13707,6 @@ impl Shell {
                 .as_deref()
                 .is_some_and(|dir| !catalog::has_fresh_workspace_files_cache(dir));
         let debounce = if cache_miss
-            && orch_bots.is_none()
             && self
                 .chat
                 .autocomplete_missed_at
@@ -13776,6 +13777,7 @@ impl Shell {
                                     .unwrap_or_default(),
                             };
                             combined.extend(files);
+                            combined.truncate(catalog::MAX_AUTOCOMPLETE_ITEMS);
                             combined
                         }
                         catalog::AutocompleteKind::Slash => {

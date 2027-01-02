@@ -395,16 +395,8 @@ impl DisplayFeed {
                 },
             );
         }
-        let (rows, said_until) = super::feed_marks::insert_time_dividers(
-            rows,
-            &super::feed_marks::Said {
-                base_index,
-                items,
-                observed: observed_user_at_ms,
-            },
-        );
         // Collapse repeated `krill:delegation:*` rows sharing the same `delegation_id` (`tool_id`)
-        // so only the latest transition renders as the inline delegation card.
+        // before inserting time dividers so dropped transitions never leave orphaned dividers.
         let mut latest_delegation: HashMap<String, usize> = HashMap::new();
         for (idx, row) in rows.iter().enumerate() {
             if let DisplayRow::Item { item, .. } = row
@@ -431,6 +423,14 @@ impl DisplayFeed {
                 .map(|(_, row)| row)
                 .collect()
         };
+        let (rows, said_until) = super::feed_marks::insert_time_dividers(
+            rows,
+            &super::feed_marks::Said {
+                base_index,
+                items,
+                observed: observed_user_at_ms,
+            },
+        );
         let mut user_turns = Vec::new();
         let mut question_other_keys = Vec::new();
         let mut latest_assistant_abs_idx = None;
@@ -4109,6 +4109,64 @@ mod preview_and_spacing_tests {
             feed.latest_assistant_abs_idx(),
             Some(2),
             "delegation cards must not overwrite latest assistant reply index"
+        );
+    }
+
+    #[test]
+    fn collapsed_delegation_row_does_not_leave_orphaned_time_divider() {
+        let items = vec![
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                text: "Earlier reply".to_owned(),
+                at: "2026-12-03T10:00:00Z".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                tool_name: "krill:delegation:created".to_owned(),
+                tool_id: "del-gap".to_owned(),
+                title: "Gap task".to_owned(),
+                text: "Delegation created: QABot".to_owned(),
+                at: "2026-12-03T12:00:00Z".into(),
+                ..Default::default()
+            }),
+            Arc::new(ChatItem {
+                kind: ChatItemKind::Assistant,
+                tool_name: "krill:delegation:completed".to_owned(),
+                tool_id: "del-gap".to_owned(),
+                title: "Gap task".to_owned(),
+                text: "Delegation completed (QABot): done".to_owned(),
+                at: "2026-12-03T12:05:00Z".into(),
+                ..Default::default()
+            }),
+        ];
+
+        let feed = DisplayFeed::project(0, &items);
+        let dividers: Vec<(usize, u64)> = feed
+            .rows()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| match row {
+                DisplayRow::TimeDivider { at_ms, .. } => Some((idx, *at_ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dividers.len(),
+            1,
+            "expected a single divider right before the kept completed delegation row"
+        );
+        let (div_idx, div_at_ms) = dividers[0];
+        let kept_idx = div_idx + 1;
+        assert!(matches!(
+            feed.rows().get(kept_idx),
+            Some(DisplayRow::Item { abs_idx: 2, item })
+                if item.tool_name == "krill:delegation:completed"
+        ));
+        assert_eq!(
+            div_at_ms,
+            item_epoch_ms(&items[2]).unwrap(),
+            "time divider must align with the kept row, not the dropped transition"
         );
     }
 }

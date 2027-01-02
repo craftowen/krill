@@ -3674,6 +3674,7 @@ catalog! {
         DELEGATION_STATUS_FAILED => ("실패", "Failed"),
         DELEGATION_STATUS_CANCELED => ("취소됨", "Canceled"),
         DELEGATION_OPEN_TARGET => ("대상 봇 열기", "Open target bot"),
+        DELEGATION_TARGET_NOT_FOUND => ("대상 봇을 찾을 수 없습니다.", "Target bot not found."),
         DELEGATION_TO_BOT => ("{bot}에게 위임", "Delegated to {bot}"),
         DELEGATION_FALLBACK_TARGET => ("다른 봇", "another bot"),
         AUTOCOMPLETE_COMMANDS => ("명령 및 스킬", "Commands and skills"),

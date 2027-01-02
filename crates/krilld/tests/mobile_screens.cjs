@@ -8601,7 +8601,7 @@ async function botThumbNavigation(){
  f.abort.abort();
  console.log('PASS bot thumb navigation: four tabs, mission strip filters, one-tap answers with rollback, item detail from the chat and outputs');
 }
-async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0527BenchMobileScreensRegressions();await v0528PipitoGuardAndUnifiedPillRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();await botThumbNavigation();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
+async function main(){pathLabelSnapshots();await sessionDetailsAudit();exitedSessionProjection();await layoutAnchors();await tabletRoutePreservation();await tabBarAndLayoutContracts();await mobileAuditPairingAndShell();await installHandoffFragments();await mobileAuditIdentity();await mobileAuditScanner();await renderPerformance();await orchestration();await confirmationInbox();await workspace();await workspaceTree();await emptyWorkspace();await desktopWorkspaceOrder();await desktopVisibility();await projectFilters();await createWorktreeSheet();await projectIcons();await projectInlineRemoteHost();await home();await homeResumeAndLogins();await git();await accounts();await settings();await quickCommandSettings();await installedQuickCommandSettings();await dropScreen();await botsScreens();await agentsTabRegressions();await mobileAuditWave2Regressions();await todoUxDacRegressions();await voicePipitoRegressions();await sweepW2MobileRegressions();await sweepR2MobileRegressions();await sweepR3MobileRegressions();await mobileI18nAuditRegressions();await botItemWaitingRegressions();await botInstantLoadingRegressions();await v0334MobileFixesRegressions();await v040Pr1MobileRegressions();await swarmMobileUxRegressions();await uiMobileAuditRegressions();await mobBotsScreensRegressions();await botsSheetUxAuditRegressions();await mobBotAuditSweepRegressions();await botMascotAvatarRegressions();await mobileBotAndModelSweepRegressions();await botLinkedProjectRegressions();await botUxFinishRegressions();await a2zPrDMobileBotRegressions();await voiceStreamingStopRaceRegressions();await botHomeReturnPromptIsolationAndWorkingStatusRegressions();await pluginsMobileRegressions();await imageViewerRegressions();await wave2bRegressions();await structuredBotsV0520Regressions();await webPushV0521Regressions();await orcaParityMobileBotsAuditRegressions();await v0527BenchMobileScreensRegressions();await v0528PipitoGuardAndUnifiedPillRegressions();await v0522MobileSweepRegressions();await v0523MobileUxAnd8ProviderRegressions();await v0525AuditAndUxFixesRegressions();await botThumbNavigation();await botOrchestratorPhase2FixRegressions();console.log('PASS mobile_screens: isolated screen regressions (no real browser/device layout assertion)');if(process.env.KRILL_SCREEN_I18N_KEYS)fs.writeFileSync(process.env.KRILL_SCREEN_I18N_KEYS,JSON.stringify([...copyKeys].filter(Boolean).sort(),null,2)+'\n');}
 async function v0525AuditAndUxFixesRegressions(){
  // 1) Part B #1 (P0): onBotItemUpdated persists via M.localDb without ReferenceError: saveWorkspaceToLocalDb is not defined
  {
@@ -10124,6 +10124,119 @@ async function variantEBotUiRegressions(){
  assert(f.calls.some(c=>c.action==='bots.connectors.test'&&c.source==='github'),'Variant E: Test inside Configure sheet calls bots.connectors.test');
  f.abort.abort();
  console.log('PASS Variant E bot UI regressions: bot-strip removed, back button preserved, headerMetaBtn 1-tap Work, 1-line chip bar + inline expand/decision, Settings hero card 1-tap chips + switches + automations');
+}
+async function botOrchestratorPhase2FixRegressions(){
+ // 1. bots.create omits can_orchestrate_bots when false (legacy host compat), sends true when toggled on.
+ const seenCreates=[];
+ const fHub=fixture('bots',{
+  state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:[]}},
+  rpc:async req=>{
+   if(req.action==='bots.hub')return {bots:[],items:[],requests:[],statuses:[],groups:[],sessions:[]};
+   if(req.action==='bots.templates')return {templates:[]};
+   if(req.action==='bots.create'){seenCreates.push(req);return {bot:{id:'b-new',name:req.name,agent_id:req.agent_id}};}
+   return {};
+  },
+ });
+ await fHub.flush();
+ const newBtn=fHub.all('button').find(b=>b.textContent==='New Bot'||b.getAttribute('aria-label')==='New Bot');
+ await newBtn.action();
+ const createBody=fHub.ctx.el('div');
+ fHub.sheets.at(-1)[3](createBody,new AbortController().signal);
+ const nameInp=createBody.descendants().find(n=>n.tagName==='INPUT'&&n.getAttribute('aria-label')==='Bot name');
+ nameInp.value='LegacySafeBot';
+ const createBtn=createBody.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Create Bot');
+ await createBtn.action();
+ await fHub.flush();
+ assert.equal(seenCreates.length,1);
+ assert.equal(Object.hasOwn(seenCreates[0],'can_orchestrate_bots'),false,'default false must omit can_orchestrate_bots for legacy host compatibility');
+
+ const createBody2=fHub.ctx.el('div');
+ fHub.sheets.at(-1)[3](createBody2,new AbortController().signal);
+ const nameInp2=createBody2.descendants().find(n=>n.tagName==='INPUT'&&n.getAttribute('aria-label')==='Bot name');
+ nameInp2.value='OrchBot';
+ const orchChk=createBody2.descendants().find(n=>n.tagName==='INPUT'&&n.getAttribute('aria-label')==='Orchestrator bot');
+ assert(orchChk,'New Bot sheet has Orchestrator bot checkbox');
+ orchChk.checked=true;
+ orchChk.dispatchEvent(new Event('change'));
+ const createBtn2=createBody2.descendants().find(n=>n.tagName==='BUTTON'&&n.textContent==='Create Bot');
+ await createBtn2.action();
+ await fHub.flush();
+ assert.equal(seenCreates.length,2);
+ assert.equal(seenCreates[1].can_orchestrate_bots,true,'checked toggle sends can_orchestrate_bots: true');
+ fHub.abort.abort();
+
+ // 2. onOpenTargetBot validates target bot existence and target session ownership before persisting activeSessions.
+ const toasts=[];
+ const store=new Map();
+ const fakeStorage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+ let chatOpts=null;
+ const botsList=[
+  {id:'b-orch',slug:'orch',name:'Orch',agent_id:'claude',can_orchestrate_bots:true},
+  {id:'b-worker',slug:'worker',name:'Worker',agent_id:'claude'},
+ ];
+ const sessionsList=[
+  {session_id:101,bot_id:'b-orch',kind:'home',live:true},
+  {session_id:202,bot_id:'b-worker',kind:'home',live:true},
+  {session_id:203,bot_id:'b-worker',kind:'item',live:true},
+ ];
+ const fDetail=fixture('bots',{
+  route:{botId:'b-orch'},
+  connections:[{id:'h1',active:true,cacheScope:'s1',connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true,bots_workroom:true}}}],
+  globals:{
+   localStorage:fakeStorage,
+   KrillMobile:{
+    terminal:{fontScales:[1],keys:[]},
+    install:{offer:null},
+    chat:{mount:(_stage,opts)=>{chatOpts=opts;return {update(){},unmount(){},setVisible(){},setReadOnly(){},setQuestion(){},setBotItems(){}};}},
+   },
+  },
+  state:{connection:{phase:'ready'},snapshot:{capabilities:{bots:true,bots_bundle:true,bots_workroom:true},sessions:[],orchestration:{dispatches:[]}}},
+  rpc:async req=>{
+   if(req.action==='bots.hub')return {bots:botsList,items:[],requests:[],statuses:[],groups:[],sessions:sessionsList};
+   if(req.action==='bots.workspace')return {bot:botsList[0],bots:botsList,items:[],requests:[],statuses:[],sessions:sessionsList};
+   if(req.action==='bots.list')return {bots:botsList};
+   if(req.action==='bots.items')return {items:[],next_cursor:null};
+   if(req.action==='bots.sessions'||req.action==='bots.sessions.list')return {sessions:sessionsList};
+   if(req.action==='bots.requests')return {requests:[]};
+   if(req.action==='bots.statuses')return {statuses:[]};
+   return {};
+  },
+ });
+ fDetail.ctx.toast=(m)=>toasts.push(m);
+ const readSeededActive=(bid)=>{
+  for(const raw of store.values()){
+   try{
+    const parsed=JSON.parse(raw);
+    if(parsed?.activeSessions&&Object.hasOwn(parsed.activeSessions,bid))return parsed.activeSessions[bid];
+   }catch{}
+  }
+  return undefined;
+ };
+ fDetail.view.update?.();
+ await fDetail.flush();
+ assert(chatOpts&&typeof chatOpts.onOpenTargetBot==='function','chat mounted with onOpenTargetBot');
+
+ const routesBefore=fDetail.routes.length;
+ chatOpts.onOpenTargetBot('b-deleted',202);
+ assert.equal(fDetail.routes.length,routesBefore,'deleted target bot must not navigate');
+ assert(toasts.some(m=>String(m).includes('Target bot not found')),'deleted target bot shows toast');
+
+ // Unowned session id (belongs to b-orch, not b-worker) must NOT overwrite b-worker activeSession.
+ fDetail.routes.length=0;
+ chatOpts.onOpenTargetBot('b-worker',101);
+ assert(fDetail.routes.some(r=>String(r).includes('b-worker')),'safe fallback opens target bot chat');
+ assert.notEqual(readSeededActive('b-worker'),101,'unowned session id must not persist for target bot');
+
+ // Non-safe/non-positive session id must not persist either.
+ chatOpts.onOpenTargetBot('b-worker',-5);
+ chatOpts.onOpenTargetBot('b-worker',Number.MAX_SAFE_INTEGER+10);
+ assert.notEqual(readSeededActive('b-worker'),-5,'negative session id must not persist');
+
+ // Owned positive safe-integer session id navigates and persists.
+ chatOpts.onOpenTargetBot('b-worker',203);
+ assert.equal(readSeededActive('b-worker'),203,'owned valid session id persists for target bot');
+ fDetail.abort.abort();
+ console.log('PASS botOrchestratorPhase2FixRegressions: legacy bots.create compat + target bot/session ownership guard');
 }
 // The timer also keeps Node alive: with only unref'd timers left it would exit 0 halfway through.
 if(require.main===module){const watchdog=setTimeout(()=>{console.error('Screen checks did not settle');process.exit(1);},60000);main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(watchdog));}

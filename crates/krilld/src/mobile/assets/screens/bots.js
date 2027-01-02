@@ -2459,7 +2459,7 @@ description: descInput.value.trim(),
 ...(pickedEffort ? { effort: pickedEffort } : {}),
 ...(tplSelect.value ? { template_id: tplSelect.value } : {}),
 ...(projectSelect.value ? { workspace: projectSelect.value } : {}),
-can_orchestrate_bots: canOrchestrate,
+...(canOrchestrate ? { can_orchestrate_bots: true } : {}),
 });
 if (typeof opts.onCreated === "function") {
 await opts.onCreated(createdRes?.bot || null, pickedHostId);
@@ -6133,20 +6133,31 @@ getBots: () => allBots,
 onOpenTargetBot: (toBotId, targetSessionId) => {
 if (!toBotId) return;
 const tid = String(toBotId);
-if (targetSessionId && Number(targetSessionId) > 0 && tid === String(botId)) {
-const nextSid = Number(targetSessionId);
-activeSessionId = nextSid;
+const targetBot = allBots.find((b) => String(b?.id || "") === tid);
+if (!targetBot) {
+ctx.toast?.(t("Target bot not found"));
+return;
+}
+const rawSid = Number(targetSessionId);
+const hasValidSid = Number.isSafeInteger(rawSid) && rawSid > 0;
+const ownsSession = hasValidSid && allBotSessions.some(
+(s) => Number(s?.session_id) === rawSid && String(s?.bot_id || "") === tid,
+);
+if (tid === String(botId)) {
+if (ownsSession) {
+activeSessionId = rawSid;
 chatRefusal = null;
 const bucket = botsCacheBucket(ctx, activeHostId());
-bucket.activeSessions.set(botId, nextSid);
+bucket.activeSessions.set(botId, rawSid);
 saveBotsSeed(bucket);
 draw();
 load(true).catch(() => {});
+}
 return;
 }
-if (targetSessionId && Number(targetSessionId) > 0) {
+if (ownsSession) {
 const bucket = botsCacheBucket(ctx, activeHostId());
-bucket.activeSessions.set(tid, Number(targetSessionId));
+bucket.activeSessions.set(tid, rawSid);
 saveBotsSeed(bucket);
 }
 openBotDetail(ctx, tid, activeHostId(), "chat");
@@ -9753,6 +9764,7 @@ orchestrateBusy = true;
 orchSw.disabled = true;
 try {
 const nextOrch = !bot.can_orchestrate_bots;
+if (nextOrch === Boolean(bot.can_orchestrate_bots)) return;
 const res = await ctx.rpc({ action: "bots.update", bot_id: botId, can_orchestrate_bots: nextOrch });
 if (res?.bot) bot = res.bot;
 ctx.toast?.(t("Orchestrator permission updated"));

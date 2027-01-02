@@ -1403,9 +1403,6 @@ return "";
 function isDividerItem(item) {
 return Boolean(dividerKind(item));
 }
-function isDividerItem(item) {
-return Boolean(dividerKind(item));
-}
 function delegationEvent(item) {
 const m = /^krill:delegation:(\w+)$/.exec(String(item?.tool_name || ""));
 return m ? m[1] : "";
@@ -3540,13 +3537,23 @@ input.setAttribute("aria-activedescendant", "");
 syncProcessToggleButton();
 syncJumpButton();
 }
-function paintChoices(items, message) {
+function paintChoices(items, message, preserveSelection = false) {
 const isOptions = picker?.kind === "options",
 isModels = picker?.kind === "models",
 isAgents = picker?.kind === "agents",
 isSheet = isOptions || isModels || isAgents;
+const prevItem = !isSheet && preserveSelection ? choices[choiceIndex] : null;
 choices = items;
-choiceIndex = isSheet ? Math.max(0, items.findIndex((i) => i.current)) : 0;
+if (isSheet) {
+choiceIndex = Math.max(0, items.findIndex((i) => i.current));
+} else if (prevItem) {
+const kept = items.findIndex(
+(i) => i.source === prevItem.source && i.text === prevItem.text && i.label === prevItem.label,
+);
+choiceIndex = kept >= 0 ? kept : 0;
+} else {
+choiceIndex = 0;
+}
 const keepModelDialog =
 isSheet &&
 (modelDialog.parentNode === suggestions ||
@@ -3837,8 +3844,8 @@ version = suggestVersion,
 draft = input.value;
 picker = { ...token, scope: context };
 const botHits = canBotMention ? botMentionCandidates(token.query) : [];
-if (botHits.length && !capability(action)) {
-paintChoices(botHits, undefined);
+if (!capability(action) && token.kind === "files") {
+paintChoices(botHits, botHits.length ? undefined : t("No matches"));
 return;
 }
 paintChoices(botHits, botHits.length ? undefined : t("Searching…"));
@@ -3957,6 +3964,7 @@ items,
 : data.truncated
 ? t("More results available. Keep typing.")
 : undefined,
+token.kind === "files",
 );
 } catch (error) {
 if (active() && version === suggestVersion && context === scope())
@@ -8526,41 +8534,153 @@ function syncHistoryControls() {
 latestBtn.hidden = !failedEarlier && !entry.latestRecovery;
 history.hidden = latestBtn.hidden;
 }
+const DELEGATION_ACTIVE_TTL = 3000;
+const DELEGATION_LIST_IDLE_TTL = 30000;
+const DELEGATION_ERROR_BACKOFF = 15000;
 const delegationCache = new Map();
+const delegationMeta = new Map();
 let delegationsFetchedAt = 0;
+let delegationsListFailed = false;
 let delegationsFetchInFlight = false;
 const delegationPendingIds = new Set();
-function ensureDelegations(delegationId, activeStatus) {
-const curBot = typeof opts.getBot === "function" ? opts.getBot() : null;
-const fromBotId = curBot?.id || opts.botId || "";
-const ttl = activeStatus ? 5000 : 30000;
-const missing = delegationId && !delegationCache.has(delegationId);
-if (fromBotId && !delegationsFetchInFlight && (Date.now() - delegationsFetchedAt >= ttl || missing)) {
-delegationsFetchInFlight = true;
-ctx.rpc({ action: "bots.delegations.list", bot_id: String(fromBotId) })
-.then((res) => {
-delegationsFetchedAt = Date.now();
-for (const d of res?.delegations || []) {
-if (d?.delegation_id) delegationCache.set(String(d.delegation_id), d);
+let delegationTimer = null;
+function isDelegationTerminal(st) {
+return st === "completed" || st === "failed" || st === "canceled" || st === "cancelled";
 }
-if (!ctx.signal?.aborted) renderItems();
-})
-.catch(() => {})
-.finally(() => {
-delegationsFetchInFlight = false;
-if (delegationId && !delegationCache.has(delegationId) && !delegationPendingIds.has(delegationId)) {
+function pickNewerDelegation(a, b) {
+if (!a) return b || null;
+if (!b) return a;
+const ta = Number(a.updated_at_ms || 0), tb = Number(b.updated_at_ms || 0);
+if (tb !== ta) return tb > ta ? b : a;
+const termA = isDelegationTerminal(a.status), termB = isDelegationTerminal(b.status);
+if (termB !== termA) return termB ? b : a;
+return b;
+}
+function clearDelegationTimer() {
+if (delegationTimer) {
+clearTimeout(delegationTimer);
+delegationTimer = null;
+}
+}
+function scheduleDelegationRefresh(delayMs = DELEGATION_ACTIVE_TTL) {
+if (delegationTimer || disposed || !active() || !isVisible()) return;
+delegationTimer = setTimeout(() => {
+delegationTimer = null;
+if (disposed || !active() || !isVisible()) return;
+for (const it of entry.items) {
+if (!isDelegationItem(it)) continue;
+const id = String(it?.tool_id || "").trim();
+if (!id) continue;
+const rec = delegationCache.get(id);
+const st = rec?.status || delegationStatusFromEvent(delegationEvent(it) || "created", Boolean(it?.is_error));
+if (!isDelegationTerminal(st)) ensureDelegations(id, true);
+}
+}, Math.max(100, delayMs));
+}
+function resetDelegationCooldownForItems(list) {
+let any = false;
+for (const it of list || []) {
+if (!isDelegationItem(it)) continue;
+const id = String(it?.tool_id || "").trim();
+if (id) {
+delegationMeta.delete(id);
+any = true;
+}
+}
+if (any) {
+delegationsFetchedAt = 0;
+delegationsListFailed = false;
+clearDelegationTimer();
+}
+}
+function fetchDelegationById(delegationId) {
+if (!delegationId || delegationPendingIds.has(delegationId)) return;
+const now = Date.now();
+const cached = delegationCache.get(delegationId);
+if (cached && isDelegationTerminal(cached.status)) return;
+const meta = delegationMeta.get(delegationId);
+if (meta) {
+const wait = meta.failed || meta.missing ? DELEGATION_ERROR_BACKOFF : DELEGATION_ACTIVE_TTL;
+if (now - meta.fetchedAt < wait) return;
+}
 delegationPendingIds.add(delegationId);
 ctx.rpc({ action: "bots.delegation.get", delegation_id: String(delegationId) })
 .then((res) => {
-if (res?.delegation?.delegation_id) {
-delegationCache.set(String(res.delegation.delegation_id), res.delegation);
-if (!ctx.signal?.aborted) renderItems();
+const ts = Date.now();
+const next = res?.delegation?.delegation_id ? res.delegation : null;
+if (next) {
+const id = String(next.delegation_id);
+const prev = delegationCache.get(id);
+const merged = pickNewerDelegation(prev, next);
+delegationCache.set(id, merged);
+delegationMeta.set(id, { fetchedAt: ts, failed: false, missing: false });
+if (!ctx.signal?.aborted && !disposed && JSON.stringify(prev || null) !== JSON.stringify(merged)) {
+renderItems();
+}
+} else {
+delegationMeta.set(delegationId, { fetchedAt: ts, failed: false, missing: true });
 }
 })
-.catch(() => {})
+.catch(() => {
+delegationMeta.set(delegationId, { fetchedAt: Date.now(), failed: true, missing: false });
+})
 .finally(() => delegationPendingIds.delete(delegationId));
 }
+function ensureDelegations(delegationId, activeStatus) {
+const now = Date.now();
+const cached = delegationId ? delegationCache.get(delegationId) : null;
+const isTerminal = Boolean(cached && isDelegationTerminal(cached.status));
+if (activeStatus && !isTerminal) {
+const meta = delegationId ? delegationMeta.get(delegationId) : null;
+const wait = meta && (meta.failed || meta.missing) ? DELEGATION_ERROR_BACKOFF : DELEGATION_ACTIVE_TTL;
+scheduleDelegationRefresh(wait);
+}
+const curBot = typeof opts.getBot === "function" ? opts.getBot() : null;
+const fromBotId = curBot?.id || opts.botId || "";
+const listTtl = delegationsListFailed
+? DELEGATION_ERROR_BACKOFF
+: activeStatus
+? DELEGATION_ACTIVE_TTL
+: DELEGATION_LIST_IDLE_TTL;
+const needList = Boolean(
+fromBotId &&
+!delegationsFetchInFlight &&
+!isTerminal &&
+(delegationsFetchedAt === 0 || now - delegationsFetchedAt >= listTtl),
+);
+if (needList) {
+delegationsFetchInFlight = true;
+ctx.rpc({ action: "bots.delegations.list", bot_id: String(fromBotId) })
+.then((res) => {
+const ts = Date.now();
+delegationsFetchedAt = ts;
+delegationsListFailed = false;
+let changed = false;
+const list = Array.isArray(res?.delegations) ? res.delegations : [];
+for (const d of list) {
+if (!d?.delegation_id) continue;
+const id = String(d.delegation_id);
+const prev = delegationCache.get(id);
+const merged = pickNewerDelegation(prev, d);
+delegationCache.set(id, merged);
+delegationMeta.set(id, { fetchedAt: ts, failed: false, missing: false });
+if (JSON.stringify(prev || null) !== JSON.stringify(merged)) changed = true;
+}
+if (delegationId && !delegationCache.has(delegationId)) {
+fetchDelegationById(delegationId);
+}
+if (changed && !ctx.signal?.aborted && !disposed) renderItems();
+})
+.catch(() => {
+delegationsFetchedAt = Date.now();
+delegationsListFailed = true;
+if (delegationId && !isTerminal) fetchDelegationById(delegationId);
+})
+.finally(() => {
+delegationsFetchInFlight = false;
 });
+} else if (delegationId && !isTerminal && !delegationsFetchInFlight && (!cached || activeStatus)) {
+fetchDelegationById(delegationId);
 }
 }
 function renderDelegationCard(item) {
@@ -10347,6 +10467,10 @@ reconciled = true;
 }
 rememberPage(effectiveStart, res.next_offset);
 }
+const freshDelegations = incoming.filter(
+(item) => isDelegationItem(item) && !prevIds.has(item.id),
+);
+if (freshDelegations.length) resetDelegationCooldownForItems(freshDelegations);
 const trimmed = incoming.length && trimItems(true);
 if (
 !reset &&
@@ -11090,6 +11214,7 @@ clearTimeout(stopCooldownTimer);
 clearRunElapsedTimer();
 clearStatusRetry();
 clearBotStateTimer();
+clearDelegationTimer();
 clearStreamingThrottle();
 clearProgrammaticScroll();
 pollTimer = null;
