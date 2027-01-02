@@ -795,11 +795,13 @@ impl NewBot {
                 workspace: self.selected_workspace(),
                 template_id: template.map(|t| t.id.to_owned()),
                 initial_soul,
+                can_orchestrate_bots: None,
             },
             slug,
             avatar_color,
             skills: self.skills.iter().map(|s| (*s).to_owned()).collect(),
             events: Vec::new(),
+            can_orchestrate_bots: None,
         }
     }
 

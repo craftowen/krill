@@ -109,6 +109,7 @@ impl Rig {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot");

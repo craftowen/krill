@@ -33,7 +33,7 @@ impl BotsManager {
     }
 
     /// `true` while the session runs or still has a message to run.
-    pub(super) fn has_work(&self, session_id: SessionId) -> bool {
+    pub(crate) fn has_work(&self, session_id: SessionId) -> bool {
         self.is_busy(session_id) || self.runtime.has_queued_turns(session_id)
     }
 
@@ -67,8 +67,24 @@ impl BotsManager {
         message: &str,
         context: Option<&str>,
     ) -> u64 {
-        self.runtime
-            .enqueue_structured_turn(session_id, message.to_owned(), context, None, 0)
+        self.queue_message_with_delegation(session_id, message, context, None)
+    }
+
+    pub(super) fn queue_message_with_delegation(
+        &self,
+        session_id: SessionId,
+        message: &str,
+        context: Option<&str>,
+        delegation_id: Option<&str>,
+    ) -> u64 {
+        self.runtime.enqueue_structured_turn_with_delegation(
+            session_id,
+            message.to_owned(),
+            context,
+            delegation_id,
+            None,
+            0,
+        )
     }
 
     /// Runs the queue of an idle owner chat. Does nothing for an empty queue or a busy session.
@@ -122,7 +138,32 @@ impl BotsManager {
         .into_iter()
         .flatten()
         .collect();
+        let lane_item = lane.as_ref().and_then(|l| self.lane_item(l));
+        let lane_item_uid = lane_item.as_ref().map(|i| i.uid.clone());
+        let lane_item_number = lane_item
+            .as_ref()
+            .and_then(|i| u32::try_from(i.number).ok());
+        let delegation_id = turn.delegation_id.clone();
         let mut claim = Some(claim);
+        let mut on_bound = |bound_sid: SessionId, bound_seq: u64| {
+            claim = None;
+            if let Some(ref dlg_id) = delegation_id {
+                self.bind_delegation_target(
+                    registry,
+                    dlg_id,
+                    bound_sid,
+                    Some(bound_seq),
+                    lane_item_uid.clone(),
+                    lane_item_number,
+                    false,
+                );
+            }
+        };
+        let mut on_rollback = |_rb_sid: SessionId, _rb_seq: u64| {
+            if let Some(ref dlg_id) = delegation_id {
+                self.fail_delegation(registry, dlg_id, "delegated turn dispatch failed");
+            }
+        };
         let sent = self.deliver_prompt_structured_with_context_and_hooks(
             registry,
             &bot,
@@ -133,10 +174,16 @@ impl BotsManager {
             turn.link_id,
             turn.mail_hop,
             PromptOrigin::NonOwner,
-            Some(&mut |_, _| claim = None),
-            None,
+            turn.delegation_id.as_deref(),
+            Some(&mut on_bound),
+            Some(&mut on_rollback),
         );
         let failed = sent.err().map(|err| err.message());
+        if let Some(error) = failed.as_deref()
+            && let Some(ref dlg_id) = turn.delegation_id
+        {
+            self.fail_delegation(registry, dlg_id, error);
+        }
         if let Some(error) = failed.as_deref()
             && owner_chat
         {

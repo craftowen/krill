@@ -147,6 +147,7 @@ impl Chat {
                         look_around: None,
                         memory_tidy: None,
                         mcp_tools: None,
+                        can_orchestrate_bots: None,
                     },
                     1_001,
                 )

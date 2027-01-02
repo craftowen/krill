@@ -4606,6 +4606,7 @@ fn bot_session_account_switch_rebinds_bot_runtime_and_preserves_instructions() {
             workspace: None,
             template_id: None,
             initial_soul: Some("# 크릴\nAlways stay in place.".to_owned()),
+            can_orchestrate_bots: None,
         })),
     ) else {
         panic!("expected Bot from CreateBot");

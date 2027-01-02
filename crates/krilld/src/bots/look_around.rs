@@ -2540,6 +2540,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: Some("# Ops Scout\n\nWatches open PRs.\n".to_owned()),
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -2645,6 +2646,7 @@ mod tests {
                         "# Release Scout\n\nTracks release pipelines and external CI waits.\n"
                             .to_owned(),
                     ),
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -2711,6 +2713,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: Some("# Stable Bot\n\nTracks deploys.\n".to_owned()),
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -2908,6 +2911,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: Some("# Cooldown Bot\n\nWatches tasks.\n".to_owned()),
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -3075,6 +3079,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -3134,6 +3139,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )
@@ -3213,6 +3219,7 @@ mod tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: Some("# AtomicBot\n\nChecks concurrency.\n".to_owned()),
+                    can_orchestrate_bots: None,
                 },
                 1_000,
             )

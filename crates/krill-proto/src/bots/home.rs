@@ -750,6 +750,17 @@ Which command for which job. What a command prints now is current; an earlier li
     if personal_home {
         sections.push(HOME_COORDINATION.replace("{agent}", agent));
     }
+    if config.can_orchestrate_bots {
+        sections.push(
+            "## Orchestrator Mode\n\n\
+You are enabled to orchestrate other bots for your owner (`can_orchestrate_bots = true`).\n\
+- Delegate work to another bot: MCP `bot_delegate` (`to_bot`, `prompt`, optional `title`) or `krill bot delegate --to <bot> [--title <t>] [--wait] \"<message>\"`.\n\
+- Check delegated task status and results: MCP `bot_delegations_list` (`active_only`, `limit`, `delegation_id`) or `krill bot delegations [<bot>] [--active]` / `krill bot delegation <id>`.\n\
+- Inspect another bot's recent chat transcript: MCP `bot_chat_read` (`bot`, optional `session_id`, optional `limit`) or `krill bot read <bot> [--session <id>] [--limit <N>]`.\n\
+- When your owner mentions `@<bot>` to ask another bot to do something or check its status, delegate or read via those tools rather than answering from memory, and summarize the returned results clearly for your owner."
+                .to_owned(),
+        );
+    }
     sections.push(rules);
 
     if !config.first_run_completed {

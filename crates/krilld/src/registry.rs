@@ -3960,9 +3960,21 @@ impl Registry {
         allow_exited_agent_pty: bool,
         initial_prompt: Option<&str>,
     ) -> Result<Reply, Failure> {
-        self.resume_inner_with_claim(peer, old, c, allow_exited_agent_pty, initial_prompt, None)
+        self.resume_inner_with_claim(
+            peer,
+            old,
+            c,
+            allow_exited_agent_pty,
+            initial_prompt,
+            None,
+            None,
+        )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resume with optional pre-delivery hook"
+    )]
     fn resume_inner_with_claim(
         &self,
         peer: &Peer,
@@ -3971,6 +3983,7 @@ impl Registry {
         allow_exited_agent_pty: bool,
         initial_prompt: Option<&str>,
         existing_claim: Option<ResumeClaim<'_>>,
+        mut on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
     ) -> Result<Reply, Failure> {
         if !peer.authorize("resume", old, &self.audit) {
             return Err(Failure::Denied);
@@ -4506,8 +4519,14 @@ impl Registry {
         // errored and fell back to stored instructions (`bot_launch == None`), still attempt
         // `rebind_session_with_prompt` so the resumed session is never orphaned (`DAEMON-5`/`DAEMON-9`).
         if let Some(bots) = bots_mgr.as_ref() {
+            let has_bound = on_bound.is_some();
+            let mut bound_cb = |sid: SessionId, seq: u64| {
+                if let Some(cb) = on_bound.as_deref_mut() {
+                    cb(sid, seq);
+                }
+            };
             if let Some(bl) = bot_launch.take() {
-                if let Some(rebound) = bots.rebind_session_with_prompt(
+                if let Some(rebound) = bots.rebind_session_with_prompt_and_bound(
                     self,
                     old,
                     session,
@@ -4515,10 +4534,11 @@ impl Registry {
                     bl.grant_token.clone(),
                     true,
                     initial_prompt,
+                    has_bound.then_some(&mut bound_cb as &mut dyn FnMut(SessionId, u64)),
                 ) {
                     bots.revoke_launch_token(rebound.previous_token.as_ref());
                 } else {
-                    bots.adopt_resumed_session_with_prompt(
+                    bots.adopt_resumed_session_with_prompt_and_bound(
                         self,
                         &bl.bot_id,
                         session,
@@ -4526,11 +4546,19 @@ impl Registry {
                         bl.grant_token,
                         bl.created_at_ms,
                         initial_prompt,
+                        has_bound.then_some(&mut bound_cb as &mut dyn FnMut(SessionId, u64)),
                     );
                 }
-            } else if let Some(rebound) =
-                bots.rebind_session_with_prompt(self, old, session, pid, None, true, initial_prompt)
-            {
+            } else if let Some(rebound) = bots.rebind_session_with_prompt_and_bound(
+                self,
+                old,
+                session,
+                pid,
+                None,
+                true,
+                initial_prompt,
+                has_bound.then_some(&mut bound_cb as &mut dyn FnMut(SessionId, u64)),
+            ) {
                 bots.revoke_launch_token(rebound.previous_token.as_ref());
             }
         }
@@ -8103,6 +8131,18 @@ impl Registry {
         old: SessionId,
         initial_prompt: Option<&str>,
     ) -> Result<(SessionId, u32), String> {
+        self.resume_bot_session_with_prompt_and_bound(old, initial_prompt, None)
+    }
+
+    /// Same as [`Self::resume_bot_session_with_prompt`], invoking `on_bound(resumed_sid, turn_seq)`
+    /// synchronously after assigning `turn_seq` and strictly BEFORE spawning `bot-ready` to write
+    /// `initial_prompt` to the PTY.
+    pub(crate) fn resume_bot_session_with_prompt_and_bound(
+        &self,
+        old: SessionId,
+        initial_prompt: Option<&str>,
+        on_bound: Option<&mut dyn FnMut(SessionId, u64)>,
+    ) -> Result<(SessionId, u32), String> {
         let peer = Peer {
             pid: None,
             scope: Scope::Full,
@@ -8114,7 +8154,8 @@ impl Registry {
             rows: 40,
             account: None,
         };
-        match self.resume_inner(&peer, old, create, true, initial_prompt) {
+        match self.resume_inner_with_claim(&peer, old, create, true, initial_prompt, None, on_bound)
+        {
             Ok(Reply::Resumed { session, pid }) => Ok((session, pid)),
             Ok(other) => Err(format!("unexpected resume reply: {other:?}")),
             Err(fail) => Err(format!("failed to resume bot session {}: {fail:?}", old.0)),
@@ -8274,7 +8315,7 @@ impl Registry {
             None
         };
 
-        match self.resume_inner_with_claim(&peer, old, create, true, None, Some(claim)) {
+        match self.resume_inner_with_claim(&peer, old, create, true, None, Some(claim), None) {
             Ok(Reply::Resumed { session, pid }) => Ok((session, pid)),
             Ok(other) => Err(format!("unexpected restart reply: {other:?}")),
             Err(fail) => Err(format!("failed to restart bot session {}: {fail:?}", old.0)),
@@ -13561,6 +13602,7 @@ mod orchestration_delivery_tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: Some("# Rewind Bot\nPreserve binding across rewind.".to_owned()),
+                can_orchestrate_bots: None,
             })),
         ) else {
             panic!("expected Bot from CreateBot");
@@ -14662,6 +14704,7 @@ mod spawn_observability_tests {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             },
             1_000,
         )?;
@@ -15051,6 +15094,7 @@ mod spawn_observability_tests {
                     workspace: None,
                     template_id: None,
                     initial_soul: None,
+                    can_orchestrate_bots: None,
                 },
             )),
         ) else {

@@ -4415,6 +4415,7 @@ fn bots_watcher_mask_observer_audit_oversized_and_auto_boot() {
         workspace: None,
         template_id: None,
         initial_soul: None,
+        can_orchestrate_bots: None,
     })));
     obs_client.write_all(&create_req.encode().unwrap()).unwrap();
     let (k, body) = ipc::read_frame(&mut obs_client).unwrap().unwrap();
@@ -4446,6 +4447,7 @@ fn bots_watcher_mask_observer_audit_oversized_and_auto_boot() {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             },
             1_000,
         )
@@ -4499,6 +4501,7 @@ fn resuming_dormant_bot_session_after_reboot_rebinds_and_preserves_bot_identity(
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             },
             1_700_000_000_000,
         )
@@ -5138,6 +5141,7 @@ fn daemon8_registry_new_rehydrates_bots_before_draining_spooled_stop_hook() {
                 workspace: None,
                 template_id: None,
                 initial_soul: None,
+                can_orchestrate_bots: None,
             },
             1_000,
         )

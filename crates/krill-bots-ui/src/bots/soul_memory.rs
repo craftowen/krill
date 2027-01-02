@@ -1226,6 +1226,7 @@ impl View {
                             look_around: None,
                             memory_tidy: Some(cfg),
                             mcp_tools: None,
+                            can_orchestrate_bots: None,
                         })),
                     )
                 })
@@ -1507,6 +1508,7 @@ impl View {
                             look_around: Some(cfg_bg),
                             memory_tidy: None,
                             mcp_tools: None,
+                            can_orchestrate_bots: None,
                         })),
                     )
                 })
