@@ -908,7 +908,7 @@ mark.chat-search-mark-active{background:var(--search-mark-active-bg);color:var(-
 .bot-link-chip{display:inline-flex;align-items:center;padding:4px 8px;border-radius:8px;background:var(--surface-base);border:1px solid var(--border);font-size:calc(12px * var(--ui-scale,1));color:var(--accent-text);text-decoration:none}
 :is(a,button).bot-link-chip{min-height:var(--touch-target);min-width:var(--touch-target);padding:8px 12px}
 .bot-group-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.bot-group-messages{display:flex;flex-direction:column;max-height:280px;overflow:auto}
+.bot-group-messages{display:flex;flex-direction:column;max-height:280px;overflow:auto;overflow-anchor:none}
 .bot-group-msg{min-width:0;max-width:100%;overflow-wrap:anywhere;padding:8px 0;display:flex;flex-direction:column;gap:4px}
 .bot-group-msg p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .sheet-field-label{font-size:calc(12px * var(--ui-scale,1));font-weight:600;color:var(--text-muted);margin-top:4px}
@@ -1633,8 +1633,11 @@ html.keyboard-open .bot-group-mentions{display:none}
 @media(prefers-color-scheme:light){:root:not([data-theme=dark]):not([data-theme=light]) .session .terminal-pane .terminal-mount{--session-chrome:#161a22;--session-hairline:rgba(230,236,243,.09);--session-tab-active:rgba(230,236,243,.14);--glass:rgba(36,42,52,.94);--glass-border:rgba(230,236,243,.12);--glass-press:rgba(230,236,243,.18);--menu-surface:rgba(28,32,40,.98);--foreground:#e6ecf3;--muted-foreground:#9ca7b4;--surface-panel:#161a22;--surface-raised:#232933;--border:rgba(230,236,243,.10)}}
 @media(max-width:360px){#mobile-app .session .command-dock .accessory-row{gap:4px}#mobile-app .session .command-dock .key-group :is(.accessory-key,.live-focus-target){min-width:34px;height:36px;min-height:36px;padding:0 6px;font-size:calc(15px * var(--ui-scale,1))}}
 .chat-card,.chat-tool-run{contain:layout style}
-.chat-feed.is-large-feed>.chat-card,.chat-feed.is-large-feed>.chat-tool-run,.orca-bot-row,.agent-list-row{content-visibility:auto;contain-intrinsic-block-size:auto 72px;flex-shrink:0}
-:is(.chat-feed.is-large-feed>.chat-card,.chat-feed.is-large-feed>.chat-tool-run,.orca-bot-row,.agent-list-row):focus-within{content-visibility:visible}
+/* Avoid content-visibility:auto on chat cards inside overflow-anchor:none feeds:
+   unmeasured 72px estimates expand on scroll-in and shift the viewport violently. */
+.chat-feed.is-large-feed>.chat-card,.chat-feed.is-large-feed>.chat-tool-run{flex-shrink:0}
+.orca-bot-row,.agent-list-row{content-visibility:auto;contain-intrinsic-block-size:auto 72px;flex-shrink:0}
+:is(.orca-bot-row,.agent-list-row):focus-within{content-visibility:visible}
 .bot-group-working-dots{display:inline-flex;align-items:center;gap:3px;flex:none}
 .bot-group-working-dots>span{width:4px;height:4px;border-radius:50%;background:var(--status-working);animation:chat-dot 1.2s ease-in-out infinite}
 .bot-group-working-dots>span:nth-child(2){animation-delay:.18s}

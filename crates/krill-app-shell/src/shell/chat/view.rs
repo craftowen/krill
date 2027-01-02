@@ -686,7 +686,7 @@ impl Shell {
                             if !log.expanded_replies.remove(&abs_idx) {
                                 log.expanded_replies.insert(abs_idx);
                             }
-                            log.bump_layout_revision();
+                            log.mark_row_layout_dirty(abs_idx);
                             cx.notify();
                         }
                     })),
@@ -6632,6 +6632,12 @@ impl Shell {
                 epoch,
                 binding_epoch,
             );
+            if let Some(log) = self.chat.logs.get_mut(&key)
+                && !log.dirty_layout_rows.is_empty()
+            {
+                let dirty = std::mem::take(&mut log.dirty_layout_rows);
+                list.remeasure_dirty_rows(&display_feed, &dirty);
+            }
             list.set_base_index(base_index);
             let live_header = std::rc::Rc::clone(&list.live_header);
             if live_turn.is_none() {
@@ -8642,7 +8648,7 @@ impl Shell {
                 if !log.expanded_user_messages.remove(&abs_idx) {
                     log.expanded_user_messages.insert(abs_idx);
                 }
-                log.bump_layout_revision();
+                log.mark_row_layout_dirty(abs_idx);
                 cx.notify();
             }))
             .child(div().flex_1().h_px().bg(palette.border))

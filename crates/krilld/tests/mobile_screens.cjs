@@ -4,6 +4,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
 const copyKeys=new Set();
 function fixture(screen='orchestration',options={}){
  const doc={activeElement:null,hidden:false};
+ if(options.docEvents){const docET=new EventTarget();doc.addEventListener=(...a)=>docET.addEventListener(...a);doc.removeEventListener=(...a)=>docET.removeEventListener(...a);doc.dispatchEvent=(...a)=>docET.dispatchEvent(...a);}
  class Element extends EventTarget{
   constructor(tag,text='',cls=''){super();this.tagName=tag.toUpperCase();this.children=[];this.parentElement=null;this.dataset={};this.attrs={};this.style={};this.className=cls;this._text=String(text??'');this.scrollTop=0;this.scrollLeft=0;this.value='';this.selectionStart=0;this.selectionEnd=0;this.moves=0;this.hidden=false;this.disabled=false;this.classList={add:(...v)=>{this.className=[...new Set([...this.className.split(' '),...v])].join(' ');},toggle:(v,force)=>{const values=new Set(this.className.split(' ').filter(Boolean)),on=force??!values.has(v);if(on)values.add(v);else values.delete(v);this.className=[...values].join(' ');return on;},contains:v=>this.className.split(' ').includes(v)};}
   get nextSibling(){if(!this.parentElement)return null;const a=this.parentElement.children;return a[a.indexOf(this)+1]||null;}
@@ -9257,10 +9258,131 @@ async function v0528PipitoGuardAndUnifiedPillRegressions(){
 
   console.log(`PASS v0.5.29 Bot Item #59 mobile screens regressions: ko i18n, Settings Auto-translate thinking switch + ui.prefs_set sync + legacy silent fallback, M.uiPrefs snapshot sync, embedded gzip ${totalGz}/512000 bytes`);
  }
+ await groupScrollFollowAndTouchRegressions();
  await s60MobileStabilityRegressions();
  await botMobileVariantARegressions();
  await variantEBotUiRegressions();
  await botRerouteActions();
+}
+async function groupScrollFollowAndTouchRegressions(){
+ const botsSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/bots.js'),'utf8');
+ const chatSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/screens/chat.js'),'utf8');
+ // Static contracts for touch-end multi-touch guard, blur/visibilitychange/setVisible resets, and cleanup.
+ assert(chatSrc.includes('if (!e?.touches || e.touches.length === 0) resetUserTouching();'),'chat.js resets userTouching only when no touches remain');
+ assert(chatSrc.includes('globalThis.window?.addEventListener?.("blur", onWindowBlur)'),'chat.js attaches window blur reset');
+ assert(chatSrc.includes('globalThis.window?.removeEventListener?.("blur", onWindowBlur)'),'chat.js removes window blur listener on unmount');
+ assert(botsSrc.includes('if (!e?.touches || e.touches.length === 0) resetGroupUserTouching();'),'bots.js resets groupUserTouching only when no touches remain');
+ assert(botsSrc.includes('globalThis.window.addEventListener("blur", onGroupBlur)'),'bots.js attaches window blur reset');
+ assert(botsSrc.includes('globalThis.window.removeEventListener("blur", onGroupBlur)'),'bots.js removes window blur listener on abort');
+ // Behavioral regression: submitGroup (send & /clear) resets groupFollowPaused + groupJumpUnread
+ // so subsequent bot replies auto-scroll to bottom, and groupUserTouching survives partial
+ // multi-touch lift while resetting on final lift, blur, and visibilitychange hidden.
+ const host={id:'h1',name:'Mac',active:true,connection:{phase:'ready'},cached:false,snapshot:{capabilities:{bots:true,bots_bundle:true},sessions:[],repositories:[]}};
+ const fakeWin=new EventTarget();
+ let msgs=[
+  {message_id:'m1',sender_id:'owner',sender_name:'owner',body:'first',created_at_ms:1},
+  {message_id:'m2',sender_id:'b1',sender_name:'Alpha',body:'second',created_at_ms:2},
+ ];
+ let activeRun=true,readCount=0;
+ let growScrollHeight=null;
+ const bf=fixture('bots',{
+  state:{connection:{phase:'ready'},snapshot:host.snapshot},
+  globals:{window:fakeWin},
+  docEvents:true,
+ });
+ const runGroupPoll=async()=>{
+  const prev=readCount;
+  const entries=[...bf.timers.entries()].filter(([,t])=>t.ms===2000);
+  assert(entries.length>0,'expected active 2000ms group poll timer');
+  const [id,t]=entries.at(-1);
+  bf.timers.delete(id);
+  await t.fn();
+  await bf.flush();
+  assert(readCount>prev,'expected group poll RPC to execute');
+ };
+ bf.ctx.filteredConnections=()=>[host];
+ bf.ctx.rpcForHost=(_hid,req)=>{
+  if(req.action==='bots.list')return Promise.resolve({bots:[{id:'b1',slug:'alpha',name:'Alpha',agent_id:'claude'}]});
+  if(req.action==='bots.groups.list')return Promise.resolve({groups:[{id:'g1',name:'Team',bot_ids:['b1']}]});
+  if(req.action==='bots.groups.read'){
+   readCount++;
+   return Promise.resolve({
+    group:{group:{id:'g1',name:'Team',bot_ids:['b1']},threads:[{thread_id:'t1',title:'Main thread'}],active_thread_id:'t1',messages:[...msgs],active_run:activeRun},
+   });
+  }
+  if(req.action==='bots.groups.send'){
+   msgs=[...msgs,{message_id:'m3',sender_id:'owner',sender_name:'owner',body:req.text,created_at_ms:3}];
+   return Promise.resolve({message:msgs.at(-1),dispatched_bots:['b1']});
+  }
+  if(req.action==='bots.groups.clear'){
+   msgs=[];
+   return Promise.resolve({cleared:true,group:{group:{id:'g1',name:'Team',bot_ids:['b1']},threads:[{thread_id:'t2',title:'New thread'}],active_thread_id:'t2',messages:[],active_turns:[],active_run:true}});
+  }
+  return Promise.resolve({items:[],requests:[],statuses:[],sessions:[]});
+ };
+ bf.view.update();
+ await bf.flush();
+ await bf.all().find(n=>n.dataset?.groupId==='g1').action();
+ await bf.flush();
+ const msgBox=bf.find('.bot-group-messages');
+ const origInsertBefore=msgBox.insertBefore.bind(msgBox);
+ msgBox.insertBefore=(...a)=>{const r=origInsertBefore(...a);if(growScrollHeight!==null){msgBox.scrollHeight=growScrollHeight;growScrollHeight=null;}return r;};
+ const jumpBtn=bf.find('.bot-group-jump-bottom');
+ msgBox.scrollHeight=1000;msgBox.clientHeight=300;msgBox.scrollTop=700;
+ emit(msgBox,'scroll');
+ // User scrolls up -> groupFollowPaused=true.
+ msgBox.scrollTop=100;
+ emit(msgBox,'scroll');
+ // Send a message while scrolled up -> must clear groupFollowPaused and jump to bottom.
+ const ta=bf.all().find(n=>n.tagName==='TEXTAREA');
+ ta.value='hello';
+ const sendBtn=bf.find('.bot-group-send-btn');
+ await sendBtn.action();
+ await bf.flush();
+ assert.equal(msgBox.scrollTop,1000,'submitGroup jumps to bottom even after groupFollowPaused');
+ assert.equal(jumpBtn.hidden,true,'syncGroupJumpBtn hides jump button after submitGroup');
+ assert.equal(jumpBtn.dataset.unread,undefined,'submitGroup clears groupJumpUnread');
+ // Subsequent poll with new bot reply auto-scrolls because groupFollowPaused was reset!
+ msgs=[...msgs,{message_id:'m4',sender_id:'b1',sender_name:'Alpha',body:'reply',created_at_ms:4}];
+ growScrollHeight=1200;
+ await runGroupPoll();
+ assert.equal(msgBox.scrollTop,1200,'bot reply after submitGroup auto-scrolls to bottom');
+ // Scroll up again and run /clear -> must clear groupFollowPaused and jump button unread.
+ msgBox.scrollTop=100;emit(msgBox,'scroll');
+ ta.value='/clear';
+ await sendBtn.action();
+ await bf.flush();
+ assert.equal(jumpBtn.hidden,true,'/clear hides jump button');
+ assert.equal(jumpBtn.dataset.unread,undefined,'/clear clears groupJumpUnread');
+ // Multi-touch guard: partial lift keeps groupUserTouching=true; blur and visibilitychange hidden reset it.
+ const touch=(type,n)=>{const ev=new Event(type,{cancelable:true});Object.defineProperty(ev,'touches',{value:Array.from({length:n},()=>({clientX:10,clientY:20}))});msgBox.dispatchEvent(ev);};
+ msgs=[{message_id:'m5',sender_id:'b1',sender_name:'Alpha',body:'after touch',created_at_ms:5}];
+ msgBox.scrollHeight=1400;msgBox.scrollTop=1100;
+ touch('touchstart',2);
+ touch('touchend',1);
+ growScrollHeight=1500;
+ await runGroupPoll();
+ assert.equal(msgBox.scrollTop,1100,'partial multi-touch lift keeps groupUserTouching=true (no auto-scroll)');
+ // Now window blur resets stuck touch -> next poll auto-scrolls!
+ msgBox.scrollHeight=1400;msgBox.scrollTop=1100;
+ fakeWin.dispatchEvent(new Event('blur'));
+ msgs=[...msgs,{message_id:'m6',sender_id:'b1',sender_name:'Alpha',body:'after blur',created_at_ms:6}];
+ growScrollHeight=1600;
+ await runGroupPoll();
+ assert.equal(msgBox.scrollTop,1600,'window blur clears stuck groupUserTouching');
+ // visibilitychange hidden resets stuck touch too.
+ msgBox.scrollHeight=1600;msgBox.scrollTop=1300;
+ touch('touchstart',1);
+ bf.doc.hidden=true;bf.doc.visibilityState='hidden';
+ bf.doc.dispatchEvent(new Event('visibilitychange'));
+ bf.doc.hidden=false;bf.doc.visibilityState='visible';
+ bf.doc.dispatchEvent(new Event('visibilitychange'));
+ msgs=[...msgs,{message_id:'m7',sender_id:'b1',sender_name:'Alpha',body:'after vis',created_at_ms:7}];
+ growScrollHeight=1800;
+ await runGroupPoll();
+ assert.equal(msgBox.scrollTop,1800,'visibilitychange hidden clears stuck groupUserTouching');
+ bf.abort.abort();
+ console.log('PASS groupScrollFollowAndTouchRegressions: submitGroup send & /clear reset groupFollowPaused/unread, multitouch/blur/visibilitychange reset guards');
 }
 async function s60MobileStabilityRegressions(){
  const appSrc=fs.readFileSync(path.join(__dirname,'../src/mobile/assets/app.js'),'utf8');
